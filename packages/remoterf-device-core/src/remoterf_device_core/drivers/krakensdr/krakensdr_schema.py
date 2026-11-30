@@ -24,10 +24,12 @@ It exposes:
   - Readable device properties: status, connection identity, tuner serials, stream stats, RF parameters
   - Runtime setters: center_freq, sample_rate, gain, noise_source
   - Actions/Calls:
-      * capture_samples(): Multi-channel raw IQ samples as a 2D complex64 NumPy array of shape (5, N)
+      * capture_samples(): Multi-channel IQ samples as a 2D complex64 NumPy array of shape (5, N),
+        optionally delay/phase-corrected with the stored calibration (calibrated=True)
       * capture_spectrum(): Multi-channel FFT power spectral density (PSD) with frequency axis
       * capture_powers(): Instantaneous channel RSSI power (dBFS) for all 5 channels
-      * calibrate(): Automatic sample-delay and phase calibration using the onboard noise source
+      * calibrate(): Sample-delay and phase calibration using the onboard noise source; the result
+        is stored until the center frequency, sample rate, gain or stream changes
       * set_noise_source(): Toggles the onboard broadband calibration noise source ON or OFF
       * configure(): High-level RF parameter tuning (frequency, sample rate, gain)
       * read_frame(): Synchronized multi-channel frame dictionary with metadata
@@ -57,13 +59,17 @@ from remoterf_device_core.idl import DeviceSchema, idl_expose, idl_register
 from remoterf_device_core.drivers.krakensdr.kraken_device import KrakenSDR
 
 _MAX_REMOTE_PAYLOAD_BYTES = 4 * 1024 * 1024
-# librtlsdr's synchronous read fails on a partial USB packet, and pyrtlsdr then
-# closes the device but keeps its freed handle: read whole packets and slice.
+# Reads are rounded up to whole USB packets (512 bytes) and sliced.
 _USB_PACKET_SAMPLES = 512 // 2
 _NUM_CHANNELS = 5
 _MAX_SAMPLES_PER_CHANNEL = (
     _MAX_REMOTE_PAYLOAD_BYTES // np.dtype(np.complex64).itemsize // _NUM_CHANNELS
 ) // _USB_PACKET_SAMPLES * _USB_PACKET_SAMPLES
+
+
+# calibrate(): lag search window and minimum normalized correlation per channel.
+_MAX_CAL_LAG = 4096
+_MIN_CAL_CORRELATION = 0.5
 
 
 def _bounded_count(value: Any, *, label: str, maximum: int = _MAX_SAMPLES_PER_CHANNEL) -> int:
@@ -116,6 +122,51 @@ class KrakenSDRDevice:
         self._fps_ema = 0.0
         self._smoothed_psd: Optional[np.ndarray] = None
 
+        # Stored calibrate() result; None until calibrated or after invalidation.
+        self._calibration: Optional[Dict[str, Any]] = None
+        self._calibration_invalid_reason = "not calibrated"
+
+    def _invalidate_calibration(self, reason: str) -> None:
+        if self._calibration is not None:
+            self._calibration = None
+            self._calibration_invalid_reason = reason
+
+    def _check_calibration(self) -> Optional[Dict[str, Any]]:
+        cal = self._calibration
+        if cal is None:
+            return None
+        if self.sdr is None:
+            self._invalidate_calibration("device disconnected")
+        elif self.sdr.stream_generation != cal["stream_generation"]:
+            self._invalidate_calibration("stream restarted")
+        elif self.sdr.dropped_buffers != cal["dropped_buffers"]:
+            self._invalidate_calibration("dropped buffer")
+        return self._calibration
+
+    @property
+    def is_calibrated(self) -> bool:
+        return self._check_calibration() is not None
+
+    def calibration_state(self) -> Dict[str, Any]:
+        """Stored calibration, or why there is none."""
+        cal = self._check_calibration()
+        if cal is None:
+            return {"calibrated": False, "reason": self._calibration_invalid_reason}
+        return {
+            "calibrated": True,
+            "delays": [int(d) for d in cal["delays"]],
+            "phase_offsets_deg": [float(p) for p in cal["phase_offsets_deg"]],
+            "correlation_peaks": [float(c) for c in cal["correlation_peaks"]],
+            "center_freq": cal["center_freq"],
+            "sample_rate": cal["sample_rate"],
+            "gain": cal["gain"],
+            "timestamp": cal["timestamp"],
+        }
+
+    @property
+    def valid_gains_db(self) -> List[float]:
+        return list(self.sdr.valid_gains_db) if self.sdr is not None else []
+
     def connect(self) -> None:
         """Connect to the 5 physical tuners and initialize hardware."""
         if self.sdr is None:
@@ -132,6 +183,7 @@ class KrakenSDRDevice:
     def close(self) -> None:
         """Disconnect cleanly from all SDR tuners."""
         self._is_running = False
+        self._invalidate_calibration("device closed")
         if self.sdr is not None:
             self.sdr.close()
             self.sdr = None
@@ -167,6 +219,7 @@ class KrakenSDRDevice:
     @center_freq.setter
     def center_freq(self, freq: float) -> None:
         val = float(freq)
+        self._invalidate_calibration("center_freq changed")
         if self.sdr is not None:
             self.sdr.center_freq = val
         self.center_freq_init = val
@@ -178,6 +231,7 @@ class KrakenSDRDevice:
     @sample_rate.setter
     def sample_rate(self, rate: float) -> None:
         val = float(rate)
+        self._invalidate_calibration("sample_rate changed")
         if self.sdr is not None:
             self.sdr.sample_rate = val
         self.sample_rate_init = val
@@ -189,6 +243,7 @@ class KrakenSDRDevice:
     @gain.setter
     def gain(self, gain_val: float) -> None:
         val = float(gain_val)
+        self._invalidate_calibration("gain changed")
         if self.sdr is not None:
             self.sdr.gain = val
         self.gain_init = val
@@ -207,6 +262,7 @@ class KrakenSDRDevice:
     def reset_for_next_holder(self) -> None:
         """Noise source off and devices.yml RF settings back for the next holder."""
         self._smoothed_psd = None
+        self._invalidate_calibration("reservation ended")
         self._is_running = self._default_auto_start if self.sdr is not None else False
         if self.sdr is None:
             self.sample_rate_init = self._default_sample_rate
@@ -251,7 +307,7 @@ class KrakenSDRDevice:
             "active_serials": self.active_serials,
             "shared_tcxo": True,
             "internal_noise_source": True,
-            "driver_version": "0.1.0",
+            "driver_version": "0.2.0",
         }
 
     def get_stream_stats(self) -> Dict[str, Any]:
@@ -263,6 +319,8 @@ class KrakenSDRDevice:
             "current_fps": round(self._fps_ema, 1),
             "is_running": self.is_running,
             "noise_source_active": self.noise_source_active,
+            "dropped_buffers": self.sdr.dropped_buffers if self.sdr is not None else 0,
+            "is_calibrated": self.is_calibrated,
         }
 
     def _update_stats(self, num_samples: int) -> None:
@@ -276,20 +334,50 @@ class KrakenSDRDevice:
                 self._fps_ema = 0.8 * self._fps_ema + 0.2 * inst_fps if self._fps_ema > 0.0 else inst_fps
         self._last_frame_time = now
 
-    def capture_samples(self, num_samples: int = 16384, parallel: bool = True) -> np.ndarray:
+    def capture_samples(
+        self, num_samples: int = 16384, parallel: bool = True, calibrated: bool = False
+    ) -> np.ndarray:
         """
         Capture simultaneous IQ samples across all 5 channels.
         Returns a 2D complex64 NumPy array of shape (5, num_samples).
+        With calibrated=True each channel is shifted by its stored delay and
+        rotated by its stored phase offset (requires a valid calibrate()).
         """
         count = _bounded_count(num_samples, label="num_samples")
         if self.sdr is None:
             raise RuntimeError("KrakenSDR hardware is not connected.")
-        samples = self.sdr.read_samples(num_samples=_whole_packets(count), parallel=parallel)
-        samples = np.ascontiguousarray(samples[:, :count])
-        if samples.shape[1] != count:
+        if not calibrated:
+            samples = self.sdr.read_samples(num_samples=_whole_packets(count), parallel=parallel)
+            samples = np.ascontiguousarray(samples[:, :count])
+            if samples.shape[1] != count:
+                raise RuntimeError(
+                    f"short KrakenSDR read: requested {count}, received {samples.shape[1]}"
+                )
+            self._update_stats(count)
+            return samples
+
+        cal = self._check_calibration()
+        if cal is None:
             raise RuntimeError(
-                f"short KrakenSDR read: requested {count}, received {samples.shape[1]}"
+                f"KrakenSDR is not calibrated ({self._calibration_invalid_reason}); run calibrate() first"
             )
+        delays = cal["delays"]
+        lo = min(int(delays.min()), 0)
+        span = max(int(delays.max()), 0) - lo
+        raw = self.sdr.read_samples(num_samples=_whole_packets(count + span), parallel=parallel)
+        if raw.shape[1] < count + span:
+            raise RuntimeError(
+                f"short KrakenSDR read: requested {count + span}, received {raw.shape[1]}"
+            )
+        if self._check_calibration() is None:
+            raise RuntimeError(
+                f"KrakenSDR calibration became invalid during capture ({self._calibration_invalid_reason})"
+            )
+        samples = np.empty((raw.shape[0], count), dtype=np.complex64)
+        for ch, delay in enumerate(delays):
+            start = int(delay) - lo
+            samples[ch] = raw[ch, start:start + count]
+        samples *= np.exp(-1j * np.deg2rad(cal["phase_offsets_deg"])).astype(np.complex64)[:, None]
         self._update_stats(count)
         return samples
 
@@ -351,16 +439,41 @@ class KrakenSDRDevice:
         """
         Perform sample delay synchronization and phase calibration using the onboard noise source.
         Returns dictionary with integer sample delays, phase offsets in degrees, and correlation peaks.
+        The result is stored for capture_samples(calibrated=True) unless a channel's
+        correlation peak is below 0.5 (listed in rejected_channels).
         """
         count = _bounded_count(num_samples, label="num_samples")
         if self.sdr is None:
             raise RuntimeError("KrakenSDR hardware is not connected.")
-        res = self.sdr.calibrate_delays_and_phases(num_samples=_whole_packets(count))
+        self._invalidate_calibration("calibration failed")
+        res = self.sdr.calibrate_delays_and_phases(
+            num_samples=_whole_packets(count), max_lag_search=_MAX_CAL_LAG
+        )
+        delays = np.asarray(res["delays"]).astype(np.int32)
+        phases = np.asarray(res["phase_offsets_deg"]).astype(np.float32)
+        peaks = np.asarray(res["correlation_peaks"]).astype(np.float32)
+        rejected = [ch for ch, peak in enumerate(peaks) if peak < _MIN_CAL_CORRELATION]
+        if rejected:
+            self._calibration_invalid_reason = f"low correlation on channels {rejected}"
+        else:
+            self._calibration = {
+                "delays": delays,
+                "phase_offsets_deg": phases,
+                "correlation_peaks": peaks,
+                "center_freq": self.center_freq,
+                "sample_rate": self.sample_rate,
+                "gain": self.gain,
+                "timestamp": time.time(),
+                "stream_generation": self.sdr.stream_generation,
+                "dropped_buffers": self.sdr.dropped_buffers,
+            }
         return {
-            "delays": res["delays"].astype(np.int32),
-            "phase_offsets_deg": res["phase_offsets_deg"].astype(np.float32),
-            "correlation_peaks": res["correlation_peaks"].astype(np.float32),
+            "delays": delays,
+            "phase_offsets_deg": phases,
+            "correlation_peaks": peaks,
             "sample_rate_hz": float(self.sample_rate),
+            "calibrated": not rejected,
+            "rejected_channels": rejected,
         }
 
     def read_frame_raw(self, num_samples: int = 8192) -> Dict[str, Any]:
@@ -392,7 +505,7 @@ class KrakenSDRSchema(DeviceSchema):
     """
     device_type = "krakensdr"
     client_class = "KrakenSDR"
-    driver_version = "0.1.0"
+    driver_version = "0.2.0"
 
     client_modules = {"krakensdr": "remoteRF.drivers.support.krakensdr"}
 
@@ -495,6 +608,18 @@ class KrakenSDRSchema(DeviceSchema):
     def set_gain(self, value: float) -> None:
         self.device.gain = float(value)
 
+    @idl_expose(kind="get", doc="Supported tuner gains in dB.")
+    def get_valid_gains_db(self) -> List[float]:
+        return [float(g) for g in self.device.valid_gains_db]
+
+    @idl_expose(kind="get", doc="Whether a stored calibration is valid for the current settings.")
+    def get_is_calibrated(self) -> bool:
+        return self.device.is_calibrated
+
+    @idl_expose(kind="get", doc="Stored delays/phases and the settings they apply to, or why there are none.")
+    def get_calibration_state(self) -> Dict[str, Any]:
+        return self.device.calibration_state()
+
     @idl_expose(kind="get", doc="Whether the internal calibration noise source is active.")
     def get_noise_source_active(self) -> bool:
         return self.device.noise_source_active
@@ -515,13 +640,21 @@ class KrakenSDRSchema(DeviceSchema):
     # Exposed Calls
     # -------------------------------------------------------------------------
 
-    @idl_expose(kind="call", doc="Capture simultaneous raw IQ samples as a 2D complex64 NumPy array of shape (5, N).")
-    def call_capture_samples(self, num_samples: int = 16384, parallel: bool = True) -> np.ndarray:
-        return self.device.capture_samples(num_samples=int(num_samples), parallel=bool(parallel))
+    @idl_expose(kind="call", doc="Capture simultaneous IQ samples as a 2D complex64 NumPy array of shape (5, N); calibrated=True applies the stored delays/phases.")
+    def call_capture_samples(
+        self, num_samples: int = 16384, parallel: bool = True, calibrated: bool = False
+    ) -> np.ndarray:
+        return self.device.capture_samples(
+            num_samples=int(num_samples), parallel=bool(parallel), calibrated=bool(calibrated)
+        )
 
-    @idl_expose(kind="call", doc="Capture simultaneous raw IQ samples as a 2D complex64 NumPy array of shape (5, N).")
-    def call_read_samples(self, num_samples: int = 16384, parallel: bool = True) -> np.ndarray:
-        return self.device.capture_samples(num_samples=int(num_samples), parallel=bool(parallel))
+    @idl_expose(kind="call", doc="Capture simultaneous IQ samples as a 2D complex64 NumPy array of shape (5, N); calibrated=True applies the stored delays/phases.")
+    def call_read_samples(
+        self, num_samples: int = 16384, parallel: bool = True, calibrated: bool = False
+    ) -> np.ndarray:
+        return self.device.capture_samples(
+            num_samples=int(num_samples), parallel=bool(parallel), calibrated=bool(calibrated)
+        )
 
     @idl_expose(kind="call", doc="Capture multi-channel FFT power spectral density (PSD) with frequency axis.")
     def call_capture_spectrum(self, fft_size: int = 4096, decay: float = 0.0) -> Dict[str, Any]:

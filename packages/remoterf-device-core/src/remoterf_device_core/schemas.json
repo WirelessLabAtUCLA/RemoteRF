@@ -31,8 +31,8 @@
  },
  {
   "device_type": "krakensdr",
-  "driver_version": "0.1.0",
-  "v1": "sha256:5ddfde1322658a3d0cea2941554300198b3a226c0702cf17b8e3fc109652747d",
+  "driver_version": "0.2.0",
+  "v1": "sha256:6ace41fe5b2410bb9b3abdd7d2044e185cde0a91bfa7cd04fe24ef60a59bae71",
   "v2": null
  },
  {

@@ -10,10 +10,14 @@ Default Serial Mapping:
   - Channel 2: Serial 1002
   - Channel 3: Serial 1003
   - Channel 4: Serial 1004
+
+Each tuner streams continuously (rtlsdr_read_async) into its own ring buffer
+with a monotonic sample counter, so consecutive reads keep a constant
+inter-channel sample offset that calibrate_delays_and_phases() can measure.
 """
 
+import threading
 import time
-import concurrent.futures
 from typing import List, Optional, Tuple, Dict
 import numpy as np
 from scipy import signal
@@ -24,6 +28,13 @@ class KrakenSDR:
     """Interface for KrakenSDR 5-channel receiver."""
 
     DEFAULT_SERIALS = ['1000', '1001', '1002', '1003', '1004']
+    RING_SAMPLES = 1 << 20
+    ASYNC_READ_BYTES = 2 * 16384
+
+    _streaming = False
+    _stream_generation = 0
+    _dropped_buffers = 0
+    _reader_failed = False
 
     def __init__(
         self,
@@ -48,9 +59,11 @@ class KrakenSDR:
         self._center_freq = center_freq
         self._gain = gain
         self._noise_source_active = False
-        self._executor = concurrent.futures.ThreadPoolExecutor(
-            max_workers=self.num_channels, thread_name_prefix="KrakenRead"
-        )
+        self._cond = threading.Condition()
+        self._rings: List[np.ndarray] = []
+        self._counts: List[int] = []
+        self._reader_threads: List[threading.Thread] = []
+        self._reader_failed = False
 
         self._connect()
 
@@ -75,7 +88,95 @@ class KrakenSDR:
 
         # Ensure noise source is OFF initially
         self.set_noise_source(False)
+        self._start_streams()
         print(f"[KrakenSDR] Successfully opened {len(self.sdrs)} tuners (Serials: {self.active_serials}).")
+
+    def _start_streams(self) -> None:
+        """Start one persistent async reader per open tuner."""
+        with self._cond:
+            self._stream_generation += 1
+            generation = self._stream_generation
+            self._rings = [np.zeros(2 * self.RING_SAMPLES, dtype=np.uint8) for _ in self.sdrs]
+            self._counts = [0] * len(self.sdrs)
+            self._reader_failed = False
+            self._streaming = True
+            self._reader_threads = [
+                threading.Thread(
+                    target=self._reader, args=(ch, sdr, generation),
+                    name=f"KrakenRead{ch}", daemon=True,
+                )
+                for ch, sdr in enumerate(self.sdrs)
+                if not self._is_closed(sdr)
+            ]
+            threads = list(self._reader_threads)
+        for t in threads:
+            t.start()
+
+    def _stop_streams(self) -> None:
+        """Cancel every async reader and wait for its thread."""
+        if not self._streaming:
+            return
+        with self._cond:
+            self._streaming = False
+            threads, self._reader_threads = self._reader_threads, []
+            self._cond.notify_all()
+        for sdr in self.sdrs:
+            if self._is_closed(sdr):
+                continue
+            try:
+                sdr.cancel_read_async()
+            except Exception:
+                pass
+        for t in threads:
+            t.join(timeout=2.0)
+
+    def _reader(self, ch: int, sdr, generation: int) -> None:
+        def on_bytes(values, _context=None):
+            self._push(ch, generation, np.frombuffer(values, dtype=np.uint8))
+
+        try:
+            sdr.read_bytes_async(on_bytes, self.ASYNC_READ_BYTES)
+        except Exception as exc:
+            print(f"[KrakenSDR] Reader for channel {ch} failed: {exc}")
+        with self._cond:
+            # The reader returned without being cancelled: samples were lost.
+            if self._streaming and generation == self._stream_generation:
+                self._reader_failed = True
+                self._dropped_buffers += 1
+            self._cond.notify_all()
+
+    def _push(self, ch: int, generation: int, data: np.ndarray) -> None:
+        with self._cond:
+            if not self._streaming or generation != self._stream_generation:
+                return
+            if data.size < self.ASYNC_READ_BYTES:
+                self._dropped_buffers += 1
+            data = data[: data.size // 2 * 2]
+            ring = self._rings[ch]
+            start = (2 * self._counts[ch]) % ring.size
+            first = min(data.size, ring.size - start)
+            ring[start:start + first] = data[:first]
+            ring[: data.size - first] = data[first:]
+            self._counts[ch] += data.size // 2
+            self._cond.notify_all()
+
+    def _ring_bytes(self, ch: int, first_sample: int, num_samples: int) -> np.ndarray:
+        ring = self._rings[ch]
+        start = (2 * first_sample) % ring.size
+        end = start + 2 * num_samples
+        if end <= ring.size:
+            return ring[start:end].copy()
+        return np.concatenate((ring[start:], ring[: end - ring.size]))
+
+    @property
+    def stream_generation(self) -> int:
+        """Increments whenever the streams restart (inter-channel offsets change)."""
+        return self._stream_generation
+
+    @property
+    def dropped_buffers(self) -> int:
+        """Short or lost async buffers since the device was opened."""
+        return self._dropped_buffers
 
     @staticmethod
     def _is_closed(sdr) -> bool:
@@ -93,9 +194,15 @@ class KrakenSDR:
     def sample_rate(self, rate: float):
         for sdr in self.sdrs:
             self._require_open(sdr)
-        for sdr in self.sdrs:
-            sdr.sample_rate = rate
-        self._sample_rate = rate
+        was_streaming = self._streaming
+        self._stop_streams()
+        try:
+            for sdr in self.sdrs:
+                sdr.sample_rate = rate
+            self._sample_rate = rate
+        finally:
+            if was_streaming:
+                self._start_streams()
 
     @property
     def center_freq(self) -> float:
@@ -112,6 +219,12 @@ class KrakenSDR:
     @property
     def gain(self):
         return self._gain
+
+    @property
+    def valid_gains_db(self) -> List[float]:
+        if not self.sdrs:
+            return []
+        return [float(g) for g in self.sdrs[0].valid_gains_db]
 
     @gain.setter
     def gain(self, gain):
@@ -153,6 +266,9 @@ class KrakenSDR:
         if self.sdrs:
             attempt(self.sdrs[0], lambda: self.set_noise_source(False))
 
+        restart = self._streaming and sample_rate != self._sample_rate
+        if restart:
+            self._stop_streams()
         for attr, private_attr, value in (
             ("sample_rate", "_sample_rate", sample_rate),
             ("center_freq", "_center_freq", center_freq),
@@ -171,6 +287,12 @@ class KrakenSDR:
             if any_open and not failed_attr and all(not self._is_closed(s) for s in self.sdrs):
                 setattr(self, private_attr, value)
 
+        if restart:
+            try:
+                self._start_streams()
+            except Exception as exc:
+                errors.append(exc)
+
         if errors:
             raise errors[0]
 
@@ -180,21 +302,43 @@ class KrakenSDR:
 
     def read_samples(self, num_samples: int = 32768, parallel: bool = True) -> np.ndarray:
         """
-        Read I/Q samples from all channels.
+        Read the newest I/Q samples from all channels at a common counter snapshot.
+
+        Waits until every channel has num_samples new samples since the call,
+        then returns the same sample-counter range from each channel's ring.
 
         :param num_samples: Number of complex samples to read per channel.
-        :param parallel: Whether to read all channels concurrently using threads.
+        :param parallel: Ignored; all channels always stream concurrently.
         :return: 2D numpy array of complex64 with shape (num_channels, num_samples).
         """
         for sdr in self.sdrs:
             self._require_open(sdr)
-        if parallel:
-            futures = [self._executor.submit(sdr.read_samples, num_samples) for sdr in self.sdrs]
-            results = [f.result() for f in futures]
-        else:
-            results = [sdr.read_samples(num_samples) for sdr in self.sdrs]
+        count = int(num_samples)
+        if count <= 0 or count > self.RING_SAMPLES:
+            raise ValueError(f"num_samples must be between 1 and {self.RING_SAMPLES}")
+        if self._reader_failed or not self._streaming:
+            self._stop_streams()
+            self._start_streams()
 
-        return np.array(results, dtype=np.complex64)
+        deadline = time.monotonic() + 2.0 + 4.0 * count / float(self._sample_rate)
+        with self._cond:
+            target = min(self._counts) + count
+            while min(self._counts) < target:
+                if self._reader_failed or not self._streaming:
+                    raise RuntimeError("KrakenSDR stream stopped during read")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError(f"KrakenSDR read timed out waiting for {count} samples")
+                self._cond.wait(remaining)
+            end = min(self._counts)
+            if max(self._counts) - (end - count) > self.RING_SAMPLES:
+                raise RuntimeError("KrakenSDR channels drifted apart beyond the ring buffer")
+            raw = [self._ring_bytes(ch, end - count, count) for ch in range(len(self._rings))]
+
+        iq = np.array(raw, dtype=np.float32)
+        iq /= 127.5
+        iq -= 1.0
+        return (iq[:, 0::2] + 1j * iq[:, 1::2]).astype(np.complex64)
 
     def get_powers_dbfs(self, samples: np.ndarray) -> np.ndarray:
         """
@@ -283,6 +427,7 @@ class KrakenSDR:
 
     def close(self):
         """Close all tuners safely."""
+        self._stop_streams()
         if self.sdrs and not self._is_closed(self.sdrs[0]):
             try:
                 self.set_noise_source(False)
@@ -296,7 +441,6 @@ class KrakenSDR:
             except Exception:
                 pass
         self.sdrs.clear()
-        self._executor.shutdown(wait=False)
         print("[KrakenSDR] All SDR devices closed.")
 
     def __enter__(self):
