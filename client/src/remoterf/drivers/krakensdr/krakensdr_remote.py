@@ -14,10 +14,10 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 # Auto-generated from IDL schema — do not edit by hand.
-# device_type: krakensdr  driver_version: 0.1.0  schema_hash: sha256:5ddfde1322658a3d0cea2941554300198b3a226c0702cf17b8e3fc109652747d
+# device_type: krakensdr  driver_version: 0.2.0  schema_hash: sha256:6ace41fe5b2410bb9b3abdd7d2044e185cde0a91bfa7cd04fe24ef60a59bae71
 
 _PREFIX = "Krakensdr"
-_SCHEMA_HASH = "sha256:5ddfde1322658a3d0cea2941554300198b3a226c0702cf17b8e3fc109652747d"
+_SCHEMA_HASH = "sha256:6ace41fe5b2410bb9b3abdd7d2044e185cde0a91bfa7cd04fe24ef60a59bae71"
 _CLIENT_MODULES = {'krakensdr': 'remoterf.drivers.support.krakensdr'}
 _CLIENT_OBJECTS = {}
 
@@ -157,6 +157,11 @@ class KrakenSDR:
         return batch(self.token)
 
     @property
+    def calibration_state(self):
+        'Stored delays/phases and the settings they apply to, or why there are none.'
+        return _try_get("calibration_state", self.token)
+
+    @property
     def center_freq(self):
         'Current center frequency in Hz.'
         return _try_get("center_freq", self.token)
@@ -178,6 +183,11 @@ class KrakenSDR:
     @gain.setter
     def gain(self, value):
         _try_set("gain", value, self.token)
+
+    @property
+    def is_calibrated(self):
+        'Whether a stored calibration is valid for the current settings.'
+        return _try_get("is_calibrated", self.token)
 
     @property
     def is_running(self):
@@ -231,6 +241,11 @@ class KrakenSDR:
         'List of tuner serial numbers (Channels 0 to 4).'
         return _try_get("tuner_serials", self.token)
 
+    @property
+    def valid_gains_db(self):
+        'Supported tuner gains in dB.'
+        return _try_get("valid_gains_db", self.token)
+
     def calibrate(self, num_samples=_NO_ARG):
         'Perform automated sample-delay and phase calibration using the noise source.'
         return _try_calln("calibrate", self.token, {
@@ -241,11 +256,12 @@ class KrakenSDR:
         'Capture instantaneous channel RSSI power in dBFS for all 5 channels.'
         return _try_call("capture_powers", self.token)
 
-    def capture_samples(self, num_samples=_NO_ARG, parallel=_NO_ARG):
-        'Capture simultaneous raw IQ samples as a 2D complex64 NumPy array of shape (5, N).'
+    def capture_samples(self, num_samples=_NO_ARG, parallel=_NO_ARG, calibrated=_NO_ARG):
+        'Capture simultaneous IQ samples as a 2D complex64 NumPy array of shape (5, N); calibrated=True applies the stored delays/phases.'
         return _try_calln("capture_samples", self.token, {
             "num_samples": num_samples,
             "parallel": parallel,
+            "calibrated": calibrated,
         })
 
     def capture_spectrum(self, fft_size=_NO_ARG, decay=_NO_ARG):
@@ -269,11 +285,12 @@ class KrakenSDR:
             "num_samples": num_samples,
         })
 
-    def read_samples(self, num_samples=_NO_ARG, parallel=_NO_ARG):
-        'Capture simultaneous raw IQ samples as a 2D complex64 NumPy array of shape (5, N).'
+    def read_samples(self, num_samples=_NO_ARG, parallel=_NO_ARG, calibrated=_NO_ARG):
+        'Capture simultaneous IQ samples as a 2D complex64 NumPy array of shape (5, N); calibrated=True applies the stored delays/phases.'
         return _try_calln("read_samples", self.token, {
             "num_samples": num_samples,
             "parallel": parallel,
+            "calibrated": calibrated,
         })
 
     def set_noise_source(self, enable=_NO_ARG):
