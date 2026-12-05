@@ -148,6 +148,13 @@ def _park_phaser_safe(phaser, *, configure_rx: bool = False, zero_phase: bool = 
 
     if configure_rx:
         attempt(lambda: phaser.configure(device_mode="rx"))
+        elements = getattr(phaser, "elements", None)
+        if elements is not None:
+            for ch in range(1, 9):
+                elem = elements.get(ch)
+                if elem is not None and hasattr(elem, "rx_attenuator"):
+                    attempt(lambda e=elem: setattr(e, "rx_attenuator", False))
+            attempt(lambda: phaser.latch_rx_settings())
     if zero_phase:
         attempt(lambda: phaser.set_beam_phase_diff(0.0))
 
@@ -326,6 +333,30 @@ class PlutoPhaserSchema(PlutoMIMOSchema):
     client_class = "PlutoPhaser"
     driver_version = "0.1.0"
     supports_freq_limits = False
+    _EXTRA_LOCKOUT_RX_METHODS = frozenset({
+        "call_phaser_init",
+        "call_phaser_configure_rx",
+        "call_phaser_set_lo_freq",
+        "call_phaser_set_vco_freq",
+        "call_phaser_set_gain",
+        "call_phaser_set_gain_all",
+        "call_phaser_set_gains",
+        "call_phaser_set_phase",
+        "call_phaser_set_phases",
+        "call_phaser_set_beam_phase_diff",
+        "call_phaser_set_rx_beam_angle",
+        "call_phaser_latch_rx",
+        "call_phaser_get_cal",
+        "call_phaser_set_cal",
+        "call_phaser_read_monitor",
+        "call_phaser_disable_ramp",
+        "call_phaser_get_state",
+    })
+    _EXTRA_LOCKOUT_TX_METHODS = frozenset({
+        "call_phaser_set_tx_switch",
+        "call_phaser_set_tx_path",
+        "call_phaser_configure_ramp",
+    })
 
     def __init__(self):
         super().__init__()

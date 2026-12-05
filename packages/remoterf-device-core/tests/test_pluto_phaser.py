@@ -36,7 +36,10 @@ if "adi" not in sys.modules:
     sys.modules["adi.cn0566"] = cn_stub
 
 from remoterf_device_core import manifest
-from remoterf_device_core.drivers.adalm_pluto.pluto_schema import parse_lockouts
+from remoterf_device_core.drivers.adalm_pluto.pluto_schema import (
+    RemoteRFPolicyError,
+    parse_lockouts,
+)
 from remoterf_device_core.drivers.pluto_phaser import pluto_phaser_schema as pps
 from remoterf_device_core.drivers.pluto_phaser.pluto_phaser_schema import PlutoPhaserSchema
 
@@ -219,9 +222,10 @@ class PlutoPhaserSchemaTests(unittest.TestCase):
         self.assertEqual(res["vco_freq"], 12.7e9)
         self.assertEqual(ph.frequency, int(12.7e9) // 4)
 
+        before_latch = ph.latch_rx_count
         schema.dispatch("call_phaser_set_gain_all", {"gain": 64})
         self.assertEqual([ph.elements[i].rx_gain for i in range(1, 9)], [64] * 8)
-        self.assertEqual(ph.latch_rx_count, 1)
+        self.assertEqual(ph.latch_rx_count, before_latch + 1)
 
         schema.dispatch("call_phaser_set_gain", {"channel": 0, "gain": 0})
         self.assertEqual(ph.elements[1].rx_gain, 0)
@@ -295,6 +299,8 @@ class PlutoPhaserSchemaTests(unittest.TestCase):
                 "phase_cal": [90.0] * 8,
                 "channel_cal": [5.0, -5.0],
             })
+            schema.dispatch("call_phaser_set_gain", {"channel": 3, "gain": 0})
+            self.assertTrue(ph.elements[4].rx_attenuator)
             schema.dispatch("call_phaser_set_tx_path", {"enabled": True})
             schema.dispatch("call_phaser_set_tx_switch", {"value": 1})
             schema.dispatch("call_phaser_configure_ramp", {"bw_hz": 200e6})
@@ -307,6 +313,7 @@ class PlutoPhaserSchemaTests(unittest.TestCase):
             self.assertEqual(ph._gpios.gpio_vctrl_2, 0)
             self.assertEqual(ph._gpios.gpio_tx_sw, 0)
             self.assertEqual(ph.last_phase_diff, 0.0)
+            self.assertFalse(any(ph.elements[i].rx_attenuator for i in range(1, 9)))
             self.assertIsNone(ph.SignalFreq)
             self.assertEqual(ph.gcal, [0.8] * 8)
             self.assertEqual(ph.pcal, [15.0] * 8)
@@ -335,6 +342,46 @@ class PlutoPhaserSchemaTests(unittest.TestCase):
         schema.dispatch("set_tx_enabled_channels", {"value": [1]})
         self.assertTrue(sdr.tx_destroyed)
         self.assertEqual(sdr.tx_enabled_channels, [1])
+
+        # Handle None current channels cleanly without raising TypeError.
+        sdr.rx_enabled_channels = None
+        sdr.rx_destroyed = False
+        schema.dispatch("set_rx_enabled_channels", {"value": [0, 1]})
+        self.assertTrue(sdr.rx_destroyed)
+        self.assertEqual(sdr.rx_enabled_channels, [0, 1])
+
+    def test_tx_disabled_lockout_allows_phaser_rx_and_blocks_phaser_tx(self):
+        schema, _, ph = self._make_bound(ip="192.168.4.120")
+        schema.configure_lockouts(parse_lockouts({"tx_enabled": False, "admin_group_override": True}))
+
+        # Every exposed call_phaser_* method must be accounted for in the lockout sets.
+        phaser_methods = {m for m in schema._exposed if m.startswith("call_phaser_")}
+        self.assertEqual(
+            phaser_methods,
+            schema._EXTRA_LOCKOUT_RX_METHODS | schema._EXTRA_LOCKOUT_TX_METHODS,
+        )
+
+        # RX beamforming, PLL, monitor, cal, and disable-ramp must work under tx_enabled=False.
+        schema.dispatch("call_phaser_set_lo_freq", {"signal_freq": 10_418_418_000})
+        schema.dispatch("call_phaser_set_rx_beam_angle", {"beam_angle_deg": 15.0})
+        schema.dispatch("call_phaser_set_gain_all", {"gain": 64})
+        self.assertEqual(schema.dispatch("call_phaser_read_monitor", {})["temp_c"], 36.0)
+        self.assertEqual(schema.dispatch("call_phaser_disable_ramp", {})["ramp_mode"], "disabled")
+
+        # Phaser TX/ramp methods must be blocked under tx_enabled=False.
+        for fn, args in (
+            ("call_phaser_set_tx_path", {"enabled": True}),
+            ("call_phaser_set_tx_switch", {"value": 1}),
+            ("call_phaser_configure_ramp", {"bw_hz": 200e6}),
+        ):
+            with self.assertRaisesRegex(RemoteRFPolicyError, "receive-only"):
+                schema.dispatch(fn, args)
+        self.assertEqual(ph._gpios.gpio_vctrl_2, 0)
+
+        # Admin lockout bypass restores TX control.
+        schema.lockout_bypass = True
+        schema.dispatch("call_phaser_set_tx_path", {"enabled": True})
+        self.assertEqual(ph._gpios.gpio_vctrl_2, 1)
 
     def test_lockout_compatibility_and_manifest_hash(self):
         self.assertEqual(PlutoPhaserSchema.dispatch.__qualname__, "PlutoSchema.dispatch")

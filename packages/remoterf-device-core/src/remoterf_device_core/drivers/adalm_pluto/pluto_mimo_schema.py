@@ -214,7 +214,8 @@ class PlutoMIMOSchema(PlutoSchema):
     @idl_expose(kind="set")
     def set_rx_enabled_channels(self, value):
         channels = _normalize_channels(value, [0, 1])
-        current = list(getattr(self.device, "rx_enabled_channels", []))
+        raw_current = getattr(self.device, "rx_enabled_channels", None)
+        current = [int(ch) for ch in raw_current] if raw_current is not None else []
         # pyadi only reconfigures active RX channels when the buffer is recreated.
         if channels != current and callable(getattr(self.device, "rx_destroy_buffer", None)):
             self.device.rx_destroy_buffer()
@@ -227,7 +228,8 @@ class PlutoMIMOSchema(PlutoSchema):
     @idl_expose(kind="set", tag="TX")
     def set_tx_enabled_channels(self, value):
         channels = _normalize_channels(value, [0, 1])
-        current = list(getattr(self.device, "tx_enabled_channels", []))
+        raw_current = getattr(self.device, "tx_enabled_channels", None)
+        current = [int(ch) for ch in raw_current] if raw_current is not None else []
         if channels != current and callable(getattr(self.device, "tx_destroy_buffer", None)):
             self.device.tx_destroy_buffer()
         self.device.tx_enabled_channels = channels
