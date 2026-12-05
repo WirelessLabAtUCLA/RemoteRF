@@ -199,7 +199,11 @@ def map_arg(value: Any) -> grpc_pb2.Argument:
     elif isinstance(value, (int, np.integer)):
         arg.int64_value = int(value)
     elif isinstance(value, (float, np.floating)):
-        arg.float_value = float(value)
+        fval = float(value)
+        arg.float_value = fval
+        # Argument.float_value is 32-bit; fall back to JSON when float32 loses precision (e.g. GHz freqs).
+        if math.isfinite(fval) and arg.float_value != fval:
+            arg.json_value = json.dumps(fval, separators=(",", ":"))
     elif isinstance(value, str):
         arg.string_value = value
     elif isinstance(value, (bytes, bytearray, memoryview)):

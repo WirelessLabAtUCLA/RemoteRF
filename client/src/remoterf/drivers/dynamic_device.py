@@ -1476,6 +1476,7 @@ _DRIVERS_DIR = Path(__file__).parent
 _NATIVE_CLASSES = {
     "adalm_pluto": ("Pluto",),
     "adalm_pluto_mimo": ("PlutoMIMO",),
+    "pluto_phaser": ("PlutoPhaser",),
     "rtl_sdr": ("RtlSdr",),
     "hackrf": ("HackRF",),
     "krakensdr": ("KrakenSDR",),

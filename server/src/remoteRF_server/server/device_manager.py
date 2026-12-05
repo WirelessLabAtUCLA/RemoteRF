@@ -832,6 +832,7 @@ def _load_all_drivers() -> None:
     builtins = {importlib.util.resolve_name(module, __package__): label for label, module in (
         ("built-in pluto driver", "..common.idl.pluto_schema"),
         ("built-in pluto mimo driver", "..common.idl.pluto_mimo_schema"),
+        ("built-in Pluto Phaser driver", "..drivers.pluto_phaser.pluto_phaser_schema"),
         ("built-in usrp driver", "..drivers.usrp.usrp_schema"),
         ("built-in rtl_sdr driver", "..drivers.rtl_sdr.rtl_sdr_schema"),
         ("built-in hackrf driver", "..drivers.hackrf.hackrf_schema"),

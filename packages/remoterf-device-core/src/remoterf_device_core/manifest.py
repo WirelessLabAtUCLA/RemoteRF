@@ -34,6 +34,7 @@ from .digest import schema_digest  # noqa: F401  (re-exported)
 BUILTIN_MODULES = (
     "remoterf_device_core.drivers.adalm_pluto.pluto_schema",
     "remoterf_device_core.drivers.adalm_pluto.pluto_mimo_schema",
+    "remoterf_device_core.drivers.pluto_phaser.pluto_phaser_schema",
     "remoterf_device_core.drivers.hackrf.hackrf_schema",
     "remoterf_device_core.drivers.rtl_sdr.rtl_sdr_schema",
     "remoterf_device_core.drivers.ti_mmwave.ti_mmwave_schema",

@@ -320,7 +320,7 @@ def _seed_default_usrp_phaser_driver() -> None:
     )
 
 
-_NATIVE_TYPES = frozenset({"bluetooth", "gps", "krakensdr", "rfbeam_kmd7", "ti_awr6843", "wifi"})
+_NATIVE_TYPES = frozenset({"bluetooth", "gps", "krakensdr", "pluto_phaser", "rfbeam_kmd7", "ti_awr6843", "wifi"})
 
 
 def _load_all_drivers(required_types: set[str]) -> None:

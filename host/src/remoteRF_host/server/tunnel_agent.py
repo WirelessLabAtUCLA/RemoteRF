@@ -395,6 +395,8 @@ def _coerce_argument(v: Any) -> Any:
     if isinstance(v, float):
         a = generic_pb2.Argument()
         a.float_value = float(v)
+        if math.isfinite(v) and a.float_value != v:
+            a.json_value = json.dumps(v, separators=(",", ":"))
         return a
 
     return _argument_string(str(v))

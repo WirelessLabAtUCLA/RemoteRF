@@ -22,6 +22,7 @@ SCHEMAS = {
     "rtl_sdr": "remoteRF_server.drivers.rtl_sdr.rtl_sdr_schema:RtlSdrSchema",
     "ti_mmwave": "remoteRF_server.drivers.ti_mmwave.ti_mmwave_schema:TiMmWaveSchema",
     "adalm_pluto_mimo": "remoterf_device_core.drivers.adalm_pluto.pluto_mimo_schema:PlutoMIMOSchema",
+    "pluto_phaser": "remoterf_device_core.drivers.pluto_phaser.pluto_phaser_schema:PlutoPhaserSchema",
     "bluetooth": "remoterf_device_core.drivers.bluetooth.bluetooth_schema:BluetoothSchema",
     "gps": "remoterf_device_core.drivers.gps.gps_schema:GpsSchema",
     "krakensdr": "remoterf_device_core.drivers.krakensdr.krakensdr_schema:KrakenSDRSchema",

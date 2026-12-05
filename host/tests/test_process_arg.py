@@ -30,6 +30,15 @@ class ProcessArgTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertEqual(unmap_arg(map_arg(value)), value)
 
+    def test_float64_precision_is_preserved_without_changing_proto(self) -> None:
+        for value in (10.418418e9, 10.045e9, 0.1, np.float64(12.618418e9)):
+            encoded = map_arg(value)
+            self.assertEqual(encoded.WhichOneof("value"), "json_value")
+            self.assertEqual(unmap_arg(encoded), float(value))
+        self.assertEqual(map_arg(1.5).WhichOneof("value"), "float_value")
+        self.assertEqual(unmap_arg(map_arg(float("inf"))), float("inf"))
+        self.assertTrue(np.isnan(unmap_arg(map_arg(float("nan")))))
+
     def test_ndarray_and_list_array_compatibility(self) -> None:
         real = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
         complex_arr = np.array([1 + 2j, 3 + 4j], dtype=np.complex64)
