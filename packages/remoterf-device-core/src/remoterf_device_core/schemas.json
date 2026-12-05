@@ -36,6 +36,12 @@
   "v2": null
  },
  {
+  "device_type": "pluto_phaser",
+  "driver_version": "0.1.0",
+  "v1": "sha256:f3607fa18b81ec66a9e6b6a3b4233028bfbdaad9929564ad5e1ea79cab21a453",
+  "v2": null
+ },
+ {
   "device_type": "rfbeam_kmd7",
   "driver_version": "0.2.0",
   "v1": "sha256:a83ef756c00700b1be9eb4ec049725cbd66e2ebfb2f70a637fe397af4d1ddef7",

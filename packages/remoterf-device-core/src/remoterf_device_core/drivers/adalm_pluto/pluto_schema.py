@@ -439,6 +439,8 @@ class PlutoSchema(DeviceSchema):
     device_type = "adalm_pluto"
     client_class = "Pluto"
     driver_version = "0.0.5"
+    _EXTRA_LOCKOUT_RX_METHODS: frozenset[str] = frozenset()
+    _EXTRA_LOCKOUT_TX_METHODS: frozenset[str] = frozenset()
     _fir_rate = None  # the rate whose pyadi FIR this schema last loaded
     _freq_state = None
     _freq_power_epoch = None
@@ -848,6 +850,8 @@ class PlutoSchema(DeviceSchema):
             n = samples.shape[-1]
             if n > cfg["tx_max_buffer_samples"]:
                 refuse(f"TX buffer of {n} samples is larger than this device's limit of {cfg['tx_max_buffer_samples']}.")
+        if name in self._EXTRA_LOCKOUT_TX_METHODS and not cfg["tx_enabled"]:
+            refuse("TX is disabled on this device (receive-only).")
         if start:
             if not cfg["tx_enabled"]:
                 refuse("TX is disabled on this device (receive-only).")
@@ -888,7 +892,8 @@ class PlutoSchema(DeviceSchema):
                 if (self._broken and method_name not in _STOP_METHODS | {"call_power_down"}
                         and not (ex and ex.kind == "get")):
                     raise RemoteRFPolicyError(_BROKEN_MESSAGE)
-            if (not (ex and ex.kind == "get") and method_name not in _LOCKOUT_METHODS
+            allowed_methods = _LOCKOUT_METHODS | self._EXTRA_LOCKOUT_RX_METHODS | self._EXTRA_LOCKOUT_TX_METHODS
+            if (not (ex and ex.kind == "get") and method_name not in allowed_methods
                     and method_name not in self._lockouts["lockout_allow_methods"]):
                 self._lockout_refuse(
                     f"{method_name[:1].upper() + method_name[1:]} is not allowed on this device while lockouts are set.", bypass)
