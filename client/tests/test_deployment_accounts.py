@@ -1,6 +1,6 @@
 from uuid import uuid4
 from pathlib import Path
-from unittest.mock import patch, Mock
+from unittest.mock import patch, MagicMock, Mock
 import json
 import grpc
 import httpx
@@ -333,7 +333,7 @@ def test_failed_new_login_does_not_retain_another_session():
     transport = Mock()
     transport.origin = "https://home.example"
     transport.request.return_value = caps()
-    store = Mock()
+    store = MagicMock()
     backend = HttpsJsonAccountBackend(
         transport.origin, transport=transport, store=store
     )
@@ -343,6 +343,79 @@ def test_failed_new_login_does_not_retain_another_session():
         backend.login("different-user", "wrong password")
     assert backend.credentials is None
     store.clear.assert_called_once()
+
+
+def test_parallel_processes_sharing_a_login_refresh_once():
+    import threading
+    import time
+
+    subject = str(uuid4())
+    lock = threading.Lock()
+    posted = []
+
+    def session(n):
+        return {
+            "deployment_id": ID, "subject_id": subject, "username": "jdoe",
+            "access_token": f"a{n}", "refresh_token": f"r{n}", "token_type": "Bearer",
+            "access_expires_at": 10**12 if n else 0, "refresh_expires_at": 10**12,
+        }
+
+    class Transport:
+        origin = "https://home.example"
+
+        def request(self, method, path, **kwargs):
+            if method == "GET" and path.startswith("/.well-known"):
+                c = caps()
+                c["supported_operations"] = sorted({*c["supported_operations"], "ACC:refresh_session"})
+                return c
+            assert path.endswith("/refresh")
+            with lock:
+                posted.append(kwargs["data"]["refresh_token"])
+                if kwargs["data"]["refresh_token"] != "r0":
+                    raise AccountBackendError("refresh_token_reused")
+            time.sleep(0.2)  # siblings reach refresh() meanwhile
+            return session(1)
+
+    CredentialStore(Transport.origin, ID, keyring_backend=False).save(session(0))
+    # Separate stores (own lock file handles), as in separate CLI processes.
+    backends = []
+    for _ in range(4):
+        backend = HttpsJsonAccountBackend(
+            Transport.origin, transport=Transport(),
+            store=CredentialStore(Transport.origin, ID, keyring_backend=False),
+        )
+        backend.credentials = backend.store.load()
+        backends.append(backend)
+    start = threading.Barrier(len(backends))
+    got = []
+
+    def run(backend):
+        start.wait()
+        got.append(backend._access())
+
+    threads = [threading.Thread(target=run, args=(b,)) for b in backends]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+    assert posted == ["r0"]
+    assert got == ["a1"] * 4
+    assert all(b.credentials == session(1) for b in backends)
+    assert CredentialStore(Transport.origin, ID, keyring_backend=False).load() == session(1)
+
+
+def test_credential_lock_is_reentrant_and_times_out():
+    store = CredentialStore("https://a.example", ID, keyring_backend=False)
+    other = CredentialStore("https://a.example", ID, keyring_backend=False)
+    with store.lock():
+        with store.lock():
+            store.clear()
+        with pytest.raises(ValidationError) as caught:
+            with other.lock(timeout=0.1):
+                pass
+        assert caught.value.sent is False
+    with other.lock(timeout=0.1):
+        pass
 
 
 @pytest.mark.parametrize(
