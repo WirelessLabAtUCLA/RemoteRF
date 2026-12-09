@@ -3,6 +3,9 @@
 import hashlib
 import os
 import tempfile
+import threading
+import time
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 from remoterf_federation_core import (
@@ -13,6 +16,14 @@ from remoterf_federation_core import (
 )
 
 NAMESPACE = "remoterf-deployment"
+# Longer than the 50 s /refresh budget, so a waiter outlasts a sibling's refresh.
+LOCK_TIMEOUT_SECONDS = 60.0
+
+
+class CredentialLockTimeout(ValidationError):
+    """Another process held the saved login too long; nothing was sent."""
+
+    sent = False
 
 
 def root():
@@ -31,6 +42,40 @@ def keyring_if_enabled():
     except Exception:  # noqa: BLE001 - an unusable keyring means "file"
         pass
     return None
+
+
+def _acquire_file_lock(fd, timeout):
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise CredentialLockTimeout(
+                    "Another remoterf process is using the saved login; try again"
+                ) from None
+            time.sleep(0.05)
+
+
+def _release_file_lock(fd):
+    if os.name == "nt":
+        import msvcrt
+
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_UN)
 
 
 def private_write(path, value):
@@ -119,6 +164,36 @@ class CredentialStore:
         # Default is the owner-only file: the same on every OS, and it never
         # pops an OS credential prompt. The OS keyring is opt-in.
         self.keyring = keyring_backend if keyring_backend is not None else keyring_if_enabled()
+        self._thread_lock = threading.RLock()
+        self._lock_depth = 0
+
+    @contextmanager
+    def lock(self, timeout=LOCK_TIMEOUT_SECONDS):
+        """Exclusive across processes sharing this store; reentrant in-process.
+
+        Global revokes every session when a refresh token is presented twice,
+        so load -> /refresh -> save must not interleave between processes.
+        """
+        with self._thread_lock:
+            if self._lock_depth:
+                self._lock_depth += 1
+                try:
+                    yield
+                finally:
+                    self._lock_depth -= 1
+                return
+            self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            fd = os.open(self.directory / ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                _acquire_file_lock(fd, timeout)
+                self._lock_depth = 1
+                try:
+                    yield
+                finally:
+                    self._lock_depth = 0
+                    _release_file_lock(fd)
+            finally:
+                os.close(fd)
 
     def _key(self, subject):
         canonical_uuid(subject)
@@ -174,6 +249,10 @@ class CredentialStore:
         return value["credentials"]
 
     def clear(self):
+        with self.lock():
+            self._clear()
+
+    def _clear(self):
         selected = self.directory / "selected.json"
         if selected.exists():
             data = strict_json(selected.read_bytes())

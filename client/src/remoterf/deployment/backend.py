@@ -5,6 +5,7 @@ import time
 import inspect
 import threading
 import base64
+from contextlib import contextmanager
 from remoterf_federation_core import (
     DEVICE_AGGREGATION_TIMEOUT_SECONDS,
     DEVICE_RPC_CLIENT_TIMEOUT_SECONDS,
@@ -104,6 +105,13 @@ class HttpsJsonAccountBackend(DeploymentAccountBackend):
         self._refresh_lock = threading.RLock()
         self._framed = False  # this deployment answered a device RPC with a raw frame
 
+    @contextmanager
+    def _session_lock(self):
+        # Thread lock first, then the store's cross-process file lock: other
+        # processes sharing this saved login must not post the same token.
+        with self._refresh_lock, self.store.lock():
+            yield
+
     def _operation(self, name):
         if name not in self.capabilities["supported_operations"]:
             raise AccountBackendError("Operation unavailable at this account home")
@@ -162,24 +170,25 @@ class HttpsJsonAccountBackend(DeploymentAccountBackend):
 
     def login(self, login, password):
         self._operation("ACC:login")
-        self.credentials = None
-        self.store.clear()
-        pair = self._validate_session(
-            self.transport.request(
-                "POST",
-                self.base + "/login",
-                data={"login": login, "password": password},
-            )
-        )
-        # Bind to authenticated /me before persisting or exposing the session.
-        self.credentials = pair
-        try:
-            self.me()
-        except Exception:
+        with self._session_lock():
             self.credentials = None
-            raise
-        self.store.save(self.credentials)
-        return self.credentials
+            self.store.clear()
+            pair = self._validate_session(
+                self.transport.request(
+                    "POST",
+                    self.base + "/login",
+                    data={"login": login, "password": password},
+                )
+            )
+            # Bind to authenticated /me before persisting or exposing the session.
+            self.credentials = pair
+            try:
+                self.me()
+            except Exception:
+                self.credentials = None
+                raise
+            self.store.save(self.credentials)
+            return self.credentials
 
     def resume(self):
         value = self.store.load()
@@ -191,7 +200,7 @@ class HttpsJsonAccountBackend(DeploymentAccountBackend):
 
     def refresh(self):
         self._operation("ACC:refresh_session")
-        with self._refresh_lock:
+        with self._session_lock():
             if not self.credentials:
                 raise AccountBackendError("Log in first")
             # Another process sharing the store may have rotated this pair (its
@@ -476,14 +485,15 @@ class HttpsJsonAccountBackend(DeploymentAccountBackend):
 
     def logout(self):
         self._operation("ACC:logout")
-        if self.credentials:
-            self.transport.request(
-                "POST",
-                self.base + "/logout",
-                data={"refresh_token": self.credentials["refresh_token"]},
-            )
-        self.credentials = None
-        self.store.clear()
+        with self._session_lock():
+            if self.credentials:
+                self.transport.request(
+                    "POST",
+                    self.base + "/logout",
+                    data={"refresh_token": self.credentials["refresh_token"]},
+                )
+            self.credentials = None
+            self.store.clear()
 
     def connected_apps(self):
         """AI apps (OAuth clients) this account has granted access."""

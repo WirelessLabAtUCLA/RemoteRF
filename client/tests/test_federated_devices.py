@@ -1,7 +1,7 @@
 """Gate H: the stock Client reaches federated devices only through its HOME."""
 
 import base64
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 from remoterf_federation_core import ValidationError, local_capabilities
@@ -29,7 +29,7 @@ def _backend(*ops):
     transport = Mock()
     transport.origin = "https://home.example"
     transport.request.return_value = _caps(*ops)
-    backend = HttpsJsonAccountBackend(transport.origin, transport=transport, store=Mock())
+    backend = HttpsJsonAccountBackend(transport.origin, transport=transport, store=MagicMock())
     backend.credentials = {"access_token": "acc", "access_expires_at": 10**12, "subject_id": HOME}
     return backend, transport
 
