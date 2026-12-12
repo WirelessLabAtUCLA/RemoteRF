@@ -81,17 +81,19 @@ class Binding:
 
 class Runtime:
     def __init__(self, registry, *, capacity=16, workers=4, action_capacity=64,
-                 timeout=30.0, timeouts=None, user_code=(), clock=time.monotonic):
+                 timeout=30.0, timeouts=None, user_code=(), clock=time.monotonic,
+                 park_timeout=10.0):
         # timeouts: operator {integration_id: {start|action|stop_timeout_s: seconds}}.
         timeouts = {key: dict(value) for key, value in (timeouts or {}).items()}
         if (not 1 <= workers <= capacity <= 64 or not 1 <= action_capacity <= 256
-                or not 0 < timeout < 3600
+                or not 0 < timeout < 3600 or not 0 < park_timeout < 3600
                 or any(not 0 < value < 3600 for row in timeouts.values() for value in row.values())):
             raise ValueError("invalid runtime bounds")
         self.registry = registry
         self.capacity = capacity
         self.action_capacity = action_capacity
         self.timeout = timeout
+        self.park_timeout = park_timeout
         self.timeouts = timeouts
         self.user_code = frozenset(user_code)
         self.clock = clock
@@ -104,6 +106,9 @@ class Runtime:
         self._work = _Pool(workers, capacity, "remoterf-integration")
         # Cleanup has reserved execution capacity independent of starts/actions.
         self._cleanup = _Pool(workers, capacity, "remoterf-cleanup")
+        # Emergency/fail-safe safe-park (PoE off) has dedicated bounded capacity
+        # so hung adapter or supervisor hooks can never block cutting RF power.
+        self._park = _Pool(workers, capacity * 2, "remoterf-park")
         self._exit = Event()
         self._watcher = Thread(target=self._watch, name="remoterf-integration-deadlines", daemon=True)
         self._watcher.start()
@@ -152,6 +157,8 @@ class Runtime:
                       active=True, cleanup=False, cleanup_attempted=False, released=False,
                       active_action=None, actions={}, action_keys={},
                       release_attempted=False, native_released=False,
+                      emergency_park_submitted=False, failsafe_park_submitted=False,
+                      park_succeeded=False, park_event=None,
                       deadline=self.clock() + self._timeout(integration_id, "start_timeout_s"),
                       context=Context(binding.device_id, binding.device_type, binding.generation,
                                       binding.work_dir, cancelled, selector=selector,
@@ -307,13 +314,6 @@ class Runtime:
                 self._phase(op, "preparing_resources")
                 binding.prepare()
                 self._check(op)
-            self._phase(op, "releasing_native")
-            op["release_attempted"] = True
-            binding.release_native()
-            if binding.native_released() is not True:
-                raise IntegrationError("recovery_required", "native release could not be verified")
-            op["native_released"] = True
-            self._check(op)
             self._phase(op, "loading_adapter")
             adapter = self.registry.create(op["integration"], op["context"])
             with self._lock:
@@ -321,6 +321,15 @@ class Runtime:
             self._check(op)
             self._phase(op, "validating")
             normalized = object_data(adapter.validate(op["profile"], op["configuration"]), max_bytes=MAX_REQUEST_BYTES)
+            self._check(op)
+            self._phase(op, "releasing_native")
+            with self._lock:
+                op["release_attempted"] = True
+            binding.release_native()
+            if binding.native_released() is not True:
+                raise IntegrationError("recovery_required", "native release could not be verified")
+            with self._lock:
+                op["native_released"] = True
             self._check(op)
             self._phase(op, "starting")
             adapter.start(op["profile"], normalized)
@@ -364,7 +373,67 @@ class Runtime:
                       deadline=self.clock() + 2 * self._timeout(op["integration"], "stop_timeout_s"))
             self._cleanup.queue.put_nowait(lambda: self._stop(op))
 
+    def _run_park_task(self, op, done):
+        try:
+            op["binding"].park_native()
+        except BaseException:
+            pass
+        else:
+            with self._lock:
+                op["park_succeeded"] = True
+        finally:
+            done.set()
+
+    def _submit_emergency_park(self, op):
+        """Schedule at most one nonblocking fail-safe park_native() from poll()."""
+        with self._lock:
+            if (op["released"] or op["park_succeeded"] or op["emergency_park_submitted"]
+                    or not (op["release_attempted"] or op["native_released"])
+                    or op["binding"].park_native is None):
+                return
+            op["emergency_park_submitted"] = True
+            done = Event()
+            op["park_event"] = done
+            self._park.queue.put_nowait(lambda: self._run_park_task(op, done))
+
+    def _run_bounded_park(self, op):
+        """Run or await a bounded fail-safe park_native(); never raises or releases the gate."""
+        with self._lock:
+            if (op["park_succeeded"]
+                    or not (op["release_attempted"] or op["native_released"])
+                    or op["binding"].park_native is None):
+                return
+            existing = op["park_event"]
+            if existing is not None and not existing.is_set():
+                done = existing
+            elif not op["failsafe_park_submitted"]:
+                op["failsafe_park_submitted"] = True
+                done = Event()
+                op["park_event"] = done
+                self._park.queue.put_nowait(lambda: self._run_park_task(op, done))
+            else:
+                done = existing
+        if done is not None:
+            done.wait(timeout=self.park_timeout)
+
+    def _wait_or_park_for_stop(self, op):
+        with self._lock:
+            done = op["park_event"]
+            succeeded = op["park_succeeded"]
+        if succeeded:
+            return
+        if done is not None:
+            if not done.wait(timeout=self.park_timeout):
+                raise IntegrationError("recovery_required", "native safe-park timed out")
+            with self._lock:
+                if op["park_succeeded"]:
+                    return
+        op["binding"].park_native()
+        with self._lock:
+            op["park_succeeded"] = True
+
     def _stop(self, op):
+        park_called = False
         try:
             binding = op["binding"]
             self._phase(op, "stopping")
@@ -386,6 +455,11 @@ class Runtime:
             # Reacquisition is runtime work, never hidden in a normal UHD call.
             # Expired sessions must not reacquire; the next holder opens normally.
             if op["native_released"] and binding.authority():
+                with self._lock:
+                    in_flight_park = op["park_event"]
+                if in_flight_park is not None and not in_flight_park.wait(timeout=self.park_timeout):
+                    park_called = True
+                    raise IntegrationError("recovery_required", "native safe-park timed out")
                 self._phase(op, "restoring_native")
                 try:
                     binding.restore_native()
@@ -400,15 +474,21 @@ class Runtime:
                 else:
                     # Authority can end during a cold native reacquisition.
                     if not binding.authority():
+                        with self._lock:
+                            op["park_succeeded"] = False
                         binding.release_native()
                         if binding.park_native is not None:
+                            park_called = True
                             binding.park_native()
+                            with self._lock:
+                                op["park_succeeded"] = True
                         if binding.native_released() is not True:
                             raise IntegrationError("recovery_required", "expired native reacquisition still owns resources")
             elif op["native_released"]:
                 if binding.park_native is not None:
                     self._phase(op, "restoring_native")
-                    binding.park_native()
+                    park_called = True
+                    self._wait_or_park_for_stop(op)
                 if binding.native_released() is not True:
                     raise IntegrationError("recovery_required", "native resources remain owned")
             self._phase(op, "releasing_lease")
@@ -418,8 +498,19 @@ class Runtime:
         except BaseException as exc:
             self._fail(op, exc)
         finally:
-            with self._lock:
-                op["cleanup"] = False
+            try:
+                with self._lock:
+                    needs_failsafe_park = (
+                        not op["released"]
+                        and not park_called
+                        and (op["release_attempted"] or op["native_released"])
+                        and op["binding"].park_native is not None
+                    )
+                if needs_failsafe_park:
+                    self._run_bounded_park(op)
+            finally:
+                with self._lock:
+                    op["cleanup"] = False
 
     def _owned(self, binding, operation_id):
         op = self._operations.get(operation_id)
@@ -495,6 +586,8 @@ class Runtime:
                     op.update(state="ERROR" if timed_out or op["error"] else "STOPPING",
                               error="timeout" if timed_out else op["error"])
                     self._schedule_cleanup(op)
+                    if op["active"] or (op["cleanup"] and timed_out):
+                        self._submit_emergency_park(op)
 
     def retire(self, binding):
         """Forget retry outcomes only when the entire session generation ends.
@@ -589,6 +682,6 @@ class Runtime:
             self._draining = True
             self._closed = True
             self._exit.set()
-            for pool in (self._work, self._cleanup):
+            for pool in (self._work, self._cleanup, self._park):
                 for _ in pool.threads:
                     pool.queue.put_nowait(None)

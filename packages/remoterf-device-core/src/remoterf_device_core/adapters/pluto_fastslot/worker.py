@@ -17,10 +17,13 @@ from pathlib import Path
 import re
 import signal
 import stat
+import sys
 import threading
 import time
 
 import numpy as np
+
+from remoterf_device_core.integrations._process_worker import _set_pdeathsig
 
 from .validator import (
     MIN_TX_GAIN_DB,
@@ -467,6 +470,8 @@ def run_plan(
     clock=time.monotonic,
     sleep=time.sleep,
     stop_check=None,
+    getppid=None,
+    parent_pid: int | None = None,
 ) -> dict:
     """Re-validate job, execute slotted TX/RX schedule on Pluto, publish CSV artifact."""
     selector, limits, cfg, action_timeout_s = _validate_job_common(job)
@@ -514,7 +519,15 @@ def run_plan(
 
     detector = _prepare_detector(raw_waveforms, slot_samples) if detect_enabled else None
 
+    getppid_fn = os.getppid if getppid is None else getppid
+    expected_ppid = getppid_fn() if parent_pid is None else parent_pid
+
+    def _parent_dead() -> bool:
+        return getppid_fn() != expected_ppid
+
     def _check_stop_and_deadline() -> None:
+        if _parent_dead():
+            raise _WorkerTerminated("parent process exited")
         if stop_check is not None and stop_check():
             raise _WorkerStopped("worker stop requested")
         if clock() >= job_deadline_s:
@@ -522,6 +535,8 @@ def run_plan(
 
     def _sleep_until(target_s: float) -> float:
         while True:
+            if _parent_dead():
+                raise _WorkerTerminated("parent process exited")
             if stop_check is not None and stop_check():
                 raise _WorkerStopped("worker stop requested")
             now = clock()
@@ -533,6 +548,9 @@ def run_plan(
             step = min(remaining, MAX_SLEEP_SLICE_S, max(0.0, job_deadline_s - now))
             if step > 0.0:
                 sleep(step)
+
+    if _parent_dead():
+        raise _WorkerTerminated("parent process exited")
 
     owned = radio is None
     if owned:
@@ -832,6 +850,8 @@ def _process_job_file(
     stop_check,
     clock=time.monotonic,
     sleep=time.sleep,
+    getppid=None,
+    parent_pid: int | None = None,
 ) -> bool:
     """Validate and execute one queued job file; return True if stop was requested."""
     job_stem = f"run-{run_num}"
@@ -858,6 +878,8 @@ def _process_job_file(
             clock=clock,
             sleep=sleep,
             stop_check=stop_check,
+            getppid=getppid,
+            parent_pid=parent_pid,
         )
         write_json_atomic(result_path, summary)
     except _WorkerStopped:
@@ -888,11 +910,19 @@ def run_worker_loop(
     poll_interval_s: float = WORKER_POLL_INTERVAL_S,
     clock=time.monotonic,
     sleep=time.sleep,
+    getppid=None,
+    parent_pid: int | None = None,
 ) -> int:
     """Connect once, verify serial, probe FastLock, signal readiness, and serve jobs."""
     work_dir = Path(work_dir)
     if not work_dir.is_absolute() or not work_dir.is_dir() or work_dir.is_symlink():
         raise ValueError("work_dir must be an absolute existing directory")
+
+    getppid_fn = os.getppid if getppid is None else getppid
+    expected_ppid = getppid_fn() if parent_pid is None else parent_pid
+
+    def _parent_dead() -> bool:
+        return getppid_fn() != expected_ppid
 
     startup_spec = read_json_file(work_dir / "worker.json")
     startup_selector, startup_limits, _startup_cfg, _action_timeout_s = _validate_job_common(startup_spec)
@@ -906,6 +936,9 @@ def run_worker_loop(
     ready_path = work_dir / "ready.json"
     stop_path = work_dir / "stop"
 
+    if _parent_dead():
+        raise _WorkerTerminated("parent process exited")
+
     owned = radio is None
     if owned:
         radio = _connect_pluto(startup_selector["uri"])
@@ -916,6 +949,8 @@ def run_worker_loop(
             _initial_quiet(radio)
             fastlock = find_fastlock_channels(radio) is not None
             quiet_radio(radio)
+            if _parent_dead():
+                raise _WorkerTerminated("parent process exited")
             if stop_path.exists():
                 return 0
             write_json_atomic(
@@ -929,6 +964,8 @@ def run_worker_loop(
             )
             seen_jobs: set[str] = set()
             while not stop_path.exists():
+                if _parent_dead():
+                    raise _WorkerTerminated("parent process exited")
                 found = _next_job(jobs_dir, seen_jobs)
                 if found is None:
                     sleep(poll_interval_s)
@@ -946,6 +983,8 @@ def run_worker_loop(
                     stop_check=stop_path.exists,
                     clock=clock,
                     sleep=sleep,
+                    getppid=getppid_fn,
+                    parent_pid=expected_ppid,
                 ):
                     break
         finally:
@@ -968,8 +1007,10 @@ def main(argv=None) -> int:
     parser.add_argument("--work-dir", required=True)
     args = parser.parse_args(argv)
     _install_sigterm_handler()
+    initial_ppid = os.getppid()
     try:
-        return run_worker_loop(Path(args.work_dir))
+        _set_pdeathsig(signal.SIGTERM)
+        return run_worker_loop(Path(args.work_dir), parent_pid=initial_ppid)
     except _WorkerTerminated:
         err = {"event": "error", "ok": False, "error": "worker terminated"}
         print(MARKER + json.dumps(err, separators=(",", ":"), allow_nan=False), flush=True)

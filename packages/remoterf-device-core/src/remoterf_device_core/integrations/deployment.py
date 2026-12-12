@@ -139,6 +139,37 @@ def inventory_pluto(record):
     }
 
 
+def lenient_pluto_poe(record):
+    """Extract lenient PoE power-off identity for an adalm_pluto record, else None.
+
+    Ignores unrelated init keys and lockout parse errors so startup/shutdown
+    safe-park can still cut PoE power when devices.yml was edited after a crash.
+    """
+    if not isinstance(record, dict):
+        return None
+    dtype = str(record.get('TYPE') or record.get('device_type') or '').strip().lower()
+    if dtype != 'adalm_pluto':
+        return None
+    init = record.get('INIT') if 'INIT' in record else record.get('init')
+    if not isinstance(init, dict):
+        return None
+    raw_port = init.get('poe_port')
+    if type(raw_port) is not str or not raw_port.strip():
+        return None
+    port = raw_port.strip()
+    raw_serial = init.get('serial')
+    serial = raw_serial.strip().lower() if type(raw_serial) is str and raw_serial.strip() else None
+    ips = _record_ipv4s({'INIT': init})
+    switch = str(init.get('poe_switch') or '192.168.88.1').strip() or '192.168.88.1'
+    return {
+        'init': dict(init),
+        'serial': serial,
+        'ips': ips,
+        'poe_port': port,
+        'poe_switch': switch,
+    }
+
+
 def scope_id(physical_id, session_id, generation, request_key=''):
     return sha256(json.dumps([physical_id, session_id, generation, request_key]).encode()).hexdigest()
 

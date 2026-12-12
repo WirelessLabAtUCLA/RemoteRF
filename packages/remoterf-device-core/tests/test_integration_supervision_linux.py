@@ -88,7 +88,7 @@ sys.path.insert(0, sys.argv[1])
 from remoterf_device_core.integrations.supervision import CgroupSupervisor
 supervisor = CgroupSupervisor(sys.argv[2], sys.argv[3])
 scope = supervisor.create('orphan')
-process = scope.launch([sys.executable, '-I', '-S', '-c', 'import time; print("READY", flush=True); time.sleep(60)'],
+process = scope.launch([sys.executable, '-I', '-S', '-c', 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print("READY", flush=True); time.sleep(60)'],
                       env={}, cwd=sys.argv[4])
 limit = time.monotonic() + 5
 while b'READY' not in scope.log_tail(process, 'stdout'):
@@ -135,7 +135,7 @@ lease = gate.reserve(session='qualification-not-a-bearer', generation=1,
 gate.persist(lease)
 supervisor = CgroupSupervisor(sys.argv[2], state / 'processes')
 scope = supervisor.create('operator-test')
-process = scope.launch([sys.executable, '-I', '-S', '-c', 'import time; print("READY", flush=True); time.sleep(60)'],
+process = scope.launch([sys.executable, '-I', '-S', '-c', 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print("READY", flush=True); time.sleep(60)'],
                       env={}, cwd=sys.argv[4])
 limit = time.monotonic() + 5
 while b'READY' not in scope.log_tail(process, 'stdout'):
