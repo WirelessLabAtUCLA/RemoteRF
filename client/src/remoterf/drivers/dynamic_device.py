@@ -103,7 +103,9 @@ def fetch_idl(
         from ..core.v2_errors import RemoteRFProtocolError, RemoteRFReservationError, RemoteRFTransportError
 
         try:
-            return _lab_schema(fetch_schema_v2(str(token)))
+            schema_v2 = _lab_schema(fetch_schema_v2(str(token)))
+            if _is_v2_client_driver(schema_v2):
+                return schema_v2
         except (RemoteRFProtocolError, RemoteRFReservationError):
             # The selected device may only publish v1 (for example Pluto), or
             # the token drives a partner lab's device, which an older home
@@ -150,6 +152,12 @@ def fetch_idl(
             # _write_v1_driver_files); a v2 schema is hashed, so left as is.
             schema["federated"] = True
     return schema
+
+
+def _is_v2_client_driver(schema: dict) -> bool:
+    """True when a v2 schema is a full generated v2 client driver (UHD), not an integration-only v2 surface."""
+    family = (schema.get("native_api") or {}).get("family")
+    return not family or family == "uhd-python"
 
 
 def _lab_schema(schema):

@@ -81,12 +81,13 @@ def _text(request, key, limit=128):
 
 class Controller:
     def __init__(self, configuration=None, *, state_dir=None, journal=None, supervisor=None,
-                 unavailable=None, installed_mapping=None):
+                 unavailable=None, installed_mapping=None, device_contexts=None):
         self.config = configuration or Configuration()
         self.registry = self.config.registry
         self.state_dir = Path(state_dir) if state_dir else None
         self.journal, self.supervisor = journal, supervisor
         self.installed_mapping = dict(installed_mapping or {})
+        self.device_contexts = dict(device_contexts or {})
         self.unavailable = unavailable
         self._lock = RLock()
         self._runtime = None
@@ -95,6 +96,13 @@ class Controller:
         self._starts = {}  # (session, original generation, request key) -> binding
         self._pending_closes = {}  # binding key -> bounded deferred cleanup job
         self._stopping = False
+
+    @staticmethod
+    def _session_device_type(session):
+        schema = getattr(session, 'schema_v2', None)
+        if isinstance(schema, dict) and schema.get('device_type'):
+            return str(schema['device_type'])
+        return 'usrp'
 
     def capabilities(self):
         reason = (self.unavailable or (None if self.config.enabled else 'integration_disabled')
@@ -106,6 +114,8 @@ class Controller:
         mapping = self.config.physical_mapping(records, unresolved=self.journal.records() if self.journal else ())
         if mapping != self.installed_mapping:
             raise IntegrationError('inventory_changed', 'physical alias mapping changed; drain and restart before reloading')
+        if self.device_contexts and self.config.device_contexts(records) != self.device_contexts:
+            raise IntegrationError('inventory_changed', 'configured device selector or limits changed; drain and restart before reloading')
         return mapping
 
     def _reap(self):
@@ -147,13 +157,14 @@ class Controller:
                 if session.closed or root is None:
                     raise IntegrationError('expired', 'the owning session ended')
                 generation = root.generation
+            device_type = self._session_device_type(session)
             if method == 'integration_list':
                 _fields(request, optional=('cursor', 'limit'))
                 limit = request.get('limit', 8)
                 cursor = request.get('cursor', '')
                 if type(limit) is not int or not 1 <= limit <= 8 or type(cursor) is not str or len(cursor) > 128:
                     raise IntegrationError('invalid_request', 'invalid discovery page')
-                rows = self.registry.discover(device_id=str(session.gid), device_type='usrp')
+                rows = self.registry.discover(device_id=str(session.gid), device_type=device_type)
                 result = {**self.capabilities(), 'generation': generation, 'integrations': [], 'next_cursor': None}
                 for row in rows:
                     row['configured'] = row['enabled']
@@ -188,7 +199,7 @@ class Controller:
                     raise IntegrationError('overloaded', 'application starts are draining')
                 if self.unavailable or self.supervisor is None or self.journal is None:
                     raise IntegrationError('supervision_unavailable', 'application process supervision is unavailable')
-                self.registry.validate_start(integration_id, device_id=str(session.gid), device_type='usrp',
+                self.registry.validate_start(integration_id, device_id=str(session.gid), device_type=device_type,
                                              profile=profile, configuration=request['configuration'])
                 retry_key = (session.session_id, requested_generation, request_key)
                 binding = self._starts.get(retry_key)
@@ -211,7 +222,18 @@ class Controller:
                                               self.config.timeouts.get(integration_id, {}).get('stop_timeout_s', 5.0))
                         binding = manager.integration_binding(session.session_id, work_dir=directory,
                                                               resources_released=scope.resources_released)
-                        binding = replace(binding, selector={'serial': self.config.devices[session.gid]['serial']},
+                        device_ctx = self.device_contexts.get(session.gid)
+                        if device_ctx is not None:
+                            selector = dict(device_ctx['selector'])
+                            device_limits = device_ctx['device_limits']
+                        elif device_type == 'adalm_pluto':
+                            selector = (dict(binding.selector) if binding.selector is not None
+                                        else {'serial': self.config.devices[session.gid]['serial']})
+                            device_limits = binding.device_limits
+                        else:
+                            selector = {'serial': self.config.devices[session.gid]['serial']}
+                            device_limits = None
+                        binding = replace(binding, selector=selector, device_limits=device_limits,
                                           processes=scope, prepare=scope.prepare, resource_owner=owner,
                                           finalize=scope.stop_if_prepared, resource_failure=scope.resource_failure)
                         self._bindings[binding_key] = (binding, scope)
@@ -359,8 +381,24 @@ def initialize(manager, access, records, root):
                     # A crash after hardware release can leave a verified-empty
                     # scope. It is safe to finish removing that resource record.
                     orphan.close()
+        unresolved = journal.records()
+        if unresolved:
+            by_physical = {physical: gid for gid, physical in mapping.items()}
+            for physical_id in sorted(unresolved):
+                if not physical_id.startswith('adalm_pluto:serial:'):
+                    continue
+                gid = by_physical.get(physical_id)
+                rec = records.get(gid) if gid is not None else None
+                if rec is None:
+                    raise IntegrationError('recovery_required', 'unresolved Pluto owner is missing from inventory')
+                try:
+                    from remoterf_device_core.drivers.adalm_pluto.poe import power_down_pluto_init
+                    power_down_pluto_init(rec.get('INIT') or {}, config_root=root)
+                except Exception:
+                    raise IntegrationError('recovery_required', 'failed to power off PoE Pluto with unresolved owner') from None
         manager.integrations = Controller(configuration, state_dir=state, journal=journal, supervisor=supervisor,
-                                          unavailable=config_error, installed_mapping=mapping)
+                                          unavailable=config_error, installed_mapping=mapping,
+                                          device_contexts=configuration.device_contexts(records))
         return manager.integrations
     except BaseException:
         try:

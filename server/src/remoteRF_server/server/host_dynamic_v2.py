@@ -51,6 +51,21 @@ from .v2_errors import (
 )
 
 
+def _root_type_id(schema_v2: dict | None) -> str:
+    if isinstance(schema_v2, dict):
+        for item in schema_v2.get("objects") or ():
+            if (
+                isinstance(item, dict)
+                and item.get("kind") == "remote_handle"
+                and (item.get("ownership") or {}).get("root")
+                and item.get("python_path")
+            ):
+                return str(item["python_path"])
+        if schema_v2.get("device_type") == "adalm_pluto":
+            return "adi.Pluto"
+    return "uhd.usrp.MultiUSRP"
+
+
 def lab_copy(gid: int, device: VirtualDevice, *, version: str = "v1"):
     """The lab's own schema for a host device whose driver is a built-in (its
     host reported, this session, the manifest hash this lab's class also has
@@ -285,7 +300,14 @@ class HostDynamicV2Proxy:
             grpc_pb2.OpenSessionResponse,
         )
         if response.session_id and not response.error.code:
-            handles = {response.device_handle: "uhd.usrp.MultiUSRP"} if response.device_handle else {}
+            resp_schema = schema_v2
+            if resp_schema is None and response.schema_json:
+                try:
+                    resp_schema = json.loads(response.schema_json)
+                except Exception:
+                    resp_schema = None
+            root_type = _root_type_id(resp_schema)
+            handles = {response.device_handle: root_type} if response.device_handle else {}
             route = HostSessionRoute(
                 session_id=response.session_id,
                 gid=gid,
@@ -314,7 +336,7 @@ class HostDynamicV2Proxy:
             with self._lock:
                 owner = route.handles.get(request.handle)
             if owner is None and request.handle == route.root_handle:
-                owner = "uhd.usrp.MultiUSRP"
+                owner = _root_type_id(route.schema_v2)
             self._check_lab_v2_blocked_tags(route, owner, request.method)
         response = self._forward(
             route,

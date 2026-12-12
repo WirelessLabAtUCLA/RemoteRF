@@ -178,7 +178,55 @@ def _arguments(physical_id=None, lease=None, owner_id=None, timeout=5):
         raise IntegrationError('invalid_request', 'invalid bounded recovery request')
 
 
-def recover(state_dir, cgroup_root, *, physical_id, lease, timeout=5):
+def _load_devices_yaml(config_root):
+    path = Path(config_root) / 'devices.yml'
+    if not path.is_file():
+        return {}
+    try:
+        import yaml
+        data = yaml.safe_load(path.read_text(encoding='utf-8')) or {}
+    except Exception:
+        raise RecoveryError() from None
+    devices = data.get('devices')
+    if not isinstance(devices, list):
+        raise RecoveryError()
+    records = {}
+    for item in devices:
+        if not isinstance(item, dict) or 'device_id' not in item:
+            continue
+        try:
+            gid = int(item['device_id'])
+        except (TypeError, ValueError):
+            continue
+        dtype = str(item.get('device_type') or '').strip().lower()
+        init = item.get('init') or {}
+        if dtype and isinstance(init, dict):
+            records[gid] = {'TYPE': dtype, 'INIT': init}
+    return records
+
+
+def _power_off_pluto_for_recovery(physical_id, state_dir, *, config_root=None, records=None):
+    from .deployment import inventory_pluto
+    from ..drivers.adalm_pluto.poe import power_down_pluto_init
+
+    root = Path(config_root) if config_root is not None else (
+        Path(state_dir).parents[1] if Path(state_dir).parent.name == 'db' else Path(state_dir)
+    )
+    inv = records if records is not None else _load_devices_yaml(root)
+    matches = []
+    for rec in inv.values():
+        info = inventory_pluto(rec)
+        if info is not None and info['physical_id'] == physical_id:
+            matches.append(rec)
+    if len(matches) != 1:
+        raise RecoveryError()
+    try:
+        power_down_pluto_init(matches[0]['INIT'], config_root=root)
+    except Exception:
+        raise RecoveryError() from None
+
+
+def recover(state_dir, cgroup_root, *, physical_id, lease, timeout=5, config_root=None, records=None):
     _arguments(physical_id=physical_id, lease=lease, timeout=timeout)
     journal = _journal(state_dir)
     supervisor = None
@@ -196,6 +244,9 @@ def recover(state_dir, cgroup_root, *, physical_id, lease, timeout=5):
         scope = supervisor.reopen(owner)
         if not scope.stop(timeout=timeout) or not scope.resources_released():
             raise RecoveryError()
+        if physical_id.startswith('adalm_pluto:serial:'):
+            # Safe-park PoE Pluto by cutting power before clearing ownership.
+            _power_off_pluto_for_recovery(physical_id, state_dir, config_root=config_root, records=records)
         # Reported, not blocking: processes are verified gone and fetch is scope-bound.
         try:
             artifacts.discard(Path(state_dir) / 'work' / owner)
@@ -265,6 +316,7 @@ def main(argv=None):
         if name == 'recover':
             sub.add_argument('--physical-id', required=True)
             sub.add_argument('--lease', required=True)
+            sub.add_argument('--config-root', type=Path, default=None)
         if name == 'cleanup-orphan':
             sub.add_argument('--owner-id', required=True)
         if name != 'inspect':
@@ -275,7 +327,7 @@ def main(argv=None):
             result = inspect(args.state_dir, args.cgroup_root)
         elif args.command == 'recover':
             result = recover(args.state_dir, args.cgroup_root, physical_id=args.physical_id,
-                             lease=args.lease, timeout=args.timeout)
+                             lease=args.lease, timeout=args.timeout, config_root=args.config_root)
         else:
             result = cleanup_orphan(args.state_dir, args.cgroup_root, owner_id=args.owner_id, timeout=args.timeout)
         print(json.dumps(object_data(result), sort_keys=True))

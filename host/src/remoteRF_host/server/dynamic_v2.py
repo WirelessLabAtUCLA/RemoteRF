@@ -73,6 +73,22 @@ from .v2_errors import (
 
 _HANDLE_PREFIX_BYTES = 32
 _MAX_ASYNC_EVENTS = 256
+_INTEGRATION_ROOT_TYPE_IDS = frozenset({"uhd.usrp.MultiUSRP", "adi.Pluto"})
+
+
+def _root_type_id(schema_v2: Mapping[str, Any] | None) -> str:
+    if isinstance(schema_v2, Mapping):
+        for item in schema_v2.get("objects") or ():
+            if (
+                isinstance(item, Mapping)
+                and item.get("kind") == "remote_handle"
+                and (item.get("ownership") or {}).get("root")
+                and item.get("python_path")
+            ):
+                return str(item["python_path"])
+        if schema_v2.get("device_type") == "adalm_pluto":
+            return "adi.Pluto"
+    return "uhd.usrp.MultiUSRP"
 _MAX_SAMPLE_PAYLOAD_BYTES = 4 * 1024 * 1024
 _MAX_SESSIONS = 64
 _MAX_HANDLES_PER_SESSION = 64
@@ -813,7 +829,7 @@ class SessionManager:
         )
         session.handles[root_handle] = HandleEntry(
             handle=root_handle,
-            type_id="uhd.usrp.MultiUSRP",
+            type_id=_root_type_id(schema_v2),
             value=live_schema.device,
             parent=None,
             generation=self._next_generation(),
@@ -1406,8 +1422,8 @@ class SessionManager:
                 request = validate_arguments(args, positional_args, overload_id=overload_id)
                 session = self.get(session_id)
                 entry = self.get_handle(session, handle)
-                if handle != session.root_handle or entry.type_id != "uhd.usrp.MultiUSRP":
-                    raise IntegrationError("unsupported_device", "integration methods require the owning USRP root")
+                if handle != session.root_handle or entry.type_id not in _INTEGRATION_ROOT_TYPE_IDS:
+                    raise IntegrationError("unsupported_device", "integration methods require an owning radio root")
                 if not any(item['owner'] == entry.type_id and item['name'] == method_name
                            for item in session.schema_v2['methods']):
                     raise IntegrationError("unsupported", "generic integration API is not declared by this driver")

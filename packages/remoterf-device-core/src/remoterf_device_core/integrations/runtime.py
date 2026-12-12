@@ -8,6 +8,7 @@ No Python timeout is treated as termination of native work.
 from __future__ import annotations
 
 import base64
+from collections.abc import Mapping
 from dataclasses import dataclass
 from hashlib import sha256
 import json
@@ -18,7 +19,7 @@ import time
 from uuid import uuid4
 
 from . import artifacts
-from .contract import Context
+from .contract import Context, freeze_device_limits
 from .ownership import Gate
 from .payload import IntegrationError, MAX_FETCH_REPLY_BYTES, MAX_REQUEST_BYTES, object_data
 
@@ -74,6 +75,8 @@ class Binding:
     resource_owner: str | None = None
     finalize: object = None
     resource_failure: object = None
+    device_limits: Mapping | None = None
+    park_native: object = None
 
 
 class Runtime:
@@ -156,7 +159,8 @@ class Runtime:
                                       user_code=integration_id in self.user_code,
                                       start_timeout_s=self._timeout(integration_id, "start_timeout_s"),
                                       action_timeout_s=self._timeout(integration_id, "action_timeout_s"),
-                                      stop_timeout_s=self._timeout(integration_id, "stop_timeout_s")),
+                                      stop_timeout_s=self._timeout(integration_id, "stop_timeout_s"),
+                                      device_limits=freeze_device_limits(binding.device_limits)),
                       details={})
             self._operations[op["id"]] = op
             self._keys[key] = op["id"]
@@ -389,8 +393,12 @@ class Runtime:
                     binding.release_native()
                     if binding.native_released() is not True:
                         raise IntegrationError("recovery_required", "expired native reacquisition still owns resources")
-            elif op["native_released"] and binding.native_released() is not True:
-                raise IntegrationError("recovery_required", "native resources remain owned")
+            elif op["native_released"]:
+                if binding.native_released() is not True:
+                    raise IntegrationError("recovery_required", "native resources remain owned")
+                if binding.park_native is not None:
+                    self._phase(op, "restoring_native")
+                    binding.park_native()
             self._phase(op, "releasing_lease")
             binding.gate.release(op["lease"], verify=binding.resources_released)
             with self._lock:

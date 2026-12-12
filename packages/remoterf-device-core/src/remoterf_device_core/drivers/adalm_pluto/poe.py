@@ -20,6 +20,7 @@ adi.Pluto handle, so whatever a schema method touches powers the Pluto up and
 connects first; power_down() cuts its switch port.
 """
 
+from pathlib import Path
 import socket
 import struct
 import threading
@@ -130,6 +131,7 @@ class PoePluto:
             _serial=str(serial or "").strip(),
             _switch={"switch": switch, "user": user, "password": password},
             _pluto=None,
+            _powered=False,
             _power_off_failed=False,
             _power_epoch=0,
             fault=None,  # message of the last failed boot; None once a boot succeeds
@@ -137,13 +139,15 @@ class PoePluto:
         )
 
     def __repr__(self):
-        return f"<PoE Pluto {self.uri} on {self._port}, {'on' if self._pluto is not None else 'off'}>"
+        on = self._pluto is not None or vars(self).get("_powered", False)
+        return f"<PoE Pluto {self.uri} on {self._port}, {'on' if on else 'off'}>"
 
     def _poe(self, on):
         # The switch API occasionally times out; a lost power-off leaves the Pluto on.
         for attempt in range(3):
             try:
                 res = set_poe(port=self._port, on=on, **self._switch)
+                vars(self)["_powered"] = bool(on)
                 if not on:
                     vars(self)["_power_epoch"] = vars(self).get("_power_epoch", 0) + 1
                 return res
@@ -162,7 +166,7 @@ class PoePluto:
     def power_state(self):
         if self.fault:
             return "fault"
-        return "on" if self._pluto is not None else "standby"
+        return "on" if (self._pluto is not None or vars(self).get("_powered", False)) else "standby"
 
     def power_up(self):
         with self._lock:
@@ -211,6 +215,19 @@ class PoePluto:
             raise RuntimeError(f"{self.uri} on {self._port} is Pluto {found}, expected {self._serial}")
         vars(self)["_pluto"] = pluto
 
+    def release_context(self):
+        """Drop the lab's libiio context without cutting PoE power.
+
+        Leaves PoE power bookkeeping intact so the sidecar can take over the
+        powered radio and a subsequent power_down() still cuts the switch port.
+        """
+        with self._lock:
+            pluto = vars(self).get("_pluto")
+            if pluto is not None:
+                vars(self)["_powered"] = True
+                vars(self)["_pluto"] = None
+                del pluto
+
     def power_down(self):
         """Cut power. The Pluto boots with default settings: sample rate, LOs,
         gains and rx_buffer_size are all reset by the next power_up()."""
@@ -252,19 +269,15 @@ def is_poe(init):
     return str(init.get("poe", init.get("POE", ""))).strip().lower() in ("true", "yes", "1")
 
 
-def poe_pluto_from_init(init):
-    """A PoE Pluto from a devices.yml ``init:`` block, switched off (its default state).
-
-    init: serial, poe: true, ip (the Pluto's static ipaddr_eth), poe_port (switch
-    port, e.g. ether5), optional poe_switch (192.168.88.1) and poe_user (admin).
-    The switch password is read from <config root>/poe_switch_password.
-    """
+def make_poe_pluto(init, *, config_root=None):
+    """Construct a PoePluto from an init mapping without touching the switch."""
     ip = str(init.get("ip") or "").strip()
     port = str(init.get("poe_port") or "").strip()
     if not ip or not port:
         raise ValueError("a PoE Pluto needs init.ip and init.poe_port")
-    pw_file = get_remoterf_root() / "poe_switch_password"
-    pluto = PoePluto(
+    root = Path(config_root) if config_root is not None else get_remoterf_root()
+    pw_file = root / "poe_switch_password"
+    return PoePluto(
         ip=ip,
         port=port,
         serial=init.get("serial", ""),
@@ -272,8 +285,27 @@ def poe_pluto_from_init(init):
         user=str(init.get("poe_user") or "admin"),
         password=pw_file.read_text().strip() if pw_file.exists() else "",
     )
+
+
+def power_down_pluto_init(init, *, config_root=None):
+    """Cut PoE power for a Pluto init block, raising on any power-off failure."""
+    pluto = make_poe_pluto(init, config_root=config_root)
+    pluto.power_down()
+    if vars(pluto).get("_power_off_failed"):
+        raise RuntimeError(f"PoE power-off failed on {pluto._port}")
+    return pluto
+
+
+def poe_pluto_from_init(init):
+    """A PoE Pluto from a devices.yml ``init:`` block, switched off (its default state).
+
+    init: serial, poe: true, ip (the Pluto's static ipaddr_eth), poe_port (switch
+    port, e.g. ether5), optional poe_switch (192.168.88.1) and poe_user (admin).
+    The switch password is read from <config root>/poe_switch_password.
+    """
+    pluto = make_poe_pluto(init)
     try:
         pluto.power_down()
     except Exception as e:
-        print(f"Warning: could not switch PoE Pluto {pluto.uri} off on {port}: {e}")
+        print(f"Warning: could not switch PoE Pluto {pluto.uri} off on {pluto._port}: {e}")
     return pluto

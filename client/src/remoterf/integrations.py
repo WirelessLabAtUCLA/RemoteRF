@@ -1,7 +1,7 @@
-"""Convenience wrapper for application integrations on an owning USRP root.
+"""Convenience wrapper for application integrations on an owning radio root.
 
-Wraps an existing ``MultiUSRP`` (never a token) and its seven
-``integration_*`` methods::
+Wraps an existing ``MultiUSRP`` or ``Pluto`` root (never a raw token) and the
+seven ``integration_*`` methods::
 
     with OaiGnb(radio) as gnb:          # starts, waits for RUNNING, stops on exit
         print(gnb.health())
@@ -16,6 +16,7 @@ import base64
 import json
 import time
 import uuid
+import weakref
 
 import numpy as np
 
@@ -33,10 +34,55 @@ class IntegrationError(RuntimeError):
         self.code = code
 
 
+class _V2SessionRoot:
+    """Dynamic v2 integration session wrapper for v1 client roots (e.g. adi.Pluto)."""
+
+    def __init__(self, transport, session_id, handle):
+        self._transport = transport
+        self._session_id = session_id
+        self._handle = handle
+        self.closed = False
+        self._finalizer = weakref.finalize(self, _V2SessionRoot._finalize, transport, session_id)
+
+    @staticmethod
+    def _finalize(transport, session_id):
+        try:
+            transport.close_session(session_id)
+        except Exception:
+            pass
+
+    def invoke(self, method, request):
+        result, _ = self._transport.invoke(
+            self._session_id,
+            self._handle,
+            method,
+            {"request": request},
+            overload_id="request",
+        )
+        return result
+
+    def close(self):
+        if self.closed:
+            return False
+        self.closed = True
+        self._finalizer.detach()
+        return self._transport.close_session(self._session_id)
+
+
+def _open_v2_session(token):
+    from .core.dynamic_v2_transport import DynamicV2Transport
+    from .drivers.dynamic_v2 import validate_schema_v2
+
+    transport = DynamicV2Transport(token=token)
+    schema = validate_schema_v2(transport.get_schema(token))
+    opened = transport.open_session(token, schema["schema_hash"])
+    return _V2SessionRoot(transport, opened["session_id"], opened["device_handle"])
+
+
 class App:
     def __init__(self, radio, integration_id, profile, **config):
         self.__dict__.update(_radio=radio, _id=integration_id, _profile=profile,
-                             _config=dict(config), _start=None, _op=None, _actions=None)
+                             _config=dict(config), _start=None, _op=None, _actions=None, _v2=None)
 
     def __setattr__(self, name, value):
         if name.startswith("_") or hasattr(type(self), name):
@@ -65,10 +111,28 @@ class App:
     def operation_id(self):
         return self._op
 
+    def _ensure_v2(self):
+        v2 = self._v2
+        if v2 is not None and not v2.closed:
+            return v2
+        v2 = _open_v2_session(self._radio.token)
+        self.__dict__["_v2"] = v2
+        return v2
+
     def _rpc(self, method, request):
         """A server refusal carries details.integration_code; raise it as IntegrationError."""
         try:
+            direct = getattr(self._radio, method, None)
+            if callable(direct):
+                return direct(request)
+            if getattr(self._radio, "virtual", False):
+                raise IntegrationError("unsupported_device", "application integrations require a real lab radio")
+            token = getattr(self._radio, "token", None)
+            if isinstance(token, str) and token:
+                return self._ensure_v2().invoke(method, request)
             return getattr(self._radio, method)(request)
+        except IntegrationError:
+            raise
         except Exception as exc:
             details = getattr(exc, "details", None)
             code = details.get("integration_code") if isinstance(details, dict) else None
@@ -165,13 +229,22 @@ class App:
         self._rpc("integration_stop", {"operation_id": self._op})
         return self._poll({"operation_id": self._op}, lambda s: s["released"], timeout_s)
 
+    def close(self):
+        v2 = self._v2
+        if v2 is not None:
+            self.__dict__["_v2"] = None
+            v2.close()
+
     def __enter__(self):
         if self._op is None:
             self.start()
         return self
 
     def __exit__(self, *exc):
-        self.stop()
+        try:
+            self.stop()
+        finally:
+            self.close()
 
 
 class OaiGnb(App):

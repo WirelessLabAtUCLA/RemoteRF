@@ -520,6 +520,8 @@ def _connect_from_record(rec: Dict[str, Any], *, connect: bool = True):
         return (None, ident, dtype)
 
     schema = schema_cls()
+    if pluto and callable(getattr(schema, "bind_inventory", None)):
+        schema.bind_inventory(init_kwargs)
     schema.bind(raw_dev)
     if cfg is not None or (pluto and callable(getattr(schema, "configure_lockouts", None))):
         try:

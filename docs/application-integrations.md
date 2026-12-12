@@ -13,17 +13,22 @@ opening. Starts require explicit operator enablement in `integrations.json`; a
 caller cannot supply it through RPC. Implementation and deterministic tests are
 not deployment approval or hardware qualification.
 
-The current activation scope is one serial-addressed, lab-local plain `usrp`.
-Host-attached integrations return `unsupported_host`; Phaser and ambiguous or
-composite selectors cannot activate applications. Their existing native routes
-remain supported. Host integration execution is deferred. The bundled OAI gNB/UE
-adapter and opt-in user code (below) are for internal testing only.
+The current activation scope covers serial-addressed, lab-local plain `usrp`
+and lab-local PoE `adalm_pluto` radios. Host-attached integrations return
+`unsupported_host`; USB (non-PoE) Plutos, `adalm_pluto_mimo`, `pluto_phaser`,
+`usrp_phaser`, and ambiguous or composite selectors cannot activate
+applications. Their existing native routes remain supported. Host integration
+execution is deferred. The bundled OAI gNB/UE adapter and opt-in user code
+(below) are for internal testing only.
 
-## Public API on the existing USRP root
+## Public API on the existing radio root
 
 All seven methods accept one required `request: dict` and return a plain dictionary.
-They use existing Dynamic v2 Invoke transport and the owning `MultiUSRP` session;
-there is no second token-taking root or independent application reservation.
+They use existing Dynamic v2 Invoke transport on the owning `MultiUSRP` or
+`adi.Pluto` session; there is no second token-taking root or independent
+application reservation. `remoterf.integrations.App` wraps either root directly
+(opening a Dynamic v2 session over the owning reservation token for v1 `Pluto`
+client objects).
 
 | Method | Request fields | Result |
 |---|---|---|
@@ -156,8 +161,11 @@ does not modify stock USRP manifests, transport dispatch or client generation.
 
 Construction must be side-effect free. Frozen `Context` supplies `device_id`,
 `device_type`, `generation`, an owned `work_dir`, cancellation event, trusted
-`selector` (currently the exact serial), and owner-bound `processes`. It contains
-no reservation token or native UHD object. Never take another device selector,
+`selector` (`{"serial": "..."}` for USRP, `{"serial": "<hex>", "uri": "ip:<ip>"}`
+for PoE Pluto), optional read-only `device_limits` (frozen parsed Pluto lockouts
+from `devices.yml`, or `None` for USRPs and devices with no lockouts; never
+settable from remote requests), and owner-bound `processes`. It contains no
+reservation token or native radio object. Never take another device selector,
 executable, arbitrary environment or file path from an unvalidated remote input.
 
 Use `context.processes.launch(argv, env=..., cwd=context.work_dir)` with an
@@ -335,7 +343,8 @@ This example stays disabled:
   "enabled": false,
   "manifests": ["integrations/acme_receiver.json"],
   "devices": {
-    "7": {"serial": "EXACT_SERIAL", "integrations": ["org.acme.receiver"]}
+    "7": {"serial": "EXACT_SERIAL", "integrations": ["org.acme.receiver"]},
+    "101": {"device_type": "adalm_pluto", "serial": "104473b80a160019efff2c005a01be9b75", "integrations": ["org.acme.pluto_app"]}
   },
   "cgroup_root": "/sys/fs/cgroup/operator-delegated/remoterf",
   "limits": {"org.acme.receiver": {"memory_mib": 1024, "max_pids": 256,
@@ -373,16 +382,22 @@ process owners still block unsafe startup even if configuration/package files
 were removed. Disabled configuration with no unresolved owner adds no selector
 restrictions to existing raw inventories.
 
-For activation, configured gids must match inventory serials. Every alias of a
-configured physical serial shares one durable gate. Broad/address/composite or
-Phaser selectors are rejected while this mapping is active because overlap
-cannot be ruled out. Changes to the installed physical alias mapping require a
-drained restart; inventory reload cannot introduce an unfenced alias. An active
-native session, legacy inventory object, child handle, worker, opening alias or
-unfinished cleanup prevents handoff before existing UHD resources are released.
-Audit the entire inventory before activation: even an unrelated broad/address/
-composite USRP or Phaser record can make the enabled mapping fail with
-`ambiguous_hardware`. The disabled, owner-free path keeps its existing behavior.
+For activation, configured gids must match inventory serials. USRP entries omit
+`device_type` (or specify `"usrp"`); PoE Pluto entries specify
+`"device_type": "adalm_pluto"` with the hex serial (normalized lowercase to
+`adalm_pluto:serial:<serial>`). Only `adalm_pluto` rows with `poe: true`, a hex
+`serial`, an IPv4 `ip`, and allowed keys (`serial`, `poe`, `ip`, `poe_port`,
+`poe_switch`, `poe_user`, and valid Pluto lockout keys) qualify; USB Plutos,
+`adalm_pluto_mimo`, and `pluto_phaser` never qualify. Every alias of a
+configured USRP serial shares one durable gate, and broad/address/composite or
+USRP Phaser selectors are rejected while a USRP mapping is active. If a
+configured PoE Pluto shares its serial or IPv4 address with any other inventory
+row, mapping fails with `ambiguous_hardware`. Changes to the installed physical
+mapping, selector or limits require a drained restart; inventory reload cannot
+introduce an unfenced alias. An active native session, legacy inventory object,
+child handle, worker, opening alias or unfinished cleanup prevents handoff
+before existing native resources are released. Audit the entire inventory before
+activation. The disabled, owner-free path keeps its existing behavior.
 
 Operator enablement is the only activation gate: top-level `enabled: true`, the
 adapter manifest listed in `manifests`, and the integration ID listed for the
@@ -431,6 +446,26 @@ reacquisition run outside RPC locks. Stop/expiry waits for active hooks to finis
 timeout records failure without pretending code stopped. Native reacquisition
 occurs only for still-valid authority and refreshes metadata/root generation.
 Radio settings and continuous timestamps are **not** preserved promises.
+
+### PoE ADALM-Pluto handoff and safe-park
+
+PoE Plutos require a physical power-off safe-park at every return to native
+control or recovery:
+
+- **Release (`release_native`)**: drops the lab's libiio context via
+  `PoePluto.release_context()` and detaches the session device **without**
+  cutting PoE power, leaving the powered radio ready for the sidecar.
+- **Restore and expiry safe-park (`restore_native` / expired cleanup)**: cuts
+  PoE power (`power_down()`) **first** to guarantee any AD9361 DDS tone or TX
+  buffer left running by a hung or killed sidecar is physically silenced, and
+  only then rebuilds the standby native session schema with configured lockouts.
+  If `power_down()` fails or reports `_power_off_failed`, cleanup raises
+  `recovery_required` and keeps the hardware owner unresolved rather than
+  returning the radio in an unknown TX state.
+- **Startup and offline recovery**: server startup reconciliation and offline
+  operator recovery (`remoterf_device_core.integrations.operator recover`) cut
+  PoE power for any unresolved `adalm_pluto:serial:<hex>` owner before ownership
+  can be cleared, failing closed if power-off cannot be verified.
 
 Close invalidates public native handles immediately but retains real resources
 until active calls/workers end. A refused handoff leaves ordinary UHD usable.
@@ -509,10 +544,15 @@ Both **v1 and v2 stock hashes change**, including the v1 version metadata:
 
 | Driver | v1 | v2 |
 |---|---|---|
-| `usrp` | `sha256:f147c4398ef70624a877ddb0621ec9403c1f96418c56e275113cccbf76ab8b08` | `sha256:be1ffefaf1a6141aba81e396e76eb30226f50f46fea9f0ebd9f06eb2c32f4500` |
-| `usrp_phaser` | `sha256:466fd13e04a6d69723b21f3bce16937b55c174ef290a1af4bf05c2943bf79499` | `sha256:be5641a96dc99c3b8eb874fb6ee67ad6ac9549d19e2beab46899ed80eee8e895` |
+| `adalm_pluto` (`0.0.6`) | `sha256:37cba0240f486e7035e7d13a0fd3964f8e9167c45b0e1d09b7c62d8c92687283` | `sha256:19890a97e524f61fbc84e662bf96caff518aa8482c06c2c42e247903c6370c34` |
+| `usrp` (`0.0.9`) | `sha256:f147c4398ef70624a877ddb0621ec9403c1f96418c56e275113cccbf76ab8b08` | `sha256:be1ffefaf1a6141aba81e396e76eb30226f50f46fea9f0ebd9f06eb2c32f4500` |
+| `usrp_phaser` (`0.1.2`) | `sha256:466fd13e04a6d69723b21f3bce16937b55c174ef290a1af4bf05c2943bf79499` | `sha256:be5641a96dc99c3b8eb874fb6ee67ad6ac9549d19e2beab46899ed80eee8e895` |
 
-These supersede the `0.0.8`/`0.1.1` hashes (`7276bf3a…`/`61ba38ea…` v2).
+The `adalm_pluto` `0.0.6` hashes supersede `0.0.5` (`93097fbb…` v1, no v2) and
+must be approved on Global before any rollout using them. `adalm_pluto_mimo`,
+`pluto_phaser`, `usrp`, `usrp_phaser` and all other stock driver hashes are
+unchanged. The USRP hashes above supersede `0.0.8`/`0.1.1`
+(`7276bf3a…`/`61ba38ea…` v2).
 
 Review regenerated `schemas.json`, client snapshot/stub and schema hashes
 against the exact release build. Obtain required Global hash approvals **before

@@ -687,11 +687,18 @@ def test_dispatch_override_detection_contract():
 
 def test_schema_hashes_and_no_dynamic_v2():
     from remoterf_device_core import manifest
+    from remoterf_device_core.integrations.wire import INTEGRATION_METHODS
+
     pinned = {row["device_type"]: row for row in manifest.load()}
-    for cls in (PlutoSchema, PlutoMIMOSchema):
-        obj = cls()
-        assert obj.get_idl_hash() == pinned[cls.device_type]["v1"]
-        assert not hasattr(obj, "get_idl_v2")
+    pluto = PlutoSchema()
+    assert pluto.get_idl_hash() == pinned["adalm_pluto"]["v1"]
+    v2 = pluto.get_idl_v2()
+    assert v2["schema_hash"] == pinned["adalm_pluto"]["v2"]
+    assert {m["name"] for m in v2["methods"]} == set(INTEGRATION_METHODS)
+
+    mimo = PlutoMIMOSchema()
+    assert mimo.get_idl_hash() == pinned["adalm_pluto_mimo"]["v1"]
+    assert not hasattr(mimo, "get_idl_v2")
 
 
 def test_configure_does_not_boot_off_poe_and_getter_boot_settles():
