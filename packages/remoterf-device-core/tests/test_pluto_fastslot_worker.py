@@ -1,0 +1,820 @@
+"""Worker tests with a fake Pluto object (no hardware, no libiio)."""
+from __future__ import annotations
+
+import base64
+import csv
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import threading
+import time
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from remoterf_device_core.adapters.pluto_fastslot.validator import (
+    MIN_TX_GAIN_DB,
+    serialize_device_limits,
+    validate_configuration,
+)
+from remoterf_device_core.adapters.pluto_fastslot.worker import (
+    MARKER,
+    run_plan,
+    run_probe,
+    run_worker_loop,
+    sanitize_error,
+    write_json_atomic,
+)
+
+
+class _Attr:
+    def __init__(self, name: str, log: list):
+        self._name = name
+        self._log = log
+        self._value = ""
+
+    @property
+    def value(self):
+        return self._value
+
+    @value.setter
+    def value(self, val):
+        self._value = str(val)
+        self._log.append((self._name, str(val)))
+
+
+class FakePluto:
+    """Strict fake adi.Pluto recording every write, TX/RX call, and FastLock op."""
+
+    def __init__(
+        self,
+        *,
+        serial: str = "10447392da11",
+        fastlock: bool = True,
+        rx_queue: list[np.ndarray] | None = None,
+        fail_on_tx_call: int | None = None,
+        fail_on_rx_call: int | None = None,
+        on_tx=None,
+    ):
+        self._ctx = SimpleNamespace(attrs={"hw_serial": serial})
+        self.fastlock_ops: list[tuple[str, str]] = []
+        self.events: list[tuple[str, object]] = []
+        self.tx_calls: list[dict] = []
+        self.rx_calls: list[dict] = []
+        self.lo_writes: list[tuple[str, int]] = []
+        self.kernel_buffers_count: int | None = None
+        self._rx_queue = list(rx_queue or [])
+        self._fail_on_tx_call = fail_on_tx_call
+        self._fail_on_rx_call = fail_on_rx_call
+        self._on_tx = on_tx
+
+        self._tx_lo = 2_400_000_000
+        self._rx_lo = 2_400_000_000
+        self._sample_rate = 2_000_000
+        self._tx_gain = -10.0
+        self._rx_gain = 0.0
+        self._gain_mode = "slow_attack"
+        self._rx_buffer_size = 1024
+        self._tx_cyclic_buffer = False
+        self._loopback = 0
+        self._dds_scales = [0.5, 0.5, 0.5, 0.5]
+        self._dds_enabled = [1, 1, 1, 1]
+        self.dds_ever_enabled = False
+        self.cyclic_ever_enabled = False
+        self.rf_loopback_ever_enabled = False
+        self.tx_buffer_destroyed = 0
+        self.rx_buffer_destroyed = 0
+        self.disable_dds_calls = 0
+        self.rx_enabled_channels = [0]
+        self.tx_enabled_channels = [0]
+        self.closed = False
+
+        self._rxadc = SimpleNamespace(set_kernel_buffers_count=self._set_kbuf)
+
+        if fastlock:
+            rx_ch = SimpleNamespace(
+                attrs={
+                    "fastlock_store": _Attr("rx_store", self.fastlock_ops),
+                    "fastlock_recall": _Attr("rx_recall", self.fastlock_ops),
+                }
+            )
+            tx_ch = SimpleNamespace(
+                attrs={
+                    "fastlock_store": _Attr("tx_store", self.fastlock_ops),
+                    "fastlock_recall": _Attr("tx_recall", self.fastlock_ops),
+                }
+            )
+            chans = {("altvoltage0", True): rx_ch, ("altvoltage1", True): tx_ch}
+        else:
+            rx_ch = SimpleNamespace(attrs={"frequency": _Attr("rx_freq", self.fastlock_ops)})
+            tx_ch = SimpleNamespace(attrs={"frequency": _Attr("tx_freq", self.fastlock_ops)})
+            chans = {("altvoltage0", True): rx_ch, ("altvoltage1", True): tx_ch}
+        self._ctrl = SimpleNamespace(find_channel=lambda name, out=False: chans.get((name, out)))
+
+    def _set_kbuf(self, count: int):
+        self.kernel_buffers_count = count
+        self.events.append(("kernel_buffers", count))
+
+    @property
+    def ctx(self):
+        return self._ctx
+
+    @property
+    def sample_rate(self):
+        return self._sample_rate
+
+    @sample_rate.setter
+    def sample_rate(self, value):
+        assert type(value) is int
+        self._sample_rate = value
+        self.events.append(("sample_rate", value))
+
+    @property
+    def rx_lo(self):
+        return self._rx_lo
+
+    @rx_lo.setter
+    def rx_lo(self, value):
+        assert type(value) is int
+        self._rx_lo = value
+        self.lo_writes.append(("rx", value))
+        self.events.append(("rx_lo", value))
+
+    @property
+    def tx_lo(self):
+        return self._tx_lo
+
+    @tx_lo.setter
+    def tx_lo(self, value):
+        assert type(value) is int
+        self._tx_lo = value
+        self.lo_writes.append(("tx", value))
+        self.events.append(("tx_lo", value))
+
+    @property
+    def tx_hardwaregain_chan0(self):
+        return self._tx_gain
+
+    @tx_hardwaregain_chan0.setter
+    def tx_hardwaregain_chan0(self, value):
+        self._tx_gain = float(value)
+        self.events.append(("tx_gain", float(value)))
+
+    @property
+    def rx_hardwaregain_chan0(self):
+        return self._rx_gain
+
+    @rx_hardwaregain_chan0.setter
+    def rx_hardwaregain_chan0(self, value):
+        assert self._gain_mode == "manual"
+        self._rx_gain = float(value)
+        self.events.append(("rx_gain", float(value)))
+
+    @property
+    def gain_control_mode_chan0(self):
+        return self._gain_mode
+
+    @gain_control_mode_chan0.setter
+    def gain_control_mode_chan0(self, value):
+        self._gain_mode = value
+        self.events.append(("gain_mode", value))
+
+    @property
+    def rx_buffer_size(self):
+        return self._rx_buffer_size
+
+    @rx_buffer_size.setter
+    def rx_buffer_size(self, value):
+        assert type(value) is int
+        self._rx_buffer_size = value
+        self.events.append(("rx_buffer_size", value))
+
+    @property
+    def tx_cyclic_buffer(self):
+        return self._tx_cyclic_buffer
+
+    @tx_cyclic_buffer.setter
+    def tx_cyclic_buffer(self, value):
+        if value:
+            self.cyclic_ever_enabled = True
+        self._tx_cyclic_buffer = bool(value)
+
+    @property
+    def loopback(self):
+        return self._loopback
+
+    @loopback.setter
+    def loopback(self, value):
+        if value == 2:
+            self.rf_loopback_ever_enabled = True
+        self._loopback = value
+
+    @property
+    def dds_scales(self):
+        return list(self._dds_scales)
+
+    @dds_scales.setter
+    def dds_scales(self, value):
+        if any(v != 0 for v in value):
+            self.dds_ever_enabled = True
+        self._dds_scales = list(value)
+
+    @property
+    def dds_enabled(self):
+        return list(self._dds_enabled)
+
+    @dds_enabled.setter
+    def dds_enabled(self, value):
+        if any(v for v in value):
+            self.dds_ever_enabled = True
+        self._dds_enabled = list(value)
+
+    def dds_single_tone(self, *args, **kwargs):
+        self.dds_ever_enabled = True
+        raise AssertionError("dds_single_tone must never be called")
+
+    def dds_dual_tone(self, *args, **kwargs):
+        self.dds_ever_enabled = True
+        raise AssertionError("dds_dual_tone must never be called")
+
+    def disable_dds(self):
+        self.disable_dds_calls += 1
+        self._dds_enabled = [0, 0, 0, 0]
+        self.events.append(("disable_dds", self.disable_dds_calls))
+
+    def tx_destroy_buffer(self):
+        self.tx_buffer_destroyed += 1
+        self.events.append(("tx_destroy_buffer", self.tx_buffer_destroyed))
+
+    def rx_destroy_buffer(self):
+        self.rx_buffer_destroyed += 1
+        self.events.append(("rx_destroy_buffer", self.rx_buffer_destroyed))
+
+    def tx(self, samples):
+        idx = len(self.tx_calls)
+        if self._fail_on_tx_call is not None and idx == self._fail_on_tx_call:
+            raise OSError("injected TX hardware fault")
+        self.tx_calls.append({"len": len(samples), "tx_gain": self._tx_gain, "samples": np.array(samples)})
+        self.events.append(("tx", len(samples)))
+        if self._on_tx is not None:
+            self._on_tx(idx)
+
+    def rx(self):
+        idx = len(self.rx_calls)
+        if self._fail_on_rx_call is not None and idx == self._fail_on_rx_call:
+            raise OSError("injected RX hardware fault")
+        if self._rx_queue:
+            data = self._rx_queue.pop(0)
+        else:
+            data = np.zeros(self._rx_buffer_size, dtype=np.complex128)
+        self.rx_calls.append({"len": len(data)})
+        self.events.append(("rx", len(data)))
+        return data
+
+    def close(self):
+        self.closed = True
+
+
+class FakeClock:
+    def __init__(self, step_s: float = 0.0001):
+        self.now = 100.0
+        self._step = step_s
+
+    def __call__(self) -> float:
+        t = self.now
+        self.now += self._step
+        return t
+
+    def sleep(self, dt: float) -> None:
+        if dt > 0:
+            self.now += dt
+
+
+def _encode_iq(samples: np.ndarray) -> str:
+    arr = np.asarray(samples, dtype=np.complex128)
+    interleaved = np.empty(arr.size * 2, dtype="<i2")
+    interleaved[0::2] = np.round(arr.real).astype("<i2")
+    interleaved[1::2] = np.round(arr.imag).astype("<i2")
+    return base64.b64encode(interleaved.tobytes()).decode("ascii")
+
+
+def _make_job(
+    *,
+    serial: str = "10447392da11",
+    channels: list[int] | None = None,
+    schedule: str = "t0:p0 r1 i",
+    repeat: int = 1,
+    slot_samples: int = 512,
+    slot_period_us: int = 1000,
+    waveforms: dict[str, str] | None = None,
+    detect: bool = False,
+    lbt_threshold_db: float = -60.0,
+    artifact_name: str = "run-0001.csv",
+    job_id: str = "run-0001",
+    limits_override: dict | None = None,
+    no_lockouts: bool = False,
+    tx_gain_db: float = -15.0,
+) -> dict:
+    if no_lockouts:
+        serialized_limits = serialize_device_limits(None)
+    else:
+        limits = {
+            "tx_min_freq": 902_000_000,
+            "tx_max_freq": 928_000_000,
+            "tx_max_gain_db": -10.0,
+            "tx_enabled": True,
+        }
+        if limits_override:
+            limits.update(limits_override)
+        serialized_limits = serialize_device_limits(limits)
+    if waveforms is None:
+        waveforms = {"p0": _encode_iq(np.full(64, 4096 + 0j))}
+    cfg = validate_configuration(
+        "slotted",
+        {
+            "sample_rate": 2_000_000,
+            "slot_samples": slot_samples,
+            "slot_period_us": slot_period_us,
+            "channels": channels if channels is not None else [915_000_000, 920_000_000],
+            "tx_gain_db": tx_gain_db,
+            "rx_gain_db": 25.0,
+            "waveforms": waveforms,
+            "schedule": schedule,
+            "repeat": repeat,
+            "lbt_threshold_db": lbt_threshold_db,
+            "detect": detect,
+        },
+        device_limits=serialized_limits,
+    )
+    return {
+        "mode": "run",
+        "job_id": job_id,
+        "selector": {"serial": serial, "uri": "ip:192.168.4.101"},
+        "device_limits": serialized_limits,
+        "profile": "slotted",
+        "configuration": cfg,
+        "action_timeout_s": 30.0,
+        "artifact_name": artifact_name,
+    }
+
+
+def _wait_for(predicate, timeout_s: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.005)
+    raise AssertionError("condition not met before timeout")
+
+
+def test_probe_checks_serial_fastlock_and_quiets_radio():
+    job = _make_job()
+    radio_fl = FakePluto(serial="10447392da11", fastlock=True)
+    res_fl = run_probe(job, radio=radio_fl)
+    assert res_fl == {"event": "probe", "ok": True, "serial": "10447392da11", "fastlock": True}
+    assert radio_fl.disable_dds_calls >= 1
+    assert radio_fl.tx_hardwaregain_chan0 == MIN_TX_GAIN_DB
+    assert not radio_fl.dds_ever_enabled
+    assert not radio_fl.tx_calls
+
+    radio_no_fl = FakePluto(serial="10447392da11", fastlock=False)
+    res_no_fl = run_probe(job, radio=radio_no_fl)
+    assert res_no_fl["fastlock"] is False
+
+
+def test_fastlock_path_safety_and_atomic_csv(tmp_path, monkeypatch):
+    job = _make_job(channels=[915_000_000, 920_000_000], schedule="t0:p0 r1 t1:p0 i", repeat=2)
+    radio = FakePluto(fastlock=True)
+    clock = FakeClock(step_s=0.00005)
+    artifacts_dir = tmp_path / "artifacts"
+
+    replace_calls = []
+    real_replace = os.replace
+
+    def spy_replace(src, dst):
+        replace_calls.append((Path(src).name, Path(dst).name))
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", spy_replace)
+    summary = run_plan(job, radio=radio, artifacts_dir=artifacts_dir, clock=clock, sleep=clock.sleep)
+
+    assert summary["ok"] is True
+    assert summary["fastlock"] is True
+    assert summary["slots"] == 8
+    assert summary["tx_slots"] == 4
+    assert summary["rx_slots"] == 2
+    assert summary["lbt_deferrals"] == 0
+    assert summary["artifacts"] == ["run-0001.csv"]
+    assert radio.kernel_buffers_count == 1
+
+    # Safety invariants: never DDS, cyclic TX, or RF loopback; DDS disabled first thing.
+    assert radio.events[0][0] == "disable_dds"
+    assert not radio.dds_ever_enabled
+    assert not radio.cyclic_ever_enabled
+    assert not radio.rf_loopback_ever_enabled
+    assert radio.tx_hardwaregain_chan0 == MIN_TX_GAIN_DB
+    assert radio.tx_buffer_destroyed >= 2  # initial + finally
+    assert radio.rx_buffer_destroyed >= 2
+
+    # Only validated frequencies written to LO, and only stored FastLock indexes recalled.
+    valid_freqs = {915_000_000, 920_000_000}
+    assert all(freq in valid_freqs for _, freq in radio.lo_writes)
+    stored = {val for op, val in radio.fastlock_ops if op.endswith("_store")}
+    recalled = {val for op, val in radio.fastlock_ops if op.endswith("_recall")}
+    assert stored == {"0", "1"}
+    assert recalled <= stored
+
+    # TX waveforms padded to constant slot_samples so pyadi buffer size never changes.
+    assert all(call["len"] == 512 for call in radio.tx_calls)
+    assert all(call["tx_gain"] == -15.0 for call in radio.tx_calls)
+
+    # Atomic CSV publication via temp + os.replace; no leftover temp files.
+    assert len(replace_calls) == 1
+    assert replace_calls[0][0].startswith(".run-0001.csv.")
+    assert replace_calls[0][1] == "run-0001.csv"
+    assert [p.name for p in artifacts_dir.iterdir()] == ["run-0001.csv"]
+
+    with (artifacts_dir / "run-0001.csv").open(encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    assert len(rows) == 8
+    assert [r["kind"] for r in rows] == ["tx", "rx", "tx", "idle", "tx", "rx", "tx", "idle"]
+
+
+def test_fallback_plain_lo_writes_when_fastlock_missing(tmp_path):
+    job = _make_job(channels=[912_000_000, 918_000_000], schedule="t0:p0 r1 t0:p0", repeat=1)
+    radio = FakePluto(fastlock=False)
+    clock = FakeClock(step_s=0.00005)
+    summary = run_plan(job, radio=radio, artifacts_dir=tmp_path / "artifacts", clock=clock, sleep=clock.sleep)
+
+    assert summary["ok"] is True
+    assert summary["fastlock"] is False
+    assert not radio.fastlock_ops
+    assert radio.lo_writes == [
+        ("rx", 912_000_000),
+        ("tx", 912_000_000),
+        ("rx", 918_000_000),
+        ("tx", 918_000_000),
+        ("rx", 912_000_000),
+        ("tx", 912_000_000),
+    ]
+    assert radio.tx_hardwaregain_chan0 == MIN_TX_GAIN_DB
+
+
+def test_lbt_transmit_vs_defer(tmp_path):
+    quiet_rx = np.zeros(512, dtype=np.complex128)
+    loud_rx = np.full(512, 200.0 + 0j, dtype=np.complex128)
+    job = _make_job(
+        channels=[915_000_000],
+        schedule="l0:p0 l0:p0",
+        repeat=1,
+        lbt_threshold_db=-60.0,
+    )
+    radio = FakePluto(rx_queue=[quiet_rx, loud_rx])
+    clock = FakeClock(step_s=0.00005)
+    summary = run_plan(job, radio=radio, artifacts_dir=tmp_path / "artifacts", clock=clock, sleep=clock.sleep)
+
+    assert summary["slots"] == 4
+    assert summary["rx_slots"] == 2
+    assert summary["tx_slots"] == 1
+    assert summary["lbt_deferrals"] == 1
+    assert len(radio.tx_calls) == 1
+
+    with (tmp_path / "artifacts" / "run-0001.csv").open(encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    assert [r["kind"] for r in rows] == ["lbt_rx", "lbt_tx", "lbt_rx", "lbt_defer"]
+    assert float(rows[0]["energy_dbfs"]) < -60.0
+    assert float(rows[2]["energy_dbfs"]) > -30.0
+
+
+def test_detect_fft_cross_correlation_finds_exact_offset_and_peak(tmp_path):
+    rng = np.random.default_rng(7)
+    wf_a = (rng.choice([-1, 1], size=64) * 4000).astype(np.complex128)
+    wf_b = (rng.choice([-1, 1], size=64) * 4000).astype(np.complex128)
+    rx_buf = np.zeros(512, dtype=np.complex128)
+    expected_offset = 137
+    rx_buf[expected_offset : expected_offset + 64] = wf_b * 0.25
+
+    job = _make_job(
+        channels=[915_000_000],
+        waveforms={"alpha": _encode_iq(wf_a), "beta": _encode_iq(wf_b)},
+        schedule="r0",
+        detect=True,
+    )
+    radio = FakePluto(rx_queue=[rx_buf])
+    clock = FakeClock(step_s=0.00005)
+    summary = run_plan(job, radio=radio, artifacts_dir=tmp_path / "artifacts", clock=clock, sleep=clock.sleep)
+    assert summary["ok"] is True
+
+    with (tmp_path / "artifacts" / "run-0001.csv").open(encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["detect_waveform"] == "beta"
+    assert int(row["detect_offset"]) == expected_offset
+    assert float(row["detect_peak"]) == pytest.approx(1.0, abs=1e-4)
+    assert int(row["detect_beta_offset"]) == expected_offset
+    assert float(row["detect_beta_peak"]) == pytest.approx(1.0, abs=1e-4)
+    assert float(row["detect_alpha_peak"]) < 0.6
+
+
+def test_finally_quiets_radio_after_injected_exception(tmp_path):
+    job = _make_job(schedule="t0:p0 t0:p0", repeat=1)
+    radio = FakePluto(fail_on_tx_call=1)
+    clock = FakeClock(step_s=0.00005)
+    artifacts_dir = tmp_path / "artifacts"
+
+    with pytest.raises(OSError, match="injected TX hardware fault"):
+        run_plan(job, radio=radio, artifacts_dir=artifacts_dir, clock=clock, sleep=clock.sleep)
+
+    assert len(radio.tx_calls) == 1
+    assert radio.tx_hardwaregain_chan0 == MIN_TX_GAIN_DB
+    assert radio.tx_buffer_destroyed >= 2
+    assert radio.rx_buffer_destroyed >= 2
+    assert radio.disable_dds_calls >= 2
+    assert all(v == 0 for v in radio.dds_scales)
+    assert not radio.dds_ever_enabled
+    assert not (artifacts_dir / "run-0001.csv").exists()
+
+
+def test_serial_mismatch_aborts_before_any_tx_or_config(tmp_path):
+    job = _make_job(serial="10447392da11", schedule="t0:p0")
+    radio = FakePluto(serial="deadbeef0000")
+
+    with pytest.raises(RuntimeError, match="hw_serial"):
+        run_plan(job, radio=radio, artifacts_dir=tmp_path / "artifacts")
+    assert not radio.tx_calls
+    assert not radio.rx_calls
+    assert not radio.lo_writes
+    assert not radio.events
+
+    with pytest.raises(RuntimeError, match="hw_serial"):
+        run_probe(job, radio=radio)
+    assert not radio.events
+
+    # Also verify run_worker_loop aborts before touching radio or writing ready.json.
+    write_json_atomic(tmp_path / "worker.json", job)
+    with pytest.raises(RuntimeError, match="hw_serial"):
+        run_worker_loop(tmp_path, radio=radio)
+    assert not radio.events
+    assert not (tmp_path / "ready.json").exists()
+
+
+def test_worker_revalidates_tampered_job_and_subprocess_rejects_bad_worker_spec(tmp_path):
+    job = _make_job()
+    job["configuration"]["channels"] = [902_000_000]
+    radio = FakePluto()
+
+    with pytest.raises(ValueError, match="TX refused"):
+        run_plan(job, radio=radio, artifacts_dir=tmp_path / "artifacts")
+    assert not radio.tx_calls
+    assert not radio.events
+
+    # Real subprocess invocation with -I -u -m on a tampered worker.json fails before connecting.
+    work_dir = tmp_path / "sub_tampered"
+    work_dir.mkdir()
+    write_json_atomic(work_dir / "worker.json", job)
+    proc = subprocess.run(
+        [
+            str(Path(sys.executable).absolute()),
+            "-I",
+            "-u",
+            "-m",
+            "remoterf_device_core.adapters.pluto_fastslot.worker",
+            "--work-dir",
+            str(work_dir),
+        ],
+        cwd=work_dir,
+        env={"LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"},
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc.returncode == 1
+    assert not (work_dir / "ready.json").exists()
+    marker_lines = [line for line in proc.stdout.splitlines() if line.startswith(MARKER)]
+    assert len(marker_lines) == 1
+    payload = json.loads(marker_lines[0][len(MARKER) :])
+    assert payload["ok"] is False
+    assert "TX refused" in payload["error"]
+
+    # Real subprocess also fails closed on partial lockouts (TX range without gain cap).
+    work_partial = tmp_path / "sub_partial"
+    work_partial.mkdir()
+    partial_spec = _make_job()
+    partial_spec["device_limits"] = {"tx_min_freq": 902e6, "tx_max_freq": 928e6}
+    write_json_atomic(work_partial / "worker.json", partial_spec)
+    proc2 = subprocess.run(
+        [
+            str(Path(sys.executable).absolute()),
+            "-I",
+            "-u",
+            "-m",
+            "remoterf_device_core.adapters.pluto_fastslot.worker",
+            "--work-dir",
+            str(work_partial),
+        ],
+        cwd=work_partial,
+        env={"LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"},
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc2.returncode == 1
+    assert not (work_partial / "ready.json").exists()
+    marker_lines2 = [line for line in proc2.stdout.splitlines() if line.startswith(MARKER)]
+    assert len(marker_lines2) == 1
+    assert json.loads(marker_lines2[0][len(MARKER) :])["ok"] is False
+
+
+def test_long_lived_worker_loop_serves_many_jobs_revalidates_and_stops_cleanly(tmp_path):
+    startup_spec = _make_job(schedule="t0:p0 r1 i", repeat=1)
+    write_json_atomic(tmp_path / "worker.json", startup_spec)
+    radio = FakePluto(fastlock=True)
+
+    result_box: dict = {}
+
+    def _run():
+        try:
+            result_box["rc"] = run_worker_loop(tmp_path, radio=radio, poll_interval_s=0.005)
+        except BaseException as exc:
+            result_box["exc"] = exc
+
+    t = threading.Thread(target=_run, daemon=True)
+    t.start()
+    try:
+        _wait_for(lambda: (tmp_path / "ready.json").exists())
+        ready = json.loads((tmp_path / "ready.json").read_text(encoding="utf-8"))
+        assert ready == {
+            "event": "ready",
+            "ok": True,
+            "serial": "10447392da11",
+            "fastlock": True,
+        }
+        assert radio.tx_hardwaregain_chan0 == MIN_TX_GAIN_DB
+
+        # Run 5 valid jobs (> round-1 limit of 3) on the single worker.
+        for idx in range(1, 6):
+            stem = f"run-{idx:04d}"
+            job = _make_job(
+                schedule="t0:p0 r1 i",
+                repeat=idx,
+                job_id=stem,
+                artifact_name=f"{stem}.csv",
+                slot_period_us=500,
+            )
+            write_json_atomic(tmp_path / "jobs" / f"{stem}.json", job)
+            res_path = tmp_path / "results" / f"{stem}.json"
+            _wait_for(res_path.exists)
+            _wait_for(lambda p=tmp_path / "jobs" / f"{stem}.json": not p.exists())
+            res = json.loads(res_path.read_text(encoding="utf-8"))
+            assert res["ok"] is True
+            assert res["slots"] == 3 * idx
+            assert res["artifacts"] == [f"{stem}.csv"]
+            assert (tmp_path / "artifacts" / f"{stem}.csv").is_file()
+            assert radio.tx_hardwaregain_chan0 == MIN_TX_GAIN_DB
+
+        # Tampered job (relaxed limits / out-of-band LO) is refused without touching radio.
+        tx_before = len(radio.tx_calls)
+        tampered = _make_job(job_id="run-0006", artifact_name="run-0006.csv")
+        tampered["device_limits"] = None
+        tampered["configuration"]["channels"] = [2_450_000_000]
+        write_json_atomic(tmp_path / "jobs" / "run-0006.json", tampered)
+        _wait_for(lambda: (tmp_path / "results" / "run-0006.json").exists())
+        _wait_for(lambda: not (tmp_path / "jobs" / "run-0006.json").exists())
+        bad_res = json.loads((tmp_path / "results" / "run-0006.json").read_text(encoding="utf-8"))
+        assert bad_res["ok"] is False
+        assert "device_limits" in bad_res["error"]
+        assert len(radio.tx_calls) == tx_before
+        assert not (tmp_path / "artifacts" / "run-0006.csv").exists()
+
+        # Worker stays alive and serves job 7 cleanly.
+        job7 = _make_job(job_id="run-0007", artifact_name="run-0007.csv", slot_period_us=500)
+        write_json_atomic(tmp_path / "jobs" / "run-0007.json", job7)
+        _wait_for(lambda: (tmp_path / "results" / "run-0007.json").exists())
+        res7 = json.loads((tmp_path / "results" / "run-0007.json").read_text(encoding="utf-8"))
+        assert res7["ok"] is True
+
+        # Stop file exits cleanly and quiets radio in finally.
+        (tmp_path / "stop").write_text("stop\n", encoding="utf-8")
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+        assert "exc" not in result_box
+        assert result_box["rc"] == 0
+        assert radio.tx_hardwaregain_chan0 == MIN_TX_GAIN_DB
+        assert not radio.dds_ever_enabled
+        assert not radio.cyclic_ever_enabled
+        assert not radio.rf_loopback_ever_enabled
+    finally:
+        (tmp_path / "stop").write_text("stop\n", encoding="utf-8")
+        t.join(timeout=2.0)
+
+
+def test_worker_loop_aborts_active_job_on_stop_file_and_quiets_radio(tmp_path):
+    startup_spec = _make_job(schedule="t0:p0", repeat=1, slot_period_us=500)
+    write_json_atomic(tmp_path / "worker.json", startup_spec)
+    stop_path = tmp_path / "stop"
+
+    def _trigger_stop_after_first_tx(idx: int):
+        if idx == 0:
+            stop_path.write_text("stop\n", encoding="utf-8")
+
+    radio = FakePluto(fastlock=True, on_tx=_trigger_stop_after_first_tx)
+    result_box: dict = {}
+
+    def _run():
+        result_box["rc"] = run_worker_loop(tmp_path, radio=radio, poll_interval_s=0.005)
+
+    t = threading.Thread(target=_run, daemon=True)
+    t.start()
+    try:
+        _wait_for(lambda: (tmp_path / "ready.json").exists())
+        long_job = _make_job(schedule="t0:p0", repeat=50, slot_period_us=500)
+        write_json_atomic(tmp_path / "jobs" / "run-0001.json", long_job)
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+        assert result_box["rc"] == 0
+        # Aborted right after slot 0 TX, radio quieted, no partial CSV published.
+        assert len(radio.tx_calls) == 1
+        assert radio.tx_hardwaregain_chan0 == MIN_TX_GAIN_DB
+        assert not (tmp_path / "artifacts" / "run-0001.csv").exists()
+        assert not (tmp_path / "jobs" / "run-0001.json").exists()
+    finally:
+        stop_path.write_text("stop\n", encoding="utf-8")
+        t.join(timeout=2.0)
+
+
+def test_run_plan_hardware_bounds_no_lockouts(tmp_path):
+    job = _make_job(
+        no_lockouts=True,
+        channels=[2_450_000_000, 3_799_000_000],
+        tx_gain_db=0.0,
+        schedule="t0:p0 r1",
+    )
+    radio = FakePluto(fastlock=True)
+    clock = FakeClock(step_s=0.00005)
+    summary = run_plan(job, radio=radio, artifacts_dir=tmp_path / "artifacts", clock=clock, sleep=clock.sleep)
+    assert summary["ok"] is True
+    assert summary["tx_slots"] == 1
+    assert radio.tx_calls[0]["tx_gain"] == 0.0
+    assert radio.tx_hardwaregain_chan0 == MIN_TX_GAIN_DB
+
+
+def test_sanitize_error_redacts_paths_and_ips():
+    msg = sanitize_error("failed at /tmp/secret/job.json for ip:192.168.4.101 at 20 MS/s\nextra")
+    assert "/tmp/secret" not in msg
+    assert "192.168.4.101" not in msg
+    assert "20 MS/s" in msg
+    assert "\n" not in msg
+
+
+def test_fastlock_store_error_falls_back_to_plain_lo(tmp_path):
+    job = _make_job(channels=[912_000_000, 918_000_000], schedule="t0:p0 r1", repeat=1)
+    radio = FakePluto(fastlock=True)
+
+    class FailingAttr:
+        @property
+        def value(self):
+            return ""
+
+        @value.setter
+        def value(self, _val):
+            raise OSError("fastlock store unsupported")
+
+    radio._ctrl.find_channel("altvoltage1", True).attrs["fastlock_store"] = FailingAttr()
+    clock = FakeClock(step_s=0.00005)
+    summary = run_plan(job, radio=radio, artifacts_dir=tmp_path / "artifacts", clock=clock, sleep=clock.sleep)
+    assert summary["ok"] is True
+    assert summary["fastlock"] is False
+    assert ("rx", 918_000_000) in radio.lo_writes
+    assert ("tx", 918_000_000) in radio.lo_writes
+
+
+def test_rx_only_plan_never_raises_tx_gain_or_transmits(tmp_path):
+    job = _make_job(
+        channels=[915_000_000],
+        schedule="r0 i",
+        limits_override={"tx_enabled": False},
+    )
+    radio = FakePluto(fastlock=True)
+    clock = FakeClock(step_s=0.00005)
+    summary = run_plan(job, radio=radio, artifacts_dir=tmp_path / "artifacts", clock=clock, sleep=clock.sleep)
+    assert summary["ok"] is True
+    assert summary["tx_slots"] == 0
+    assert summary["rx_slots"] == 1
+    assert not radio.tx_calls
+    tx_gain_writes = [val for name, val in radio.events if name == "tx_gain"]
+    assert tx_gain_writes and all(val == MIN_TX_GAIN_DB for val in tx_gain_writes)
+
+
+def test_overrun_flag_recorded_when_slot_exceeds_period(tmp_path):
+    job = _make_job(channels=[915_000_000], schedule="r0 i", slot_period_us=500, repeat=1)
+    radio = FakePluto(fastlock=True)
+    clock = FakeClock(step_s=0.0006)
+    summary = run_plan(job, radio=radio, artifacts_dir=tmp_path / "artifacts", clock=clock, sleep=clock.sleep)
+    assert summary["overruns"] == 2
+    with (tmp_path / "artifacts" / "run-0001.csv").open(encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    assert [r["overrun"] for r in rows] == ["1", "1"]

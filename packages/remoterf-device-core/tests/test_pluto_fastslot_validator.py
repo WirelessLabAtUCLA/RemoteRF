@@ -1,0 +1,627 @@
+"""Validator and lockout-enforcement tests for pluto_fastslot (no hardware)."""
+from __future__ import annotations
+
+import ast
+import base64
+from pathlib import Path
+from types import MappingProxyType
+
+import numpy as np
+import pytest
+
+from remoterf_device_core.adapters import pluto_fastslot
+from remoterf_device_core.adapters.pluto_fastslot.validator import (
+    HW_MAX_LO_HZ,
+    HW_MIN_LO_HZ,
+    MAX_IQ_AMPLITUDE,
+    MAX_WAVEFORMS_B64_BYTES,
+    parse_device_limits,
+    quantize_tx_gain_db,
+    serialize_device_limits,
+    snap_tx_gain_cap_db,
+    validate_configuration,
+    validate_selector,
+)
+from remoterf_device_core.freq_ranges import DirectionFreqLimits, FreqLimits
+from remoterf_device_core.integrations.payload import MAX_REQUEST_BYTES, object_data
+
+
+def _encode_iq(samples: np.ndarray) -> str:
+    arr = np.asarray(samples, dtype=np.complex128)
+    interleaved = np.empty(arr.size * 2, dtype="<i2")
+    interleaved[0::2] = np.round(arr.real).astype("<i2")
+    interleaved[1::2] = np.round(arr.imag).astype("<i2")
+    return base64.b64encode(interleaved.tobytes()).decode("ascii")
+
+
+def _limits(**overrides) -> dict:
+    base = {
+        "tx_min_freq": 902e6,
+        "tx_max_freq": 928e6,
+        "tx_max_gain_db": -10.0,
+        "tx_enabled": True,
+        "allow_rf_loopback": False,
+        "admin_group_override": False,
+        "allow_dds": True,
+        "allow_cyclic_tx": True,
+        "lockout_allow_methods": [],
+        "park_tx_lo": 915e6,
+        "_freq_limits": FreqLimits(
+            tx=DirectionFreqLimits(allow=((902e6, 928e6),)),
+            rx=DirectionFreqLimits(),
+        ),
+    }
+    if "tx_allow" in overrides:
+        base.pop("tx_min_freq", None)
+        base.pop("tx_max_freq", None)
+    base.update(overrides)
+    if any(k in overrides for k in ("tx_min_freq", "tx_max_freq", "tx_allow", "tx_deny",
+                                    "rx_min_freq", "rx_max_freq", "rx_allow", "rx_deny")):
+        base.pop("_freq_limits", None)
+    return base
+
+
+def _config(**overrides) -> dict:
+    wf = _encode_iq(np.full(64, 1000 + 500j))
+    base = {
+        "sample_rate": 2_000_000,
+        "slot_samples": 4096,
+        "channels": [915_000_000],
+        "tx_gain_db": -20.0,
+        "rx_gain_db": 30.0,
+        "waveforms": {"p0": wf},
+        "schedule": "t0:p0 r0 i",
+        "repeat": 1,
+    }
+    base.update(overrides)
+    return base
+
+
+def test_adapter_package_has_no_server_or_host_imports():
+    pkg_dir = Path(pluto_fastslot.__file__).parent
+    for py_file in sorted(pkg_dir.glob("*.py")):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not alias.name.startswith(("remoteRF_server", "remoteRF_host"))
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                assert not node.module.startswith(("remoteRF_server", "remoteRF_host"))
+
+
+def test_valid_configuration_normalizes_to_plain_json():
+    limits = MappingProxyType(_limits())
+    norm = validate_configuration("slotted", _config(), device_limits=limits)
+    assert norm["sample_rate"] == 2_000_000
+    assert norm["slot_samples"] == 4096
+    assert norm["slot_period_us"] == 2048
+    assert norm["channels"] == [915_000_000]
+    assert norm["tx_gain_db"] == -20.0
+    assert norm["rx_gain_db"] == 30.0
+    assert norm["schedule"] == "t0:p0 r0 i"
+    assert norm["repeat"] == 1
+    assert norm["lbt_threshold_db"] == -60.0
+    assert norm["detect"] is False
+    assert object_data(norm, max_bytes=MAX_REQUEST_BYTES) == norm
+
+
+def test_default_slot_period_rounds_up():
+    norm = validate_configuration(
+        "slotted",
+        _config(sample_rate=3_000_000, slot_samples=4096),
+        device_limits=_limits(),
+    )
+    # 4096 / 3e6 = 1365.333... us -> rounds up to 1366
+    assert norm["slot_period_us"] == 1366
+    with pytest.raises(ValueError, match="slot_period_us"):
+        validate_configuration(
+            "slotted",
+            _config(sample_rate=3_000_000, slot_samples=4096, slot_period_us=1365),
+            device_limits=_limits(),
+        )
+
+
+def test_serialize_limits_roundtrip_matches():
+    raw = _limits(
+        rx_min_freq=904e6,
+        rx_max_freq=926e6,
+        tx_deny=((910e6, 911e6),),
+        tx_allowed_channels=[0],
+        max_sample_rate=10e6,
+        tx_max_buffer_samples=8192,
+        admin_group_override=True,
+    )
+    serialized = serialize_device_limits(raw)
+    assert "admin_group_override" not in serialized
+    assert "_freq_limits" not in serialized
+    norm = validate_configuration("slotted", _config(), device_limits=serialized)
+    assert norm["channels"] == [915_000_000]
+
+    # Hardware-bounds roundtrip matches None exactly.
+    hw_serialized = serialize_device_limits(None)
+    assert parse_device_limits(hw_serialized) == parse_device_limits(None)
+    assert parse_device_limits(serialize_device_limits({})) == parse_device_limits(None)
+
+
+@pytest.mark.parametrize("limits", [
+    "bad",
+    123,
+    [],
+    {1: 2},
+    {"tx_min_freq": 902e6, "tx_max_freq": 928e6},  # TX range without tx_max_gain_db
+    {"tx_allow": [[902e6, 928e6]]},  # tx_allow without tx_max_gain_db
+    {"tx_deny": [[910e6, 912e6]]},  # tx_deny without tx_max_gain_db
+    {"tx_max_gain_db": -10.0},  # tx_max_gain_db without TX freq range
+    {"tx_max_gain_db": None},  # invalid tx_max_gain_db without TX freq range
+    {"_freq_limits": FreqLimits(tx=DirectionFreqLimits(allow=((902e6, 928e6),)))},  # TX range without gain cap
+    {"_freq_limits": "bad"},
+    {"tx_deny": [[910e6, 912e6]], "tx_max_gain_db": -10.0},  # deny only, no allow range
+    {"tx_allow": [], "tx_max_gain_db": -10.0},  # empty allow range
+    {"tx_min_freq": 902e6, "tx_max_gain_db": -10.0},  # missing max
+    {"tx_min_freq": 928e6, "tx_max_freq": 902e6, "tx_max_gain_db": -10.0},  # inverted
+    {"tx_min_freq": 902e6, "tx_max_freq": 928e6, "tx_max_gain_db": True},
+    {"tx_min_freq": 902e6, "tx_max_freq": 928e6, "tx_max_gain_db": 1.0},
+    {"tx_min_freq": 902e6, "tx_max_freq": 928e6, "tx_max_gain_db": -90.0},
+    {"tx_min_freq": 902e6, "tx_max_freq": 928e6, "tx_max_gain_db": float("nan")},
+    {"tx_min_freq": 902e6, "tx_max_freq": 928e6, "tx_max_gain_db": -10.0, "tx_enabled": "yes"},
+    {"tx_enabled": "yes"},
+    {"max_sample_rate": 100e6},
+    {"tx_max_buffer_samples": 0},
+    {"tx_min_freq": 902e6, "tx_max_freq": 928e6, "tx_max_gain_db": -10.0, "admin_group_override": True, "tx_max_buffer_samples": 0},
+])
+def test_fail_closed_on_malformed_or_partial_limits(limits):
+    with pytest.raises(ValueError):
+        validate_configuration("slotted", _config(), device_limits=limits)
+
+
+@pytest.mark.parametrize("no_lockouts", [
+    None,
+    {},
+    MappingProxyType({}),
+    {"admin_group_override": True},
+])
+def test_hardware_bounds_when_no_tx_lockouts_configured(no_lockouts):
+    # Exact AD9363 edges with 2 MS/s: 326 MHz (325..327) and 3799 MHz (3798..3800) allowed.
+    norm = validate_configuration(
+        "slotted",
+        _config(
+            sample_rate=2_000_000,
+            channels=[int(HW_MIN_LO_HZ) + 1_000_000, int(HW_MAX_LO_HZ) - 1_000_000],
+            tx_gain_db=0.0,
+        ),
+        device_limits=no_lockouts,
+    )
+    assert norm["channels"] == [326_000_000, 3_799_000_000]
+    assert norm["tx_gain_db"] == 0.0
+
+    # 1 Hz outside lower/upper hardware band edges refused for BOTH TX and RX-only schedules.
+    for sched in ("t0:p0", "r0"):
+        for bad_lo in (325_999_999, 3_799_000_001):
+            with pytest.raises(ValueError, match="refused"):
+                validate_configuration(
+                    "slotted",
+                    _config(sample_rate=2_000_000, channels=[bad_lo], schedule=sched),
+                    device_limits=no_lockouts,
+                )
+
+    # TX gain hardware bounds: -89.75..0 dB allowed; outside refused.
+    validate_configuration("slotted", _config(tx_gain_db=-89.75), device_limits=no_lockouts)
+    validate_configuration("slotted", _config(tx_gain_db=0.0), device_limits=no_lockouts)
+    for bad_gain in (-89.76, 0.01, 0.25):
+        with pytest.raises(ValueError, match="TX gain"):
+            validate_configuration("slotted", _config(tx_gain_db=bad_gain), device_limits=no_lockouts)
+
+    # Sample rate hardware bounds: 521e3..20e6 allowed; outside refused.
+    validate_configuration(
+        "slotted",
+        _config(sample_rate=521_000, slot_period_us=10_000, channels=[2_450_000_000]),
+        device_limits=no_lockouts,
+    )
+    validate_configuration(
+        "slotted",
+        _config(sample_rate=20_000_000, channels=[2_450_000_000]),
+        device_limits=no_lockouts,
+    )
+    for bad_sr in (520_999, 20_000_001):
+        with pytest.raises(ValueError, match="sample_rate"):
+            validate_configuration(
+                "slotted",
+                _config(sample_rate=bad_sr, slot_period_us=10_000, channels=[2_450_000_000]),
+                device_limits=no_lockouts,
+            )
+
+
+def test_hardware_bounds_still_enforce_rx_lockouts_tx_disabled_and_rate_cap():
+    # RX-only lockout with no TX range / gain cap still restricts RX band inside hardware bounds.
+    rx_only_lockout = {"rx_min_freq": 905e6, "rx_max_freq": 925e6}
+    validate_configuration(
+        "slotted",
+        _config(sample_rate=2_000_000, channels=[915_000_000], tx_gain_db=0.0),
+        device_limits=rx_only_lockout,
+    )
+    with pytest.raises(ValueError, match="RX refused"):
+        validate_configuration(
+            "slotted",
+            _config(sample_rate=2_000_000, channels=[905_999_999]),
+            device_limits=rx_only_lockout,
+        )
+
+    # tx_enabled=False without TX range / gain cap still blocks TX and allows RX within HW bounds.
+    rx_dev = {"tx_enabled": False}
+    with pytest.raises(ValueError, match="TX is disabled"):
+        validate_configuration("slotted", _config(schedule="t0:p0"), device_limits=rx_dev)
+    validate_configuration(
+        "slotted", _config(schedule="r0 i", channels=[2_450_000_000]), device_limits=rx_dev
+    )
+    with pytest.raises(ValueError, match="refused"):
+        validate_configuration(
+            "slotted", _config(schedule="r0", channels=[325_999_999]), device_limits=rx_dev
+        )
+
+    # Without TX lockouts, sample rate stays capped at 20 MS/s even if max_sample_rate=40 MS/s,
+    # and respects tighter max_sample_rate values.
+    with pytest.raises(ValueError, match="sample_rate"):
+        validate_configuration(
+            "slotted",
+            _config(sample_rate=20_000_001, channels=[2_450_000_000]),
+            device_limits={"max_sample_rate": 40_000_000},
+        )
+    with pytest.raises(ValueError, match="sample_rate"):
+        validate_configuration(
+            "slotted",
+            _config(sample_rate=5_000_001, channels=[2_450_000_000]),
+            device_limits={"max_sample_rate": 5_000_000},
+        )
+
+
+def test_admin_group_override_never_bypasses():
+    limits = _limits(admin_group_override=True, tx_max_gain_db=-10.0)
+    with pytest.raises(ValueError, match="TX gain"):
+        validate_configuration("slotted", _config(tx_gain_db=-5.0), device_limits=limits)
+    with pytest.raises(ValueError, match="TX refused"):
+        validate_configuration("slotted", _config(channels=[902_999_999]), device_limits=limits)
+    limits_rx_only = _limits(admin_group_override=True, tx_enabled=False)
+    with pytest.raises(ValueError, match="disabled"):
+        validate_configuration("slotted", _config(schedule="t0:p0"), device_limits=limits_rx_only)
+
+
+def test_band_edges_exact_and_1hz_over_both_sides():
+    # TX range [902, 928] MHz, sample_rate 2 MHz -> half-band 1 MHz.
+    # Valid LO edges: 903_000_000 and 927_000_000.
+    limits = _limits(tx_min_freq=902_000_000, tx_max_freq=928_000_000)
+    norm = validate_configuration(
+        "slotted",
+        _config(sample_rate=2_000_000, channels=[903_000_000, 927_000_000]),
+        device_limits=limits,
+    )
+    assert norm["channels"] == [903_000_000, 927_000_000]
+
+    # 1 Hz over lower TX edge
+    with pytest.raises(ValueError, match="TX refused"):
+        validate_configuration(
+            "slotted",
+            _config(sample_rate=2_000_000, channels=[902_999_999]),
+            device_limits=limits,
+        )
+    # 1 Hz over upper TX edge
+    with pytest.raises(ValueError, match="TX refused"):
+        validate_configuration(
+            "slotted",
+            _config(sample_rate=2_000_000, channels=[927_000_001]),
+            device_limits=limits,
+        )
+
+
+def test_rx_band_edges_and_deny_ranges():
+    limits = _limits(
+        tx_min_freq=902_000_000,
+        tx_max_freq=928_000_000,
+        rx_min_freq=905_000_000,
+        rx_max_freq=925_000_000,
+    )
+    # Exact RX edges with 2 MHz sample_rate -> 906 MHz and 924 MHz OK.
+    norm = validate_configuration(
+        "slotted",
+        _config(sample_rate=2_000_000, channels=[906_000_000, 924_000_000]),
+        device_limits=limits,
+    )
+    assert norm["channels"] == [906_000_000, 924_000_000]
+
+    # Inside TX range, 1 Hz over lower/upper RX edges -> refused.
+    for bad_lo in (905_999_999, 924_000_001):
+        with pytest.raises(ValueError, match="RX refused"):
+            validate_configuration(
+                "slotted",
+                _config(sample_rate=2_000_000, channels=[bad_lo]),
+                device_limits=limits,
+            )
+
+    # Touching tx_deny edge -> refused (mirrors DirectionFreqLimits.allows_band)
+    deny_limits = _limits(
+        tx_allow=((902_000_000, 928_000_000),),
+        tx_deny=((914_000_000, 916_000_000),),
+    )
+    with pytest.raises(ValueError, match="TX refused"):
+        validate_configuration(
+            "slotted",
+            _config(sample_rate=2_000_000, channels=[913_000_000]),
+            device_limits=deny_limits,
+        )
+    # 1 Hz clear of deny edge -> OK
+    validate_configuration(
+        "slotted",
+        _config(sample_rate=2_000_000, channels=[912_999_999]),
+        device_limits=deny_limits,
+    )
+
+
+def test_tx_gain_cap_snapping_and_quantization():
+    assert snap_tx_gain_cap_db(-10.1) == -10.25
+    assert quantize_tx_gain_db(-10.2) == -10.0
+
+    # Cap -10.1 snaps down to -10.25 dB.
+    limits = _limits(tx_max_gain_db=-10.1)
+    # -10.25 OK; -10.2 quantizes up to -10.0 > -10.25 -> refused!
+    validate_configuration("slotted", _config(tx_gain_db=-10.25), device_limits=limits)
+    with pytest.raises(ValueError, match="TX gain"):
+        validate_configuration("slotted", _config(tx_gain_db=-10.2), device_limits=limits)
+    with pytest.raises(ValueError, match="TX gain"):
+        validate_configuration("slotted", _config(tx_gain_db=-9.75), device_limits=limits)
+    # Minimum TX gain -89.75 OK; below refused.
+    validate_configuration("slotted", _config(tx_gain_db=-89.75), device_limits=limits)
+    with pytest.raises(ValueError, match="TX gain"):
+        validate_configuration("slotted", _config(tx_gain_db=-89.76), device_limits=limits)
+
+
+@pytest.mark.parametrize("bad_rx", [-0.1, 73.1, True, float("nan")])
+def test_rx_gain_bounds(bad_rx):
+    with pytest.raises(ValueError, match="rx_gain_db"):
+        validate_configuration("slotted", _config(rx_gain_db=bad_rx), device_limits=_limits())
+
+
+def test_tx_enabled_false_refuses_tx_and_lbt_but_allows_rx_only():
+    limits = _limits(tx_enabled=False)
+    for sched in ("t0:p0", "r0 t0:p0", "l0:p0"):
+        with pytest.raises(ValueError, match="TX is disabled"):
+            validate_configuration("slotted", _config(schedule=sched), device_limits=limits)
+
+    # RX-only schedule (even with reference waveforms for detect) is allowed.
+    norm = validate_configuration(
+        "slotted",
+        _config(schedule="r0 i", detect=True),
+        device_limits=limits,
+    )
+    assert norm["schedule"] == "r0 i"
+    assert norm["detect"] is True
+
+
+def test_tx_allowed_channels():
+    # Channel 0 disallowed -> TX and LBT refused; channel 0 allowed -> OK.
+    limits_no_0 = _limits(tx_allowed_channels=[1])
+    for sched in ("t0:p0", "l0:p0"):
+        with pytest.raises(ValueError, match="TX channel 0"):
+            validate_configuration("slotted", _config(schedule=sched), device_limits=limits_no_0)
+    validate_configuration("slotted", _config(schedule="r0 i"), device_limits=limits_no_0)
+
+    limits_ok = _limits(tx_allowed_channels=[0])
+    validate_configuration("slotted", _config(schedule="t0:p0"), device_limits=limits_ok)
+
+
+def test_sample_rate_caps_and_default_20m_cap():
+    wide = _limits(tx_min_freq=2_400_000_000, tx_max_freq=2_500_000_000)
+    # Default cap is 20 MHz when max_sample_rate is absent.
+    validate_configuration(
+        "slotted", _config(sample_rate=20_000_000, channels=[2_450_000_000]), device_limits=wide
+    )
+    with pytest.raises(ValueError, match="sample_rate"):
+        validate_configuration(
+            "slotted", _config(sample_rate=20_000_001, channels=[2_450_000_000]), device_limits=wide
+        )
+    # Below Pluto's 521 kS/s minimum refused.
+    with pytest.raises(ValueError, match="sample_rate"):
+        validate_configuration(
+            "slotted", _config(sample_rate=520_999, channels=[2_450_000_000]), device_limits=wide
+        )
+    # Explicit max_sample_rate above 20 MHz up to 61.44 MHz honored; above limit refused.
+    wide_40 = _limits(
+        tx_min_freq=2_400_000_000, tx_max_freq=2_500_000_000, max_sample_rate=40_000_000
+    )
+    validate_configuration(
+        "slotted", _config(sample_rate=40_000_000, channels=[2_450_000_000]), device_limits=wide_40
+    )
+    with pytest.raises(ValueError, match="sample_rate"):
+        validate_configuration(
+            "slotted", _config(sample_rate=40_000_001, channels=[2_450_000_000]), device_limits=wide_40
+        )
+    # Explicit max_sample_rate below 20 MHz honored.
+    tight = _limits(max_sample_rate=1_000_000)
+    with pytest.raises(ValueError, match="sample_rate"):
+        validate_configuration("slotted", _config(sample_rate=1_000_001), device_limits=tight)
+
+
+def test_buffer_cap_vs_slot_samples():
+    limits = _limits(tx_max_buffer_samples=2048)
+    validate_configuration("slotted", _config(slot_samples=2048), device_limits=limits)
+    with pytest.raises(ValueError, match="tx_max_buffer_samples"):
+        validate_configuration("slotted", _config(slot_samples=2049), device_limits=limits)
+
+    with pytest.raises(ValueError, match="slot_samples"):
+        validate_configuration("slotted", _config(slot_samples=511), device_limits=_limits())
+    with pytest.raises(ValueError, match="slot_samples"):
+        validate_configuration("slotted", _config(slot_samples=65537), device_limits=_limits())
+
+
+def test_channels_count_limits():
+    eight = [905_000_000 + i * 2_000_000 for i in range(8)]
+    norm = validate_configuration("slotted", _config(channels=eight), device_limits=_limits())
+    assert len(norm["channels"]) == 8
+
+    nine = [905_000_000 + i * 2_000_000 for i in range(9)]
+    with pytest.raises(ValueError, match="channels"):
+        validate_configuration("slotted", _config(channels=nine), device_limits=_limits())
+    with pytest.raises(ValueError, match="channels"):
+        validate_configuration("slotted", _config(channels=[]), device_limits=_limits())
+
+
+@pytest.mark.parametrize("bad_sched", [
+    "",
+    "   ",
+    "x0",
+    "r",
+    "r8",
+    "r1",  # only 1 channel configured
+    "r00",
+    "r0:p0",
+    "t0",
+    "t0:",
+    "t0:missing",
+    "t1:p0",  # channel 1 out of range
+    "t8:p0",
+    "t0:p0:extra",
+    "T0:p0",
+    "l0",
+    "l0:",
+    "l0:missing",
+    "l1:p0",
+    "i0",
+    "idle",
+    "r0\nt0:p0",
+    "r0\tt0:p0",
+    " ".join(["i"] * 4097),
+])
+def test_schedule_token_grammar_errors(bad_sched):
+    with pytest.raises(ValueError):
+        validate_configuration("slotted", _config(schedule=bad_sched), device_limits=_limits())
+
+
+def test_waveform_size_name_base64_and_amplitude_errors():
+    wf = _encode_iq(np.full(8, 100 + 100j))
+    for bad_name in ("", "UPPER", "bad-name", "a" * 17, "bad space"):
+        with pytest.raises(ValueError, match="waveform name"):
+            validate_configuration(
+                "slotted",
+                _config(waveforms={bad_name: wf}, schedule="i"),
+                device_limits=_limits(),
+            )
+
+    five = {f"w{i}": wf for i in range(5)}
+    with pytest.raises(ValueError, match="at most 4"):
+        validate_configuration("slotted", _config(waveforms=five, schedule="i"), device_limits=_limits())
+
+    for bad_b64 in ("!!!notbase64!!!", "", base64.b64encode(b"\x01\x02").decode("ascii")):
+        with pytest.raises(ValueError):
+            validate_configuration(
+                "slotted",
+                _config(waveforms={"p0": bad_b64}, schedule="i"),
+                device_limits=_limits(),
+            )
+
+    too_long = _encode_iq(np.zeros(513))
+    with pytest.raises(ValueError, match="waveform length"):
+        validate_configuration(
+            "slotted",
+            _config(slot_samples=512, waveforms={"p0": too_long}, schedule="i"),
+            device_limits=_limits(),
+        )
+
+    big_wf = _encode_iq(np.zeros(20_000))
+    assert len(big_wf) > MAX_WAVEFORMS_B64_BYTES
+    with pytest.raises(ValueError, match="base64"):
+        validate_configuration(
+            "slotted",
+            _config(slot_samples=32768, waveforms={"p0": big_wf}, schedule="i"),
+            device_limits=_limits(),
+        )
+
+    edge_ok = _encode_iq(np.array([MAX_IQ_AMPLITUDE - 1j * MAX_IQ_AMPLITUDE, -MAX_IQ_AMPLITUDE + 1j * MAX_IQ_AMPLITUDE]))
+    validate_configuration(
+        "slotted", _config(waveforms={"p0": edge_ok}, schedule="t0:p0"), device_limits=_limits()
+    )
+    for bad_pair in ((16385, 0), (0, -16385), (-32768, 0), (0, 32767)):
+        raw = np.array(bad_pair, dtype="<i2").tobytes()
+        bad_b64 = base64.b64encode(raw).decode("ascii")
+        with pytest.raises(ValueError, match="16384"):
+            validate_configuration(
+                "slotted", _config(waveforms={"p0": bad_b64}, schedule="t0:p0"), device_limits=_limits()
+            )
+
+
+def test_slot_count_and_duration_caps():
+    lbt_100 = " ".join(["l0:p0"] * 100)
+    validate_configuration(
+        "slotted",
+        _config(
+            sample_rate=20_000_000,
+            slot_samples=512,
+            slot_period_us=100,
+            channels=[2_450_000_000],
+            schedule=lbt_100,
+            repeat=1000,
+        ),
+        device_limits=_limits(tx_min_freq=2_400_000_000, tx_max_freq=2_500_000_000),
+        action_timeout_s=30.0,
+    )
+    with pytest.raises(ValueError, match="200000"):
+        validate_configuration(
+            "slotted",
+            _config(
+                sample_rate=20_000_000,
+                slot_samples=512,
+                slot_period_us=100,
+                channels=[2_450_000_000],
+                schedule=lbt_100,
+                repeat=1001,
+            ),
+            device_limits=_limits(tx_min_freq=2_400_000_000, tx_max_freq=2_500_000_000),
+            action_timeout_s=60.0,
+        )
+
+    validate_configuration(
+        "slotted",
+        _config(slot_period_us=5000, schedule="i", repeat=1000),
+        device_limits=_limits(),
+        action_timeout_s=10.0,
+    )
+    with pytest.raises(ValueError, match="duration"):
+        validate_configuration(
+            "slotted",
+            _config(slot_period_us=5001, schedule="i", repeat=1000),
+            device_limits=_limits(),
+            action_timeout_s=10.0,
+        )
+    with pytest.raises(ValueError, match="margin"):
+        validate_configuration("slotted", _config(), device_limits=_limits(), action_timeout_s=5.0)
+
+
+@pytest.mark.parametrize("extra_key", ["uri", "path", "executable", "env", "serial"])
+def test_remote_request_cannot_name_uri_path_executable_or_env(extra_key):
+    with pytest.raises(ValueError, match="unknown configuration"):
+        validate_configuration(
+            "slotted", _config(**{extra_key: "injected"}), device_limits=_limits()
+        )
+
+
+@pytest.mark.parametrize("bad_selector", [
+    None,
+    {},
+    {"serial": "104473f6"},
+    {"uri": "ip:192.168.4.101"},
+    {"serial": "104473f6", "uri": "ip:192.168.4.101", "extra": "1"},
+    {"serial": "104473f6", "uri": "usb:1.2.3"},
+    {"serial": "104473f6", "uri": "ip:pluto.local"},
+    {"serial": "104473f6", "uri": "ip:192.168.4.101:30431"},
+    {"serial": "104473f6", "uri": "ip:999.168.4.101"},
+    {"serial": "104473f6", "uri": "ip:192.168.4.101\n"},
+    {"serial": "bad,serial", "uri": "ip:192.168.4.101"},
+    {"serial": "", "uri": "ip:192.168.4.101"},
+])
+def test_selector_validation(bad_selector):
+    with pytest.raises(ValueError):
+        validate_selector(bad_selector)
+
+
+def test_selector_valid():
+    assert validate_selector({"serial": "10447392da110010f9ff", "uri": "ip:192.168.4.101"}) == {
+        "serial": "10447392da110010f9ff",
+        "uri": "ip:192.168.4.101",
+    }
