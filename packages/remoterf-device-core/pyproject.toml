@@ -34,4 +34,9 @@ drivers = ["remoterf-device-core[bluetooth,gps,krakensdr,rfbeam_kmd7,ti_awr6843,
 where = ["src"]
 
 [tool.setuptools.package-data]
-remoterf_device_core = ["schemas.json", "grpc/*.proto", "drivers/ti_awr6843/configs/*.cfg"]
+remoterf_device_core = [
+  "schemas.json",
+  "grpc/*.proto",
+  "drivers/ti_awr6843/configs/*.cfg",
+  "adapters/pluto_fastslot/integration.json",
+]
