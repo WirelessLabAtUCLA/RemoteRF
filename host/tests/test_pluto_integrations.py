@@ -973,3 +973,203 @@ def test_host_device_manager_initialize_and_reload_leaves_fenced_pluto_unopened(
         dm.device_serialization.update(saved_ser)
         dm._loaded_signature = saved_sig
         dm._integrations_initialized = saved_init
+
+
+def test_host_adapter_options_plumbing_and_prevalidation(tmp_path, monkeypatch):
+    from remoterf_device_core.adapters import pluto_fastslot
+
+    seen_contexts = []
+
+    class DummyHostAdapter:
+        def __init__(self, ctx):
+            seen_contexts.append(ctx)
+
+        def validate(self, profile, cfg):
+            return cfg
+
+        def start(self, profile, cfg):
+            pass
+
+        def status(self):
+            return {"ready": True}
+
+        def call(self, action, params):
+            return {"ok": True}
+
+        def stop(self):
+            pass
+
+    mod = types.ModuleType("host_opts_dummy_adapter")
+    mod.create_adapter = DummyHostAdapter
+    monkeypatch.setitem(sys.modules, "host_opts_dummy_adapter", mod)
+
+    manifest_path = tmp_path / "dummy.json"
+    manifest_path.write_text(json.dumps({
+        "id": "org.example.host_opts",
+        "version": "1.0.0",
+        "contract_version": "0.1",
+        "factory": "host_opts_dummy_adapter:create_adapter",
+        "device_types": ["adalm_pluto"],
+        "profiles": ["p1"],
+        "actions": ["health"],
+    }))
+    manifest_empty = tmp_path / "dummy_empty.json"
+    manifest_empty.write_text(json.dumps({
+        "id": "org.example.host_empty",
+        "version": "1.0.0",
+        "contract_version": "0.1",
+        "factory": "host_opts_dummy_adapter:create_adapter",
+        "device_types": ["adalm_pluto"],
+        "profiles": ["p1"],
+        "actions": ["health"],
+    }))
+    fastslot_manifest = str(Path(pluto_fastslot.__file__).with_name("integration.json"))
+    (tmp_path / "integrations.json").write_text(json.dumps({
+        "version": 1,
+        "enabled": True,
+        "manifests": [str(manifest_path), str(manifest_empty), fastslot_manifest],
+        "devices": {
+            "101": {
+                "device_type": "adalm_pluto",
+                "serial": SERIAL,
+                "integrations": ["org.example.host_opts", "org.example.host_empty", "org.remoterf.pluto_fastslot"],
+            },
+        },
+        "adapter_options": {
+            "org.example.host_opts": {"peers": ["127.0.0.0/8"], "mode": "host"},
+            "org.example.undeclared": {"ignored": 1},
+        },
+    }))
+
+    init = {
+        "serial": SERIAL,
+        "poe": True,
+        "ip": IP,
+        "poe_port": "ether2",
+        "tx_min_freq": 902e6,
+        "tx_max_freq": 928e6,
+        "tx_max_gain_db": -10.0,
+    }
+    events = []
+    inventory = FakePlutoInventory(init, events=events)
+    inventory.configure_lockouts(parse_lockouts(init))
+
+    manager = v2.SessionManager()
+    access = AccessTable()
+    journal = Journal(tmp_path / "journal")
+    access.configure({101: f"adalm_pluto:serial:{SERIAL}"}, journal)
+    monkeypatch.setattr(v2, "hardware_access", access)
+    monkeypatch.setattr(v2, "resolve_gid_for_token", lambda token: 101)
+    monkeypatch.setattr(v2, "token_matches_device", lambda *args: True)
+    monkeypatch.setattr(
+        v2,
+        "get_local_device_context",
+        lambda gid: {
+            "schema": inventory,
+            "dtype": "adalm_pluto",
+            "epoch": 1,
+            "reservation_tag": "res-1",
+            "granted_tags": ("SIDECAR",),
+        },
+    )
+
+    cfg = Configuration.load(tmp_path / "integrations.json")
+    records = {101: {"TYPE": "adalm_pluto", "INIT": dict(init)}}
+    sup = FakeSupervisor()
+    ctrl = Controller(
+        cfg,
+        state_dir=tmp_path / "state",
+        journal=journal,
+        supervisor=sup,
+        installed_mapping={101: f"adalm_pluto:serial:{SERIAL}"},
+        device_contexts=cfg.device_contexts(records),
+        inventory_records=records,
+        config_root=tmp_path,
+    )
+    manager.integrations = ctrl
+    session = manager.open("host-tok")
+    gen = session.handles[session.root_handle].generation
+    try:
+        # Host pre-validation refuses closed_loop when pluto_fastslot has no peers configured.
+        key_b64 = base64.b64encode(bytes(32)).decode("ascii")
+        cl_cfg = {
+            "sample_rate": 2_000_000,
+            "slot_samples": 4096,
+            "slot_period_us": 10_000,
+            "channels": [915_000_000],
+            "tx_gain_db": -20.0,
+            "rx_gain_db": 20.0,
+            "max_slots": 5,
+            "controller": {"host": "127.0.0.1", "port": 9999, "key_b64": key_b64},
+        }
+        with pytest.raises(IntegrationError) as caught:
+            ctrl.dispatch(
+                manager,
+                session,
+                "integration_start",
+                {
+                    "integration_id": "org.remoterf.pluto_fastslot",
+                    "profile": "closed_loop",
+                    "configuration": cl_cfg,
+                    "request_key": "cl-disabled",
+                    "generation": gen,
+                },
+            )
+        assert caught.value.code == "closed_loop_disabled"
+        assert events == ["create_session_schema"]  # refused before native release
+
+        # Host custom adapter receives frozen Context.adapter_options.
+        started = ctrl.dispatch(
+            manager,
+            session,
+            "integration_start",
+            {
+                "integration_id": "org.example.host_opts",
+                "profile": "p1",
+                "configuration": {},
+                "request_key": "host-dummy-1",
+                "generation": gen,
+            },
+        )
+        op_id = started["operation_id"]
+        until(lambda: ctrl.dispatch(manager, session, "integration_status", {"operation_id": op_id})["state"] == "RUNNING")
+        assert len(seen_contexts) == 1
+        opts = seen_contexts[0].adapter_options
+        assert isinstance(opts, MappingProxyType)
+        assert opts["mode"] == "host"
+        assert opts["peers"] == ("127.0.0.0/8",)
+        with pytest.raises(TypeError):
+            opts["mode"] = "mutated"
+
+        ctrl.dispatch(manager, session, "integration_stop", {"operation_id": op_id})
+        until(lambda: ctrl.dispatch(manager, session, "integration_status", {"operation_id": op_id})["released"])
+
+        # Adapter absent from adapter_options gets read-only empty mapping {}.
+        session.schema.device.powered = True
+        session.schema.device._pluto = object()
+        gen2 = session.handles[session.root_handle].generation
+        started2 = ctrl.dispatch(
+            manager,
+            session,
+            "integration_start",
+            {
+                "integration_id": "org.example.host_empty",
+                "profile": "p1",
+                "configuration": {},
+                "request_key": "host-dummy-2",
+                "generation": gen2,
+            },
+        )
+        op_id2 = started2["operation_id"]
+        until(lambda: ctrl.dispatch(manager, session, "integration_status", {"operation_id": op_id2})["state"] == "RUNNING")
+        assert len(seen_contexts) == 2
+        assert isinstance(seen_contexts[1].adapter_options, MappingProxyType)
+        assert dict(seen_contexts[1].adapter_options) == {}
+        ctrl.dispatch(manager, session, "integration_stop", {"operation_id": op_id2})
+        until(lambda: ctrl.dispatch(manager, session, "integration_status", {"operation_id": op_id2})["released"])
+    finally:
+        manager.close_all()
+        until(lambda: not manager._closing_sessions)
+        ctrl.shutdown()
+        ctrl.close()
+        journal.close()

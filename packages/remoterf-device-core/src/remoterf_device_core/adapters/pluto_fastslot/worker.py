@@ -1,33 +1,45 @@
-"""Supervised long-lived worker for ADALM-Pluto ms-level slotted TX/RX execution.
+"""Supervised long-lived worker for ADALM-Pluto ms-level slotted and closed-loop TX/RX execution.
 
-Imports pyadi-iio (adi) lazily only when opening a real radio. Validates its
-startup specification and re-validates every job before touching hardware,
-checks hw_serial before any TX or configuration, never enables DDS/cyclic TX/RF
-loopback, and always restores a quiet radio state after each job and in finally.
+Imports pyadi-iio (adi) lazily only when opening a real radio and imports phy lazily
+only inside the closed_loop path. Validates its startup specification and re-validates
+every job before touching hardware, checks hw_serial before any TX or configuration,
+never enables DDS/cyclic TX/RF loopback, enforces rolling TX duty caps and dead-man
+heartbeat muting, and always restores a quiet radio state gain-first on every exit.
 """
 from __future__ import annotations
 
 import argparse
 from array import array
+import base64
+from collections.abc import Mapping
 import csv
+import ipaddress
 import json
 import math
 import os
 from pathlib import Path
 import re
 import signal
+import socket
 import stat
 import sys
 import threading
 import time
+import weakref
 
 import numpy as np
 
 from remoterf_device_core.integrations._process_worker import _set_pdeathsig
+from remoterf_device_core.integrations.payload import IntegrationError
 
+from . import control
 from .validator import (
+    CLOSED_LOOP_PROFILE,
+    DUTY_WINDOW_SLOTS,
+    MAX_IQ_AMPLITUDE,
     MIN_TX_GAIN_DB,
     decode_waveform,
+    parse_adapter_options,
     parse_device_limits,
     parse_schedule,
     validate_configuration,
@@ -39,15 +51,28 @@ MARKER = "RRF_PLUTO_FASTSLOT "
 RX_FULL_SCALE = 2048.0  # 12-bit signed AD9361 ADC full scale in pyadi-iio
 MIN_ENERGY_DBFS = -120.0
 WORKER_POLL_INTERVAL_S = 0.005
-MAX_SLEEP_SLICE_S = 0.02
+MAX_SLEEP_SLICE_S = 0.01
 WORKER_DEADLINE_MARGIN_S = 3.5
 MAX_RF_BANDWIDTH_HZ = 56_000_000
+HELLO_INTERVAL_S = 0.1
+HELLO_TIMEOUT_S = 5.0
+MAX_DECISION_LEAD_SLOTS = 1024
+END_REPEAT_COUNT = 3
+MAX_DRAIN_PER_CALL = 256
 ARTIFACT_NAME_RE = re.compile(r"run-\d{4,}\.csv")
 JOB_NAME_RE = re.compile(r"run-(\d{4,})\.json")
 _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _PATH_RE = re.compile(r"(?:(?<=^)|(?<=[\s'\"(=:]))/(?:[\w.\-]+/)*[\w.\-]+")
 _MAX_ERROR_CHARS = 200
 _MAX_JOB_BYTES = 256 * 1024
+_CONFIGURED_SAMPLE_RATES: weakref.WeakKeyDictionary[object, int] = weakref.WeakKeyDictionary()
+
+
+def _phy():
+    """Load the built-in burst PHY lazily (closed_loop path only)."""
+    from . import phy
+
+    return phy
 
 
 class _WorkerTerminated(BaseException):
@@ -60,6 +85,31 @@ class _WorkerStopped(BaseException):
 
 class _QuietRadioError(RuntimeError):
     """Raised when hardware quieting fails so the worker exits non-zero into PoE safe-park."""
+
+
+class _RollingDutyTracker:
+    """100-slot sliding window tracker enforcing at most cap TX slots per window."""
+
+    def __init__(self, cap: int, window: int = DUTY_WINDOW_SLOTS) -> None:
+        self.cap = int(cap)
+        self.window = int(window)
+        self._ring = [0] * self.window
+        self._pos = 0
+        self._count = 0
+
+    @property
+    def current_count(self) -> int:
+        return self._count
+
+    def can_tx(self) -> bool:
+        return (self._count - self._ring[self._pos] + 1) <= self.cap
+
+    def record(self, transmitted: bool) -> int:
+        flag = 1 if transmitted else 0
+        self._count += flag - self._ring[self._pos]
+        self._ring[self._pos] = flag
+        self._pos = (self._pos + 1) % self.window
+        return self._count
 
 
 def sanitize_error(text: str) -> str:
@@ -124,6 +174,11 @@ def _connect_pluto(uri: str):
     return adi.Pluto(uri)
 
 
+def _has_attr(obj, name: str) -> bool:
+    """Check attribute presence without triggering pyadi-iio property getters over IIO."""
+    return name in getattr(obj, "__dict__", ()) or hasattr(type(obj), name)
+
+
 def read_hw_serial(radio) -> str:
     """Read hw_serial from the connected Pluto's IIO context attributes."""
     ctx = getattr(radio, "ctx", None) or getattr(radio, "_ctx", None)
@@ -172,31 +227,61 @@ def find_fastlock_channels(radio):
 
 
 def _zero_dds_scales(radio) -> None:
-    if hasattr(radio, "dds_scales"):
-        scales = radio.dds_scales
-        if scales is not None:
-            radio.dds_scales = [0] * len(scales)
+    if not _has_attr(radio, "dds_scales"):
+        return
+    num_tx = getattr(radio, "_num_tx_channels", None)
+    if type(num_tx) is int and num_tx > 0:
+        radio.dds_scales = [0] * (num_tx * 2)
+        return
+    scales = radio.dds_scales
+    if scales is not None:
+        radio.dds_scales = [0] * len(scales)
+
+
+def _clear_fpga_filter(radio, attr: str) -> None:
+    if _has_attr(radio, attr) and getattr(radio, attr):
+        setattr(radio, attr, False)
 
 
 def quiet_radio(radio) -> None:
-    """Destroy TX/RX buffers, disable DDS, reset filters/channels, and mute TX gain.
+    """Mute TX gain FIRST, disable DDS and cyclic mode, destroy buffers, and reset hygiene.
 
     Attempts every teardown step even if one fails or SIGTERM arrives mid-cleanup,
     then re-raises so callers cannot continue with an unverified radio state.
     """
+    retry_cyclic = False
+
+    def _disable_cyclic_first() -> None:
+        nonlocal retry_cyclic
+        if not _has_attr(radio, "tx_cyclic_buffer"):
+            return
+        try:
+            radio.tx_cyclic_buffer = False
+        except Exception:
+            # pyadi-iio raises if _txbuf is still allocated; retry right after tx_destroy_buffer.
+            if getattr(radio, "_txbuf", None):
+                retry_cyclic = True
+                return
+            raise
+
+    def _disable_cyclic_retry() -> None:
+        if retry_cyclic and _has_attr(radio, "tx_cyclic_buffer"):
+            radio.tx_cyclic_buffer = False
+
     steps = [
-        lambda: radio.tx_destroy_buffer() if hasattr(radio, "tx_destroy_buffer") else None,
-        lambda: radio.rx_destroy_buffer() if hasattr(radio, "rx_destroy_buffer") else None,
-        lambda: radio.disable_dds() if hasattr(radio, "disable_dds") else None,
-        lambda: _zero_dds_scales(radio),
         lambda: setattr(radio, "tx_hardwaregain_chan0", MIN_TX_GAIN_DB),
-        lambda: setattr(radio, "tx_hardwaregain_chan1", MIN_TX_GAIN_DB) if hasattr(radio, "tx_hardwaregain_chan1") else None,
-        lambda: setattr(radio, "tx_cyclic_buffer", False) if hasattr(radio, "tx_cyclic_buffer") else None,
-        lambda: setattr(radio, "loopback", 0) if hasattr(radio, "loopback") else None,
-        lambda: setattr(radio, "rx_dec8_filter_en", False) if hasattr(radio, "rx_dec8_filter_en") else None,
-        lambda: setattr(radio, "tx_int8_filter_en", False) if hasattr(radio, "tx_int8_filter_en") else None,
-        lambda: setattr(radio, "rx_enabled_channels", [0]) if hasattr(radio, "rx_enabled_channels") else None,
-        lambda: setattr(radio, "tx_enabled_channels", [0]) if hasattr(radio, "tx_enabled_channels") else None,
+        lambda: setattr(radio, "tx_hardwaregain_chan1", MIN_TX_GAIN_DB) if _has_attr(radio, "tx_hardwaregain_chan1") else None,
+        lambda: radio.disable_dds() if _has_attr(radio, "disable_dds") else None,
+        lambda: _zero_dds_scales(radio),
+        _disable_cyclic_first,
+        lambda: radio.tx_destroy_buffer() if _has_attr(radio, "tx_destroy_buffer") else None,
+        lambda: radio.rx_destroy_buffer() if _has_attr(radio, "rx_destroy_buffer") else None,
+        _disable_cyclic_retry,
+        lambda: setattr(radio, "loopback", 0) if _has_attr(radio, "loopback") else None,
+        lambda: _clear_fpga_filter(radio, "rx_dec8_filter_en"),
+        lambda: _clear_fpga_filter(radio, "tx_int8_filter_en"),
+        lambda: setattr(radio, "rx_enabled_channels", [0]) if _has_attr(radio, "rx_enabled_channels") else None,
+        lambda: setattr(radio, "tx_enabled_channels", [0]) if _has_attr(radio, "tx_enabled_channels") else None,
     ]
     step_error: Exception | None = None
     fatal_exc: BaseException | None = None
@@ -297,19 +382,22 @@ def detect_waveforms(rx_samples: np.ndarray, detector):
     return per_wf, best_name, best_peak, best_offset
 
 
-def _validate_job_common(job: dict):
+def _validate_job_common(job: dict, *, wall_clock=time.time):
     if type(job) is not dict:
         raise ValueError("job payload must be an object")
     selector = validate_selector(job.get("selector"))
     limits = parse_device_limits(job.get("device_limits"))
+    adapter_opts = parse_adapter_options(job.get("adapter_options"))
     action_timeout_s = job.get("action_timeout_s", 30.0)
     cfg = validate_configuration(
         job.get("profile"),
         job.get("configuration"),
         device_limits=job.get("device_limits"),
         action_timeout_s=action_timeout_s,
+        adapter_options=job.get("adapter_options"),
+        wall_clock=wall_clock,
     )
-    return selector, limits, cfg, float(action_timeout_s)
+    return selector, limits, adapter_opts, cfg, float(action_timeout_s)
 
 
 def _verify_serial(radio, expected_serial: str) -> str:
@@ -321,39 +409,152 @@ def _verify_serial(radio, expected_serial: str) -> str:
 
 def _refresh_lo_cache(radio) -> None:
     """Read back rx_lo/tx_lo so Linux CCF refreshes core->rate after FastLock recall."""
-    if hasattr(radio, "rx_lo"):
+    if _has_attr(radio, "rx_lo"):
         _ = radio.rx_lo
-    if hasattr(radio, "tx_lo"):
+    if _has_attr(radio, "tx_lo"):
         _ = radio.tx_lo
 
 
 def _initial_quiet(radio) -> None:
     radio.disable_dds()
-    _zero_dds_scales(radio)
-    if hasattr(radio, "tx_destroy_buffer"):
-        radio.tx_destroy_buffer()
-    if hasattr(radio, "rx_destroy_buffer"):
-        radio.rx_destroy_buffer()
-    if hasattr(radio, "loopback"):
-        radio.loopback = 0
-    if hasattr(radio, "tx_cyclic_buffer"):
-        radio.tx_cyclic_buffer = False
     radio.tx_hardwaregain_chan0 = MIN_TX_GAIN_DB
-    if hasattr(radio, "tx_hardwaregain_chan1"):
+    if _has_attr(radio, "tx_hardwaregain_chan1"):
         radio.tx_hardwaregain_chan1 = MIN_TX_GAIN_DB
-    if hasattr(radio, "rx_dec8_filter_en"):
-        radio.rx_dec8_filter_en = False
-    if hasattr(radio, "tx_int8_filter_en"):
-        radio.tx_int8_filter_en = False
-    if hasattr(radio, "rx_enabled_channels"):
+    _zero_dds_scales(radio)
+    if _has_attr(radio, "tx_destroy_buffer"):
+        radio.tx_destroy_buffer()
+    if _has_attr(radio, "rx_destroy_buffer"):
+        radio.rx_destroy_buffer()
+    if _has_attr(radio, "loopback"):
+        radio.loopback = 0
+    if _has_attr(radio, "tx_cyclic_buffer"):
+        radio.tx_cyclic_buffer = False
+    _clear_fpga_filter(radio, "rx_dec8_filter_en")
+    _clear_fpga_filter(radio, "tx_int8_filter_en")
+    if _has_attr(radio, "rx_enabled_channels"):
         radio.rx_enabled_channels = [0]
-    if hasattr(radio, "tx_enabled_channels"):
+    if _has_attr(radio, "tx_enabled_channels"):
         radio.tx_enabled_channels = [0]
+
+
+def _configure_sample_rate(radio, sample_rate: int) -> None:
+    sr_int = int(sample_rate)
+    cached = None
+    try:
+        cached = _CONFIGURED_SAMPLE_RATES.get(radio)
+    except TypeError:
+        cached = None
+    if cached == sr_int:
+        try:
+            if int(round(float(radio.sample_rate))) == sr_int:
+                return
+        except Exception:
+            pass
+    radio.sample_rate = sr_int
+    try:
+        _CONFIGURED_SAMPLE_RATES[radio] = sr_int
+    except TypeError:
+        pass
+
+
+def _setup_radio_and_fastlock(
+    radio,
+    *,
+    sample_rate: int,
+    rx_gain_db: float,
+    slot_samples: int,
+    channels: list[int],
+    clock,
+    check_stop,
+):
+    """Quiet radio, configure sample rate/RX/buffers, store FastLock profiles, return tuner."""
+    check_stop()
+    _initial_quiet(radio)
+    check_stop()
+
+    _configure_sample_rate(radio, int(sample_rate))
+    check_stop()
+
+    rf_bw = min(int(sample_rate), MAX_RF_BANDWIDTH_HZ)
+    if _has_attr(radio, "rx_rf_bandwidth"):
+        radio.rx_rf_bandwidth = rf_bw
+    if _has_attr(radio, "tx_rf_bandwidth"):
+        radio.tx_rf_bandwidth = rf_bw
+    check_stop()
+
+    radio.gain_control_mode_chan0 = "manual"
+    radio.rx_hardwaregain_chan0 = float(rx_gain_db)
+    if _has_attr(radio, "rx_enabled_channels"):
+        radio.rx_enabled_channels = [0]
+    radio.rx_buffer_size = int(slot_samples)
+
+    rxadc = getattr(radio, "_rxadc", None)
+    if rxadc is not None and hasattr(rxadc, "set_kernel_buffers_count"):
+        rxadc.set_kernel_buffers_count(1)
+    if _has_attr(radio, "_rx_buffer_num_blocks"):
+        radio._rx_buffer_num_blocks = 1
+
+    if _has_attr(radio, "tx_enabled_channels"):
+        radio.tx_enabled_channels = [0]
+    check_stop()
+
+    # Refresh Linux CCF core->rate from hardware before writing LOs so a prior
+    # fastlock_recall cannot cause clk_set_rate to skip a real frequency change.
+    _refresh_lo_cache(radio)
+    check_stop()
+
+    stored_profiles: set[int] = set()
+    fl_channels = find_fastlock_channels(radio)
+    use_fastlock = False
+    rx_fl_ch = tx_fl_ch = None
+    if fl_channels is not None:
+        rx_fl_ch, tx_fl_ch = fl_channels
+        fl_ok = True
+        for idx, freq in enumerate(channels):
+            check_stop()
+            radio.rx_lo = int(freq)
+            check_stop()
+            radio.tx_lo = int(freq)
+            check_stop()
+            try:
+                rx_fl_ch.attrs["fastlock_store"].value = str(idx)
+                tx_fl_ch.attrs["fastlock_store"].value = str(idx)
+            except Exception:
+                stored_profiles.clear()
+                fl_ok = False
+                break
+            stored_profiles.add(idx)
+        use_fastlock = fl_ok
+
+    current_channel: list[int | None] = [None]
+    retune_samples_us = array("d")
+
+    def tune_channel(chan_idx: int) -> float:
+        if chan_idx < 0 or chan_idx >= len(channels):
+            raise RuntimeError("channel index out of validated bounds")
+        if current_channel[0] == chan_idx:
+            return 0.0
+        t0 = clock()
+        if use_fastlock:
+            if chan_idx not in stored_profiles:
+                raise RuntimeError("refusing to recall unstored FastLock profile")
+            rx_fl_ch.attrs["fastlock_recall"].value = str(chan_idx)
+            tx_fl_ch.attrs["fastlock_recall"].value = str(chan_idx)
+        else:
+            freq = int(channels[chan_idx])
+            radio.rx_lo = freq
+            radio.tx_lo = freq
+        dt_us = max(0.0, (clock() - t0) * 1_000_000.0)
+        retune_samples_us.append(dt_us)
+        current_channel[0] = chan_idx
+        return dt_us
+
+    return use_fastlock, tune_channel, current_channel, retune_samples_us
 
 
 def run_probe(job: dict, *, radio=None) -> dict:
     """Validate job, verify Pluto serial, check FastLock support, leave radio quiet."""
-    selector, _limits, _cfg, _action_timeout_s = _validate_job_common(job)
+    selector, _limits, _opts, _cfg, _action_timeout_s = _validate_job_common(job)
     owned = radio is None
     if owned:
         radio = _connect_pluto(selector["uri"])
@@ -375,7 +576,7 @@ def run_probe(job: dict, *, radio=None) -> dict:
     }
 
 
-def _percentiles_us(values: list[float]) -> tuple[float, float, float]:
+def _percentiles_us(values) -> tuple[float, float, float]:
     if not values:
         return 0.0, 0.0, 0.0
     arr = np.asarray(values, dtype=np.float64)
@@ -405,8 +606,28 @@ def _csv_header(*, detect: bool, wf_names: list[str]) -> list[str]:
         for name in wf_names:
             header.append(f"detect_{name}_peak")
             header.append(f"detect_{name}_offset")
-    header.extend(["retune_us", "overrun"])
+    header.extend(["retune_us", "overrun", "reason"])
     return header
+
+
+def _closed_loop_csv_header() -> list[str]:
+    return [
+        "slot",
+        "start_us",
+        "action",
+        "reason",
+        "ch",
+        "mcs",
+        "pwr_idx",
+        "payload_len",
+        "energy_dbfs",
+        "rx_ok",
+        "snr_db",
+        "decision_lead_us",
+        "duty_in_window",
+        "retune_us",
+        "overrun",
+    ]
 
 
 class _AtomicCsvStream:
@@ -417,8 +638,7 @@ class _AtomicCsvStream:
         artifacts_dir: Path,
         artifact_name: str,
         *,
-        detect: bool,
-        wf_names: list[str],
+        header: list[str],
     ) -> None:
         artifacts_dir.mkdir(parents=True, exist_ok=True)
         self._tmp_path = artifacts_dir / f".{artifact_name}.{os.getpid()}.{threading.get_ident()}.tmp"
@@ -427,7 +647,7 @@ class _AtomicCsvStream:
         try:
             self._fh = self._tmp_path.open("w", encoding="utf-8", newline="", buffering=65536)
             self._writer = csv.writer(self._fh)
-            self._writer.writerow(_csv_header(detect=detect, wf_names=wf_names))
+            self._writer.writerow(header)
         except BaseException:
             self.abort()
             raise
@@ -462,19 +682,614 @@ class _AtomicCsvStream:
             pass
 
 
+def _compute_max_payload(phy_mod, slot_samples: int, sps: int) -> int:
+    max_cap = min(control.MAX_PAYLOAD, int(getattr(phy_mod, "MAX_PAYLOAD", control.MAX_PAYLOAD)))
+    best = 0
+    for mcs in (phy_mod.MCS_BPSK, phy_mod.MCS_QPSK, phy_mod.MCS_16QAM):
+        if phy_mod.frame_samples(0, mcs, sps) > slot_samples:
+            continue
+        lo, hi = 0, max_cap
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if phy_mod.frame_samples(mid, mcs, sps) <= slot_samples:
+                lo = mid
+            else:
+                hi = mid - 1
+        if lo > best:
+            best = lo
+    return best
+
+
+def run_closed_loop(
+    job: dict,
+    *,
+    radio=None,
+    artifacts_dir: Path | None = None,
+    clock=time.monotonic,
+    wall_clock=time.time,
+    sleep=time.sleep,
+    stop_check=None,
+    getppid=None,
+    parent_pid: int | None = None,
+) -> dict:
+    """Re-validate job, run UDP closed-loop slot loop with dead-man mute, publish CSV."""
+    selector, limits, adapter_opts, cfg, action_timeout_s = _validate_job_common(
+        job, wall_clock=wall_clock
+    )
+    artifact_name = job.get("artifact_name")
+    if type(artifact_name) is not str or not ARTIFACT_NAME_RE.fullmatch(artifact_name):
+        raise ValueError("invalid artifact_name")
+    out_dir = Path(artifacts_dir) if artifacts_dir is not None else (Path.cwd() / "artifacts")
+
+    t_job_start = clock()
+    job_deadline_s = t_job_start + max(0.5, action_timeout_s - WORKER_DEADLINE_MARGIN_S)
+
+    phy_mod = _phy()
+
+    sample_rate = cfg["sample_rate"]
+    slot_samples = cfg["slot_samples"]
+    slot_period_us = cfg["slot_period_us"]
+    channels = list(cfg["channels"])
+    tx_gain_db = cfg["tx_gain_db"]
+    rx_gain_db = cfg["rx_gain_db"]
+    sps = cfg["sps"]
+    power_levels_db = list(cfg["power_levels_db"])
+    max_slots = cfg["max_slots"]
+    ctrl_cfg = cfg["controller"]
+    ctrl_host = ctrl_cfg["host"]
+    ctrl_port = int(ctrl_cfg["port"])
+    key = base64.b64decode(ctrl_cfg["key_b64"].encode("ascii"), validate=True)
+    heartbeat_ms = int(cfg["heartbeat_ms"])
+    heartbeat_s = heartbeat_ms / 1000.0
+    default_action = cfg["default_action"]
+    start_at_unix_ms = cfg.get("start_at_unix_ms")
+
+    cfg_duty = cfg.get("tx_duty_max_per_100")
+    effective_duty_cap = (
+        min(adapter_opts.tx_duty_max_per_100, cfg_duty)
+        if cfg_duty is not None
+        else adapter_opts.tx_duty_max_per_100
+    )
+    duty = _RollingDutyTracker(effective_duty_cap)
+
+    tx_allowed = limits.tx_enabled and (
+        limits.tx_allowed_channels is None or 0 in limits.tx_allowed_channels
+    )
+    valid_mcs = {phy_mod.MCS_BPSK, phy_mod.MCS_QPSK, phy_mod.MCS_16QAM}
+    phy_max_payload = min(control.MAX_PAYLOAD, int(phy_mod.MAX_PAYLOAD))
+    max_payload = _compute_max_payload(phy_mod, slot_samples, sps)
+
+    getppid_fn = os.getppid if getppid is None else getppid
+    expected_ppid = getppid_fn() if parent_pid is None else parent_pid
+
+    def _parent_dead() -> bool:
+        return getppid_fn() != expected_ppid
+
+    def _check_stop_and_deadline() -> None:
+        if _parent_dead():
+            raise _WorkerTerminated("parent process exited")
+        if stop_check is not None and stop_check():
+            raise _WorkerStopped("worker stop requested")
+        if clock() >= job_deadline_s:
+            raise RuntimeError("run exceeded action time budget")
+
+    if _parent_dead():
+        raise _WorkerTerminated("parent process exited")
+
+    run_nonce = control.generate_nonce()
+    ctrl_ip = ipaddress.ip_address(ctrl_host)
+    sock_family = socket.AF_INET6 if ctrl_ip.version == 6 else socket.AF_INET
+    bind_host = "::" if sock_family == socket.AF_INET6 else "0.0.0.0"
+    ctrl_addr = (ctrl_host, ctrl_port)
+
+    sock = socket.socket(sock_family, socket.SOCK_DGRAM)
+    sock.bind((bind_host, 0))
+    sock.setblocking(False)
+
+    def _send_udp(pkt: bytes) -> None:
+        try:
+            sock.sendto(pkt, ctrl_addr)
+        except OSError:
+            pass
+
+    def _send_end(reason_name: str, slots_done: int) -> None:
+        code = control.END_REASON_CODES.get(reason_name, control.END_ERROR)
+        pkt = control.encode_end(key, run_nonce, control.End(end_reason=code, slots=slots_done))
+        for _ in range(END_REPEAT_COUNT):
+            _send_udp(pkt)
+
+    owned = radio is None
+    if owned:
+        try:
+            radio = _connect_pluto(selector["uri"])
+        except BaseException:
+            sock.close()
+            raise
+
+    achieved_periods_us = array("d")
+    retune_samples_us = array("d")
+    prev_slot_start_s: float | None = None
+    slot_idx = 0
+    overruns = 0
+    tx_count = 0
+    listen_count = 0
+    idle_count = 0
+    decision_missed = 0
+    duty_blocked = 0
+    invalid_decisions = 0
+    rx_ok_count = 0
+    bad_datagrams = 0
+    use_fastlock = False
+    duration_s = 0.0
+    start_error_us: float | None = None
+    end_reason: str | None = None
+    csv_stream: _AtomicCsvStream | None = None
+
+    last_valid_rx_s: float | None = None
+    pending_decisions: dict[int, tuple[control.Decision, float]] = {}
+
+    def _drain_socket(min_slot: int) -> None:
+        nonlocal last_valid_rx_s, bad_datagrams
+        for _ in range(MAX_DRAIN_PER_CALL):
+            try:
+                pkt, addr = sock.recvfrom(control.MAX_DATAGRAM_BYTES + 1)
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+            if len(pkt) > control.MAX_DATAGRAM_BYTES or not control.source_matches(addr, ctrl_host, ctrl_port):
+                bad_datagrams += 1
+                continue
+            decoded = control.decode_datagram(
+                pkt,
+                key,
+                expected_nonce=run_nonce,
+                expected_types=(control.MSG_DECISION, control.MSG_KEEPALIVE),
+            )
+            if decoded is None:
+                bad_datagrams += 1
+                continue
+            rx_now = clock()
+            last_valid_rx_s = rx_now
+            msg_type, _nonce, msg = decoded
+            if msg_type == control.MSG_DECISION:
+                if min_slot <= msg.for_slot <= min_slot + MAX_DECISION_LEAD_SLOTS:
+                    pending_decisions[msg.for_slot] = (msg, rx_now)
+
+    def _heartbeat_stale(now: float) -> bool:
+        return last_valid_rx_s is None or (now - last_valid_rx_s) > heartbeat_s
+
+    def _mute_now() -> None:
+        radio.tx_hardwaregain_chan0 = MIN_TX_GAIN_DB
+
+    def _wait_for_target_monotone(target_s: float, *, check_heartbeat: bool, min_slot: int) -> tuple[float, bool]:
+        while True:
+            _check_stop_and_deadline()
+            _drain_socket(min_slot)
+            now = clock()
+            if check_heartbeat and _heartbeat_stale(now):
+                _mute_now()
+                return now, True
+            remaining = target_s - now
+            if remaining <= 0.0:
+                return now, False
+            step = min(remaining, MAX_SLEEP_SLICE_S, max(0.0, job_deadline_s - now))
+            if step > 0.0:
+                sleep(step)
+
+    try:
+        try:
+            _verify_serial(radio, selector["serial"])
+            try:
+                use_fastlock, tune_channel, current_channel, retune_samples_us = _setup_radio_and_fastlock(
+                    radio,
+                    sample_rate=sample_rate,
+                    rx_gain_db=rx_gain_db,
+                    slot_samples=slot_samples,
+                    channels=channels,
+                    clock=clock,
+                    check_stop=_check_stop_and_deadline,
+                )
+
+                _check_stop_and_deadline()
+                tune_channel(0)
+                # Keep TX muted throughout handshake and optional start_at_unix_ms wait.
+                radio.tx_hardwaregain_chan0 = MIN_TX_GAIN_DB
+
+                csv_stream = _AtomicCsvStream(
+                    out_dir,
+                    artifact_name,
+                    header=_closed_loop_csv_header(),
+                )
+
+                # Handshake: send HELLO every 100 ms up to 5 s until first valid controller datagram.
+                first_slot_unix_us = int(start_at_unix_ms) * 1000 if start_at_unix_ms is not None else 0
+                hello_pkt = control.encode_hello(
+                    key,
+                    run_nonce,
+                    control.Hello(
+                        slot_period_us=int(round(slot_period_us)),
+                        channels=len(channels),
+                        power_levels=len(power_levels_db),
+                        max_payload=max_payload,
+                        first_slot_unix_us=first_slot_unix_us,
+                    ),
+                )
+                handshake_start_s = clock()
+                handshake_deadline_s = handshake_start_s + HELLO_TIMEOUT_S
+                next_hello_s = handshake_start_s
+                while last_valid_rx_s is None:
+                    _check_stop_and_deadline()
+                    now = clock()
+                    if now >= next_hello_s:
+                        _send_udp(hello_pkt)
+                        next_hello_s = now + HELLO_INTERVAL_S
+                    _drain_socket(0)
+                    if last_valid_rx_s is not None:
+                        break
+                    now = clock()
+                    if now >= handshake_deadline_s:
+                        end_reason = "controller_unreachable"
+                        break
+                    step = min(
+                        MAX_SLEEP_SLICE_S,
+                        max(0.0, next_hello_s - now),
+                        max(0.0, handshake_deadline_s - now),
+                        max(0.0, job_deadline_s - now),
+                    )
+                    if step > 0.0:
+                        sleep(step)
+
+                # Optional wall-clock start alignment (radio stays quiet while waiting).
+                if end_reason is None and start_at_unix_ms is not None:
+                    target_wall_s = float(start_at_unix_ms) / 1000.0
+                    while True:
+                        _check_stop_and_deadline()
+                        _drain_socket(0)
+                        if _heartbeat_stale(clock()):
+                            _mute_now()
+                            end_reason = "controller_lost"
+                            break
+                        rem_wall = target_wall_s - float(wall_clock())
+                        if rem_wall <= 0.0:
+                            break
+                        step = min(rem_wall, MAX_SLEEP_SLICE_S, max(0.0, job_deadline_s - clock()))
+                        if step > 0.0:
+                            sleep(step)
+
+                if end_reason is None:
+                    _check_stop_and_deadline()
+                    _drain_socket(0)
+                    if _heartbeat_stale(clock()):
+                        _mute_now()
+                        end_reason = "controller_lost"
+                    else:
+                        if tx_allowed:
+                            radio.tx_hardwaregain_chan0 = float(tx_gain_db)
+                        else:
+                            radio.tx_hardwaregain_chan0 = MIN_TX_GAIN_DB
+
+                        period_s = float(slot_period_us) / 1_000_000.0
+                        t_run_start = clock()
+                        t_run_wall_s = float(wall_clock())
+                        if start_at_unix_ms is not None:
+                            start_error_us = round(
+                                (t_run_wall_s - (float(start_at_unix_ms) / 1000.0)) * 1_000_000.0, 3
+                            )
+
+                        for _ in range(max_slots):
+                            s = slot_idx
+                            scheduled_s = t_run_start + s * period_s
+                            actual_s, lost = _wait_for_target_monotone(
+                                scheduled_s, check_heartbeat=True, min_slot=s
+                            )
+                            if lost:
+                                end_reason = "controller_lost"
+                                break
+
+                            _drain_socket(s)
+                            now_slot = clock()
+                            if _heartbeat_stale(now_slot):
+                                _mute_now()
+                                end_reason = "controller_lost"
+                                break
+                            actual_s = now_slot
+
+                            if prev_slot_start_s is not None:
+                                achieved_periods_us.append(max(0.0, (actual_s - prev_slot_start_s) * 1_000_000.0))
+                            prev_slot_start_s = actual_s
+                            start_us = max(0.0, (actual_s - t_run_start) * 1_000_000.0)
+                            slot_start_unix_us = max(
+                                0, int(round((t_run_wall_s + (actual_s - t_run_start)) * 1_000_000.0))
+                            )
+
+                            # Drop decisions for already-started slots.
+                            if pending_decisions:
+                                for stale_slot in [k for k in pending_decisions if k < s]:
+                                    del pending_decisions[stale_slot]
+
+                            dec_entry = pending_decisions.pop(s, None)
+                            decision_lead_us: float | None = None
+                            dec: control.Decision | None = None
+                            chosen_act = control.ACT_IDLE
+                            chosen_reason = control.REASON_OK
+                            chosen_ch: int | None = None
+
+                            if dec_entry is None:
+                                decision_missed += 1
+                                chosen_reason = control.REASON_MISSED_DECISION
+                                if default_action == "listen":
+                                    chosen_act = control.ACT_LISTEN
+                                    chosen_ch = current_channel[0] if current_channel[0] is not None else 0
+                                else:
+                                    chosen_act = control.ACT_IDLE
+                                    chosen_ch = None
+                            else:
+                                dec, rx_time_s = dec_entry
+                                decision_lead_us = round((actual_s - rx_time_s) * 1_000_000.0, 3)
+                                if dec.act == control.ACT_IDLE:
+                                    chosen_act = control.ACT_IDLE
+                                    chosen_reason = control.REASON_OK
+                                    chosen_ch = None
+                                elif dec.act == control.ACT_LISTEN:
+                                    if dec.ch < len(channels):
+                                        chosen_act = control.ACT_LISTEN
+                                        chosen_reason = control.REASON_OK
+                                        chosen_ch = dec.ch
+                                    else:
+                                        invalid_decisions += 1
+                                        chosen_act = control.ACT_IDLE
+                                        chosen_reason = control.REASON_INVALID_DECISION
+                                elif dec.act == control.ACT_TX:
+                                    valid_tx = (
+                                        tx_allowed
+                                        and dec.ch < len(channels)
+                                        and dec.mcs in valid_mcs
+                                        and dec.pwr_idx < len(power_levels_db)
+                                        and len(dec.payload) <= phy_max_payload
+                                        and phy_mod.frame_samples(len(dec.payload), dec.mcs, sps) <= slot_samples
+                                    )
+                                    if not valid_tx:
+                                        invalid_decisions += 1
+                                        chosen_act = control.ACT_IDLE
+                                        chosen_reason = control.REASON_INVALID_DECISION
+                                    elif not duty.can_tx():
+                                        duty_blocked += 1
+                                        chosen_act = control.ACT_IDLE
+                                        chosen_reason = control.REASON_DUTY_BLOCKED
+                                    else:
+                                        chosen_act = control.ACT_TX
+                                        chosen_reason = control.REASON_OK
+                                        chosen_ch = dec.ch
+                                else:
+                                    invalid_decisions += 1
+                                    chosen_act = control.ACT_IDLE
+                                    chosen_reason = control.REASON_INVALID_DECISION
+
+                            retune_us = 0.0
+                            energy_dbfs: float | None = None
+                            snr_db = float("nan")
+                            rx_ok_flag = False
+                            rx_frame = None
+                            csv_mcs: int | str = ""
+                            csv_pwr_idx: int | str = ""
+                            csv_payload_len: int | str = ""
+                            controller_lost_mid_slot = False
+
+                            if chosen_act == control.ACT_TX:
+                                assert dec is not None and chosen_ch is not None
+                                retune_us = tune_channel(chosen_ch)
+                                frame = phy_mod.Frame(
+                                    link_id=dec.link_id,
+                                    kind=dec.kind,
+                                    seq=dec.seq,
+                                    mcs=dec.mcs,
+                                    payload=dec.payload,
+                                )
+                                iq = np.asarray(phy_mod.modulate(frame, sps), dtype=np.complex128).ravel()
+                                if iq.size > slot_samples or not np.isfinite(iq).all():
+                                    raise RuntimeError("PHY modulate produced invalid waveform")
+                                if iq.size > 0:
+                                    peak = float(np.max(np.abs(iq)))
+                                    if peak > 1.0:
+                                        iq = iq / peak
+                                pwr_db = power_levels_db[dec.pwr_idx]
+                                scale = float(MAX_IQ_AMPLITUDE) * (10.0 ** (pwr_db / 20.0))
+                                tx_buf = np.zeros(slot_samples, dtype=np.complex64)
+                                tx_buf[: iq.size] = (iq * scale).astype(np.complex64)
+
+                                _drain_socket(s + 1)
+                                _check_stop_and_deadline()
+                                if _heartbeat_stale(clock()):
+                                    _mute_now()
+                                    chosen_act = control.ACT_IDLE
+                                    chosen_reason = control.REASON_HEARTBEAT_STALE
+                                    chosen_ch = None
+                                    duty_in_win = duty.record(False)
+                                    idle_count += 1
+                                    controller_lost_mid_slot = True
+                                else:
+                                    radio.tx(tx_buf)
+                                    duty_in_win = duty.record(True)
+                                    tx_count += 1
+                                    csv_mcs = dec.mcs
+                                    csv_pwr_idx = dec.pwr_idx
+                                    csv_payload_len = len(dec.payload)
+                            elif chosen_act == control.ACT_LISTEN:
+                                assert chosen_ch is not None
+                                retune_us = tune_channel(chosen_ch)
+                                _check_stop_and_deadline()
+                                samples = np.asarray(radio.rx(), dtype=np.complex128).ravel()
+                                if samples.size == 0 or not np.isfinite(samples).all():
+                                    raise RuntimeError("radio returned invalid RX samples")
+                                energy_dbfs = compute_energy_dbfs(samples)
+                                rx_frame, rx_info = phy_mod.demodulate(samples, sps, float(sample_rate))
+                                if isinstance(rx_info, Mapping):
+                                    raw_snr = rx_info.get("snr_db")
+                                    if type(raw_snr) in (int, float) and math.isfinite(raw_snr):
+                                        snr_db = float(raw_snr)
+                                if rx_frame is not None:
+                                    rx_ok_flag = True
+                                    rx_ok_count += 1
+                                    csv_mcs = int(rx_frame.mcs)
+                                    csv_payload_len = len(rx_frame.payload)
+                                duty_in_win = duty.record(False)
+                                listen_count += 1
+                            else:
+                                duty_in_win = duty.record(False)
+                                idle_count += 1
+
+                            end_s = clock()
+                            overrun = 1 if end_s > (scheduled_s + period_s) else 0
+                            overruns += overrun
+
+                            obs_msg = control.Obs(
+                                slot=s,
+                                slot_start_unix_us=slot_start_unix_us,
+                                action=chosen_act,
+                                reason=chosen_reason,
+                                ch=0 if chosen_ch is None else chosen_ch,
+                                energy_dbfs=float("nan") if energy_dbfs is None else energy_dbfs,
+                                snr_db=snr_db,
+                                rx_ok=rx_ok_flag,
+                                link_id=int(rx_frame.link_id) if rx_frame is not None else 0,
+                                kind=int(rx_frame.kind) if rx_frame is not None else 0,
+                                seq=int(rx_frame.seq) if rx_frame is not None else 0,
+                                mcs=int(rx_frame.mcs) if rx_frame is not None else 0,
+                                payload=bytes(rx_frame.payload) if rx_frame is not None else b"",
+                            )
+                            _send_udp(control.encode_obs(key, run_nonce, obs_msg))
+
+                            csv_stream.writerow([
+                                s,
+                                f"{start_us:.3f}",
+                                control.ACTION_NAMES[chosen_act],
+                                control.REASON_NAMES[chosen_reason],
+                                "" if chosen_ch is None else chosen_ch,
+                                csv_mcs,
+                                csv_pwr_idx,
+                                csv_payload_len,
+                                "" if energy_dbfs is None else f"{energy_dbfs:.3f}",
+                                1 if rx_ok_flag else 0,
+                                "" if math.isnan(snr_db) else f"{snr_db:.3f}",
+                                "" if decision_lead_us is None else f"{decision_lead_us:.3f}",
+                                duty_in_win,
+                                f"{retune_us:.3f}",
+                                overrun,
+                            ])
+                            slot_idx += 1
+
+                            if controller_lost_mid_slot:
+                                end_reason = "controller_lost"
+                                break
+
+                        if end_reason is None:
+                            end_reason = "completed"
+                            if slot_idx > 0:
+                                _wait_for_target_monotone(
+                                    t_run_start + slot_idx * period_s,
+                                    check_heartbeat=False,
+                                    min_slot=slot_idx,
+                                )
+
+                        duration_s = max(0.0, clock() - t_run_start)
+            except _WorkerStopped:
+                try:
+                    quiet_radio(radio)
+                finally:
+                    _send_end("stopped", slot_idx)
+                raise
+            except _WorkerTerminated:
+                try:
+                    quiet_radio(radio)
+                finally:
+                    _send_end("stopped", slot_idx)
+                raise
+            except BaseException as exc:
+                reason = "deadline" if isinstance(exc, RuntimeError) and "time budget" in str(exc) else "error"
+                try:
+                    quiet_radio(radio)
+                finally:
+                    _send_end(reason, slot_idx)
+                raise
+            else:
+                quiet_radio(radio)
+                _send_end(end_reason or "completed", slot_idx)
+        finally:
+            sock.close()
+            if owned:
+                _close_radio(radio)
+        if csv_stream is not None:
+            csv_stream.publish()
+    except BaseException:
+        if csv_stream is not None:
+            csv_stream.abort()
+        raise
+
+    if achieved_periods_us:
+        p50_us, p99_us, max_us = _percentiles_us(achieved_periods_us)
+    elif slot_idx > 0:
+        p50_us, p99_us, max_us = _percentiles_us([duration_s * 1_000_000.0])
+    else:
+        p50_us, p99_us, max_us = 0.0, 0.0, 0.0
+    retune_p50_us, retune_p99_us, _ = _percentiles_us(retune_samples_us)
+
+    return {
+        "event": "run",
+        "ok": True,
+        "profile": CLOSED_LOOP_PROFILE,
+        "slots": slot_idx,
+        "duration_s": round(duration_s, 6),
+        "tx": tx_count,
+        "listen": listen_count,
+        "idle": idle_count,
+        "decision_missed": decision_missed,
+        "duty_blocked": duty_blocked,
+        "invalid_decisions": invalid_decisions,
+        "rx_ok": rx_ok_count,
+        "bad_datagrams": bad_datagrams,
+        "end_reason": end_reason or "completed",
+        "slot_period_us_p50": p50_us,
+        "slot_period_us_p99": p99_us,
+        "slot_period_us_max": max_us,
+        "overruns": overruns,
+        "fastlock": bool(use_fastlock),
+        "retune_us_p50": retune_p50_us,
+        "retune_us_p99": retune_p99_us,
+        "start_error_us": start_error_us,
+        "artifacts": [artifact_name],
+    }
+
+
 def run_plan(
     job: dict,
     *,
     radio=None,
     artifacts_dir: Path | None = None,
     clock=time.monotonic,
+    wall_clock=time.time,
     sleep=time.sleep,
     stop_check=None,
     getppid=None,
     parent_pid: int | None = None,
 ) -> dict:
-    """Re-validate job, execute slotted TX/RX schedule on Pluto, publish CSV artifact."""
-    selector, limits, cfg, action_timeout_s = _validate_job_common(job)
+    """Re-validate job, execute slotted or closed_loop run on Pluto, publish CSV artifact."""
+    if isinstance(job, Mapping) and job.get("profile") == CLOSED_LOOP_PROFILE:
+        return run_closed_loop(
+            job,
+            radio=radio,
+            artifacts_dir=artifacts_dir,
+            clock=clock,
+            wall_clock=wall_clock,
+            sleep=sleep,
+            stop_check=stop_check,
+            getppid=getppid,
+            parent_pid=parent_pid,
+        )
+
+    selector, limits, adapter_opts, cfg, action_timeout_s = _validate_job_common(
+        job, wall_clock=wall_clock
+    )
     artifact_name = job.get("artifact_name")
     if type(artifact_name) is not str or not ARTIFACT_NAME_RE.fullmatch(artifact_name):
         raise ValueError("invalid artifact_name")
@@ -492,6 +1307,15 @@ def run_plan(
     repeat = cfg["repeat"]
     lbt_threshold_db = cfg["lbt_threshold_db"]
     detect_enabled = cfg["detect"]
+    start_at_unix_ms = cfg.get("start_at_unix_ms")
+
+    cfg_duty = cfg.get("tx_duty_max_per_100")
+    effective_duty_cap = (
+        min(adapter_opts.tx_duty_max_per_100, cfg_duty)
+        if cfg_duty is not None
+        else adapter_opts.tx_duty_max_per_100
+    )
+    duty = _RollingDutyTracker(effective_duty_cap)
 
     raw_waveforms: dict[str, np.ndarray] = {}
     tx_waveforms: dict[str, np.ndarray] = {}
@@ -564,8 +1388,10 @@ def run_plan(
     tx_slots = 0
     rx_slots = 0
     lbt_deferrals = 0
+    duty_blocked = 0
     use_fastlock = False
     duration_s = 0.0
+    start_error_us: float | None = None
     csv_stream: _AtomicCsvStream | None = None
 
     try:
@@ -573,83 +1399,35 @@ def run_plan(
             # Verify hw_serial before any TX, configuration, or artifact file creation.
             _verify_serial(radio, selector["serial"])
             try:
-                # Disable DDS first thing, non-cyclic TX, no RF loopback, reset filters/channels.
-                _initial_quiet(radio)
-
-                radio.sample_rate = int(sample_rate)
-                rf_bw = min(int(sample_rate), MAX_RF_BANDWIDTH_HZ)
-                if hasattr(radio, "rx_rf_bandwidth"):
-                    radio.rx_rf_bandwidth = rf_bw
-                if hasattr(radio, "tx_rf_bandwidth"):
-                    radio.tx_rf_bandwidth = rf_bw
-                radio.gain_control_mode_chan0 = "manual"
-                radio.rx_hardwaregain_chan0 = float(rx_gain_db)
-                if hasattr(radio, "rx_enabled_channels"):
-                    radio.rx_enabled_channels = [0]
-                radio.rx_buffer_size = int(slot_samples)
-
-                rxadc = getattr(radio, "_rxadc", None)
-                if rxadc is not None and hasattr(rxadc, "set_kernel_buffers_count"):
-                    rxadc.set_kernel_buffers_count(1)
-                if hasattr(radio, "_rx_buffer_num_blocks"):
-                    radio._rx_buffer_num_blocks = 1
-
-                if hasattr(radio, "tx_enabled_channels"):
-                    radio.tx_enabled_channels = [0]
-
-                # Refresh Linux CCF core->rate from hardware before writing LOs so a prior
-                # fastlock_recall cannot cause clk_set_rate to skip a real frequency change.
-                _refresh_lo_cache(radio)
-
-                # Store validated channel frequencies as AD9361 FastLock profiles while TX is quiet.
-                stored_profiles: set[int] = set()
-                fl_channels = find_fastlock_channels(radio)
-                if fl_channels is not None:
-                    rx_fl_ch, tx_fl_ch = fl_channels
-                    fl_ok = True
-                    for idx, freq in enumerate(channels):
-                        _check_stop_and_deadline()
-                        radio.rx_lo = int(freq)
-                        radio.tx_lo = int(freq)
-                        try:
-                            rx_fl_ch.attrs["fastlock_store"].value = str(idx)
-                            tx_fl_ch.attrs["fastlock_store"].value = str(idx)
-                        except Exception:
-                            stored_profiles.clear()
-                            fl_ok = False
-                            break
-                        stored_profiles.add(idx)
-                    use_fastlock = fl_ok
-
-                current_channel: int | None = None
-
-                def tune_channel(chan_idx: int) -> float:
-                    nonlocal current_channel
-                    if chan_idx < 0 or chan_idx >= len(channels):
-                        raise RuntimeError("channel index out of validated bounds")
-                    if current_channel == chan_idx:
-                        return 0.0
-                    t0 = clock()
-                    if use_fastlock:
-                        if chan_idx not in stored_profiles:
-                            raise RuntimeError("refusing to recall unstored FastLock profile")
-                        rx_fl_ch.attrs["fastlock_recall"].value = str(chan_idx)
-                        tx_fl_ch.attrs["fastlock_recall"].value = str(chan_idx)
-                    else:
-                        freq = int(channels[chan_idx])
-                        radio.rx_lo = freq
-                        radio.tx_lo = freq
-                    dt_us = max(0.0, (clock() - t0) * 1_000_000.0)
-                    retune_samples_us.append(dt_us)
-                    current_channel = chan_idx
-                    return dt_us
+                use_fastlock, tune_channel, _current_channel, retune_samples_us = _setup_radio_and_fastlock(
+                    radio,
+                    sample_rate=sample_rate,
+                    rx_gain_db=rx_gain_db,
+                    slot_samples=slot_samples,
+                    channels=channels,
+                    clock=clock,
+                    check_stop=_check_stop_and_deadline,
+                )
 
                 # Always tune onto a validated channel BEFORE raising TX gain.
                 _check_stop_and_deadline()
                 initial_chan = next((ch for _, ch, _ in parsed_tokens if ch is not None), 0)
                 tune_channel(initial_chan)
 
-                # Raise TX gain only after serial verification, tuning, and stop/deadline check.
+                # Wait for optional wall-clock start alignment while radio stays quiet.
+                if start_at_unix_ms is not None:
+                    radio.tx_hardwaregain_chan0 = MIN_TX_GAIN_DB
+                    target_wall_s = float(start_at_unix_ms) / 1000.0
+                    while True:
+                        _check_stop_and_deadline()
+                        rem_wall = target_wall_s - float(wall_clock())
+                        if rem_wall <= 0.0:
+                            break
+                        step = min(rem_wall, MAX_SLEEP_SLICE_S, max(0.0, job_deadline_s - clock()))
+                        if step > 0.0:
+                            sleep(step)
+
+                # Raise TX gain only after serial verification, tuning, start wait, and stop/deadline check.
                 _check_stop_and_deadline()
                 if has_tx:
                     radio.tx_hardwaregain_chan0 = float(tx_gain_db)
@@ -659,12 +1437,15 @@ def run_plan(
                 csv_stream = _AtomicCsvStream(
                     out_dir,
                     artifact_name,
-                    detect=detect_enabled,
-                    wf_names=wf_names,
+                    header=_csv_header(detect=detect_enabled, wf_names=wf_names),
                 )
 
                 period_s = float(slot_period_us) / 1_000_000.0
                 t_run_start = clock()
+                if start_at_unix_ms is not None:
+                    start_error_us = round(
+                        (float(wall_clock()) - (float(start_at_unix_ms) / 1000.0)) * 1_000_000.0, 3
+                    )
 
                 def begin_slot() -> tuple[float, float, float]:
                     nonlocal prev_slot_start_s
@@ -688,6 +1469,7 @@ def run_plan(
                     det_wf: str,
                     per_wf: dict[str, tuple[float, int]] | None,
                     retune_us: float,
+                    reason: str = "",
                 ) -> None:
                     nonlocal slot_idx, overruns
                     end_s = clock()
@@ -713,7 +1495,7 @@ def run_plan(
                             else:
                                 row.append("")
                                 row.append("")
-                    row.extend([f"{retune_us:.3f}", overrun])
+                    row.extend([f"{retune_us:.3f}", overrun, reason])
                     csv_stream.writerow(row)
                     slot_idx += 1
 
@@ -726,6 +1508,7 @@ def run_plan(
                     if samples.size == 0 or not np.isfinite(samples).all():
                         raise RuntimeError("radio returned invalid RX samples")
                     rx_slots += 1
+                    duty.record(False)
                     energy = compute_energy_dbfs(samples)
                     det_peak = None
                     det_offset = None
@@ -740,11 +1523,20 @@ def run_plan(
                     return energy
 
                 def do_tx_slot(kind: str, chan_idx: int, wf_name: str) -> None:
-                    nonlocal tx_slots
+                    nonlocal tx_slots, duty_blocked
                     scheduled_s, _actual_s, start_us = begin_slot()
+                    if not duty.can_tx():
+                        duty_blocked += 1
+                        duty.record(False)
+                        finish_row(
+                            scheduled_s, start_us, "idle", chan_idx, wf_name,
+                            None, None, None, "", None, 0.0, reason="duty_blocked",
+                        )
+                        return
                     retune_us = tune_channel(chan_idx)
                     _check_stop_and_deadline()
                     radio.tx(tx_waveforms[wf_name])
+                    duty.record(True)
                     tx_slots += 1
                     finish_row(
                         scheduled_s, start_us, kind, chan_idx, wf_name,
@@ -753,6 +1545,7 @@ def run_plan(
 
                 def do_idle_slot(kind: str, chan_idx, wf_label: str) -> None:
                     scheduled_s, _actual_s, start_us = begin_slot()
+                    duty.record(False)
                     finish_row(
                         scheduled_s, start_us, kind, chan_idx, wf_label,
                         None, None, None, "", None, 0.0,
@@ -809,9 +1602,11 @@ def run_plan(
         "tx_slots": tx_slots,
         "rx_slots": rx_slots,
         "lbt_deferrals": lbt_deferrals,
+        "duty_blocked": duty_blocked,
         "fastlock": bool(use_fastlock),
         "retune_us_p50": retune_p50_us,
         "retune_us_p99": retune_p99_us,
+        "start_error_us": start_error_us,
         "artifacts": [artifact_name],
     }
 
@@ -845,10 +1640,13 @@ def _process_job_file(
     results_dir: Path,
     artifacts_dir: Path,
     radio,
+    startup_profile: str,
     startup_selector: dict[str, str],
     startup_limits,
+    startup_adapter_options,
     stop_check,
     clock=time.monotonic,
+    wall_clock=time.time,
     sleep=time.sleep,
     getppid=None,
     parent_pid: int | None = None,
@@ -865,22 +1663,33 @@ def _process_job_file(
             raise ValueError("job_id does not match job filename")
         if job.get("artifact_name") != expected_artifact:
             raise ValueError("artifact_name does not match job filename")
+        if job.get("profile") != startup_profile:
+            raise ValueError("job profile does not match worker profile")
         job_selector = validate_selector(job.get("selector"))
         if job_selector != startup_selector:
             raise ValueError("job selector does not match worker selector")
         job_limits = parse_device_limits(job.get("device_limits"))
         if job_limits != startup_limits:
             raise ValueError("job device_limits do not match worker limits")
+        job_opts = parse_adapter_options(job.get("adapter_options"))
+        if job_opts != startup_adapter_options:
+            raise ValueError("job adapter_options do not match worker options")
         summary = run_plan(
             job,
             radio=radio,
             artifacts_dir=artifacts_dir,
             clock=clock,
+            wall_clock=wall_clock,
             sleep=sleep,
             stop_check=stop_check,
             getppid=getppid,
             parent_pid=parent_pid,
         )
+        # Unlink job file before publishing result so callers see an empty jobs/ dir immediately.
+        try:
+            job_path.unlink(missing_ok=True)
+        except OSError:
+            pass
         write_json_atomic(result_path, summary)
     except _WorkerStopped:
         stopped = True
@@ -894,6 +1703,12 @@ def _process_job_file(
             "ok": False,
             "error": sanitize_error(str(exc) or type(exc).__name__),
         }
+        if isinstance(exc, IntegrationError):
+            err_payload["code"] = exc.code
+        try:
+            job_path.unlink(missing_ok=True)
+        except OSError:
+            pass
         write_json_atomic(result_path, err_payload)
     finally:
         try:
@@ -909,6 +1724,7 @@ def run_worker_loop(
     radio=None,
     poll_interval_s: float = WORKER_POLL_INTERVAL_S,
     clock=time.monotonic,
+    wall_clock=time.time,
     sleep=time.sleep,
     getppid=None,
     parent_pid: int | None = None,
@@ -925,7 +1741,10 @@ def run_worker_loop(
         return getppid_fn() != expected_ppid
 
     startup_spec = read_json_file(work_dir / "worker.json")
-    startup_selector, startup_limits, _startup_cfg, _action_timeout_s = _validate_job_common(startup_spec)
+    startup_profile = startup_spec.get("profile")
+    startup_selector, startup_limits, startup_opts, _startup_cfg, _action_timeout_s = _validate_job_common(
+        startup_spec, wall_clock=wall_clock
+    )
 
     jobs_dir = work_dir / "jobs"
     results_dir = work_dir / "results"
@@ -978,10 +1797,13 @@ def run_worker_loop(
                     results_dir=results_dir,
                     artifacts_dir=artifacts_dir,
                     radio=radio,
+                    startup_profile=startup_profile,
                     startup_selector=startup_selector,
                     startup_limits=startup_limits,
+                    startup_adapter_options=startup_opts,
                     stop_check=stop_path.exists,
                     clock=clock,
+                    wall_clock=wall_clock,
                     sleep=sleep,
                     getppid=getppid_fn,
                     parent_pid=expected_ppid,

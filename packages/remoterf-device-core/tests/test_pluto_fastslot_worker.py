@@ -201,6 +201,7 @@ class FakePluto:
         if value:
             self.cyclic_ever_enabled = True
         self._tx_cyclic_buffer = bool(value)
+        self.events.append(("tx_cyclic_buffer", bool(value)))
 
     @property
     def loopback(self):
@@ -317,6 +318,10 @@ def _make_job(
     limits_override: dict | None = None,
     no_lockouts: bool = False,
     tx_gain_db: float = -15.0,
+    adapter_options: dict | None = None,
+    tx_duty_max_per_100: int | None = None,
+    start_at_unix_ms: int | None = None,
+    wall_clock=time.time,
 ) -> dict:
     if no_lockouts:
         serialized_limits = serialize_device_limits(None)
@@ -332,24 +337,31 @@ def _make_job(
         serialized_limits = serialize_device_limits(limits)
     if waveforms is None:
         waveforms = {"p0": _encode_iq(np.full(64, 4096 + 0j))}
+    raw_cfg = {
+        "sample_rate": 2_000_000,
+        "slot_samples": slot_samples,
+        "slot_period_us": slot_period_us,
+        "channels": channels if channels is not None else [915_000_000, 920_000_000],
+        "tx_gain_db": tx_gain_db,
+        "rx_gain_db": 25.0,
+        "waveforms": waveforms,
+        "schedule": schedule,
+        "repeat": repeat,
+        "lbt_threshold_db": lbt_threshold_db,
+        "detect": detect,
+    }
+    if tx_duty_max_per_100 is not None:
+        raw_cfg["tx_duty_max_per_100"] = tx_duty_max_per_100
+    if start_at_unix_ms is not None:
+        raw_cfg["start_at_unix_ms"] = start_at_unix_ms
     cfg = validate_configuration(
         "slotted",
-        {
-            "sample_rate": 2_000_000,
-            "slot_samples": slot_samples,
-            "slot_period_us": slot_period_us,
-            "channels": channels if channels is not None else [915_000_000, 920_000_000],
-            "tx_gain_db": tx_gain_db,
-            "rx_gain_db": 25.0,
-            "waveforms": waveforms,
-            "schedule": schedule,
-            "repeat": repeat,
-            "lbt_threshold_db": lbt_threshold_db,
-            "detect": detect,
-        },
+        raw_cfg,
         device_limits=serialized_limits,
+        adapter_options=adapter_options,
+        wall_clock=wall_clock,
     )
-    return {
+    job = {
         "mode": "run",
         "job_id": job_id,
         "selector": {"serial": serial, "uri": "ip:192.168.4.101"},
@@ -359,6 +371,9 @@ def _make_job(
         "action_timeout_s": 30.0,
         "artifact_name": artifact_name,
     }
+    if adapter_options is not None:
+        job["adapter_options"] = adapter_options
+    return job
 
 
 def _wait_for(predicate, timeout_s: float = 5.0) -> None:
@@ -929,7 +944,13 @@ def test_sigterm_baseexception_not_swallowed_by_fastlock_or_quiet_radio(tmp_path
 
 
 def test_overrunning_run_enforces_wall_clock_deadline_and_quiets_radio(tmp_path):
-    job = _make_job(channels=[915_000_000], schedule="t0:p0", slot_period_us=1000, repeat=100)
+    job = _make_job(
+        channels=[915_000_000],
+        schedule="t0:p0",
+        slot_period_us=1000,
+        repeat=100,
+        adapter_options={"tx_duty_max_per_100": 100},
+    )
     job["action_timeout_s"] = 6.0  # worker deadline = 2.5 s (< 4.0 s adapter wait)
     clock = FakeClock(step_s=0.0001)
     # Each TX takes 0.1 s -> 100 slots would take 10 s, far past the 2.5 s wall-clock deadline.
@@ -1053,3 +1074,224 @@ def test_csv_streams_to_temp_file_during_run_and_cleans_up_on_abort(tmp_path):
     with pytest.raises(OSError, match="injected TX hardware fault"):
         run_plan(job, radio=radio_fail, artifacts_dir=artifacts_err, clock=FakeClock(), sleep=lambda _: None)
     assert list(artifacts_err.iterdir()) == []
+
+
+def test_quiet_radio_writes_gain_first_and_handles_pyadi_txbuf_guard():
+    from remoterf_device_core.adapters.pluto_fastslot.worker import quiet_radio
+
+    radio = FakePluto(fastlock=True)
+    radio.tx_hardwaregain_chan0 = -10.0
+    radio.events.clear()
+    quiet_radio(radio)
+
+    names = [ev[0] for ev in radio.events]
+    assert radio.events[0] == ("tx_gain", MIN_TX_GAIN_DB)
+    assert names.index("tx_gain") < names.index("disable_dds")
+    assert names.index("disable_dds") < names.index("tx_cyclic_buffer")
+    assert names.index("tx_cyclic_buffer") < names.index("tx_destroy_buffer")
+    assert names.index("tx_destroy_buffer") < names.index("rx_destroy_buffer")
+
+    # Simulate real pyadi-iio where tx_cyclic_buffer setter raises while _txbuf is non-None.
+    class PyadiLikePluto(FakePluto):
+        def __init__(self):
+            super().__init__(fastlock=True)
+            self._txbuf = object()
+
+        @property
+        def tx_cyclic_buffer(self):
+            return self._tx_cyclic_buffer
+
+        @tx_cyclic_buffer.setter
+        def tx_cyclic_buffer(self, value):
+            if self._txbuf:
+                raise Exception("TX buffer already created")
+            self._tx_cyclic_buffer = bool(value)
+            self.events.append(("tx_cyclic_buffer", bool(value)))
+
+        def tx_destroy_buffer(self):
+            self._txbuf = None
+            super().tx_destroy_buffer()
+
+    pyadi_radio = PyadiLikePluto()
+    pyadi_radio.tx_hardwaregain_chan0 = -15.0
+    pyadi_radio.events.clear()
+    quiet_radio(pyadi_radio)
+    assert pyadi_radio.events[0] == ("tx_gain", MIN_TX_GAIN_DB)
+    assert pyadi_radio._txbuf is None
+    assert pyadi_radio.tx_cyclic_buffer is False
+    py_names = [ev[0] for ev in pyadi_radio.events]
+    assert py_names.index("tx_gain") < py_names.index("disable_dds") < py_names.index("tx_destroy_buffer")
+
+
+def test_stop_request_writes_min_gain_first_within_200ms(tmp_path):
+    from remoterf_device_core.adapters.pluto_fastslot.worker import _WorkerStopped
+
+    gain_mute_ts: list[float] = []
+    stop_flag = threading.Event()
+    tx_started = threading.Event()
+
+    class TimedStopPluto(FakePluto):
+        def tx(self, samples):
+            super().tx(samples)
+            tx_started.set()
+
+        @FakePluto.tx_hardwaregain_chan0.setter
+        def tx_hardwaregain_chan0(self, value):
+            FakePluto.tx_hardwaregain_chan0.fset(self, value)
+            if float(value) == MIN_TX_GAIN_DB and stop_flag.is_set():
+                gain_mute_ts.append(time.monotonic())
+
+    radio = TimedStopPluto(fastlock=True)
+    # 50 ms slot period -> worker is inside _sleep_until when stop triggers.
+    job = _make_job(channels=[915_000_000], schedule="t0:p0 i", slot_period_us=50_000, repeat=40)
+    exc_box: dict[str, BaseException] = {}
+    t_done_box: list[float] = []
+
+    def _run():
+        try:
+            run_plan(job, radio=radio, artifacts_dir=tmp_path / "artifacts", stop_check=stop_flag.is_set)
+        except BaseException as exc:
+            exc_box["exc"] = exc
+        finally:
+            t_done_box.append(time.monotonic())
+
+    t = threading.Thread(target=_run, daemon=True)
+    t.start()
+    assert tx_started.wait(timeout=2.0)
+    events_before_stop = len(radio.events)
+    t_stop = time.monotonic()
+    stop_flag.set()
+    t.join(timeout=2.0)
+    assert not t.is_alive()
+    assert isinstance(exc_box.get("exc"), _WorkerStopped)
+    assert gain_mute_ts
+    gain_latency_s = gain_mute_ts[0] - t_stop
+    teardown_latency_s = t_done_box[0] - t_stop
+    assert gain_latency_s < 0.2, f"gain mute took {gain_latency_s:.4f}s >= 0.2s"
+    assert teardown_latency_s < 0.5, f"full teardown took {teardown_latency_s:.4f}s >= 0.5s"
+
+    # Assert teardown write order after stop: gain -89.75 written FIRST before DDS/cyclic/destroy.
+    tail = radio.events[events_before_stop:]
+    tail_names = [ev[0] for ev in tail]
+    gain_idx = tail.index(("tx_gain", MIN_TX_GAIN_DB))
+    assert gain_idx == 0
+    assert gain_idx < tail_names.index("disable_dds")
+    assert tail_names.index("disable_dds") < tail_names.index("tx_cyclic_buffer")
+    assert tail_names.index("tx_cyclic_buffer") < tail_names.index("tx_destroy_buffer")
+
+
+def test_slotted_runtime_duty_blocking_defense_in_depth(tmp_path, monkeypatch):
+    from remoterf_device_core.adapters.pluto_fastslot import validator
+
+    # Bypass static check only to prove the worker's runtime 100-slot ring independently blocks TX.
+    monkeypatch.setattr(validator, "check_static_tx_duty", lambda *a, **kw: None)
+    # 102 slots: cap=2 -> slots 0, 1 TX; slots 2..99 blocked; slot 100 allowed again (slot 0 fell out);
+    # slot 101 allowed again (slot 1 fell out).
+    job = _make_job(
+        channels=[915_000_000],
+        schedule="t0:p0",
+        repeat=102,
+        slot_period_us=500,
+        adapter_options={"tx_duty_max_per_100": 2},
+    )
+    radio = FakePluto(fastlock=True)
+    clock = FakeClock(step_s=0.00002)
+    summary = run_plan(job, radio=radio, artifacts_dir=tmp_path / "artifacts", clock=clock, sleep=clock.sleep)
+
+    assert summary["ok"] is True
+    assert summary["slots"] == 102
+    assert summary["tx_slots"] == 4
+    assert summary["duty_blocked"] == 98
+    assert len(radio.tx_calls) == 4
+    assert "remoterf_device_core.adapters.pluto_fastslot.phy" not in sys.modules
+
+    with (tmp_path / "artifacts" / "run-0001.csv").open(encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    assert len(rows) == 102
+    assert [rows[i]["kind"] for i in (0, 1, 2, 99, 100, 101)] == ["tx", "tx", "idle", "idle", "tx", "tx"]
+    assert [rows[i]["reason"] for i in (0, 1, 2, 99, 100, 101)] == ["", "", "duty_blocked", "duty_blocked", "", ""]
+
+
+def test_start_at_unix_ms_aligns_and_stop_while_waiting_keeps_radio_quiet(tmp_path):
+    from remoterf_device_core.adapters.pluto_fastslot.worker import _WorkerStopped
+
+    # 1. Deterministic future alignment with synced monotonic/wall clock.
+    base_wall = 1_750_000_000.0
+    clock = FakeClock(step_s=0.0001)
+    start_clock = clock.now
+
+    def fake_wall() -> float:
+        return base_wall + (clock.now - start_clock)
+
+    target_ms = int((base_wall + 0.15) * 1000)
+    tx_wall_times: list[float] = []
+    gain_raise_wall_times: list[float] = []
+
+    class WallRecordingPluto(FakePluto):
+        @FakePluto.tx_hardwaregain_chan0.setter
+        def tx_hardwaregain_chan0(self, value):
+            FakePluto.tx_hardwaregain_chan0.fset(self, value)
+            if float(value) > MIN_TX_GAIN_DB:
+                gain_raise_wall_times.append(fake_wall())
+
+        def tx(self, samples):
+            tx_wall_times.append(fake_wall())
+            super().tx(samples)
+
+    job = _make_job(
+        channels=[915_000_000],
+        schedule="t0:p0 i",
+        repeat=1,
+        slot_period_us=1000,
+        start_at_unix_ms=target_ms,
+        wall_clock=fake_wall,
+    )
+    radio = WallRecordingPluto(fastlock=True)
+    summary = run_plan(
+        job,
+        radio=radio,
+        artifacts_dir=tmp_path / "artifacts",
+        clock=clock,
+        wall_clock=fake_wall,
+        sleep=clock.sleep,
+    )
+    assert summary["ok"] is True
+    assert gain_raise_wall_times and gain_raise_wall_times[0] >= target_ms / 1000.0
+    assert tx_wall_times and tx_wall_times[0] >= target_ms / 1000.0
+    assert summary["start_error_us"] is not None
+    assert abs(summary["start_error_us"]) < 2000.0
+
+    # 2. Stop while waiting for start_at_unix_ms keeps radio completely quiet (never raises TX gain!).
+    clock2 = FakeClock(step_s=0.0001)
+    start_clock2 = clock2.now
+    wall2 = lambda: base_wall + (clock2.now - start_clock2)
+    target_ms2 = int((base_wall + 5.0) * 1000)
+    stop_flag = [False]
+
+    def stop_during_wait(dt: float):
+        clock2.sleep(dt)
+        if clock2.now - start_clock2 >= 0.03:
+            stop_flag[0] = True
+
+    job2 = _make_job(
+        channels=[915_000_000],
+        schedule="t0:p0",
+        repeat=1,
+        start_at_unix_ms=target_ms2,
+        wall_clock=wall2,
+    )
+    radio2 = FakePluto(fastlock=True)
+    with pytest.raises(_WorkerStopped):
+        run_plan(
+            job2,
+            radio=radio2,
+            artifacts_dir=tmp_path / "artifacts2",
+            clock=clock2,
+            wall_clock=wall2,
+            sleep=stop_during_wait,
+            stop_check=lambda: stop_flag[0],
+        )
+    assert radio2.tx_calls == []
+    assert all(val == MIN_TX_GAIN_DB for name, val in radio2.events if name == "tx_gain")
+    assert radio2.tx_hardwaregain_chan0 == MIN_TX_GAIN_DB
+    assert not (tmp_path / "artifacts2").exists() or not list((tmp_path / "artifacts2").iterdir())

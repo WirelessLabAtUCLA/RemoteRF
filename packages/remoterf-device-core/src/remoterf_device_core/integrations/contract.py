@@ -7,7 +7,7 @@ provides bounded asynchronous execution, operation IDs and cancellation.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Event
 from types import MappingProxyType
@@ -63,10 +63,17 @@ class Context:
     action_timeout_s: float = 30
     stop_timeout_s: float = 30
     device_limits: Mapping | None = None
+    adapter_options: Mapping = field(default_factory=lambda: MappingProxyType({}))
 
     def __post_init__(self):
         if self.device_limits is not None:
             object.__setattr__(self, "device_limits", freeze_device_limits(self.device_limits))
+        if self.adapter_options is None:
+            object.__setattr__(self, "adapter_options", MappingProxyType({}))
+        elif not isinstance(self.adapter_options, Mapping):
+            raise TypeError("adapter_options must be a mapping or None")
+        else:
+            object.__setattr__(self, "adapter_options", freeze_device_limits(self.adapter_options))
 
 
 class Adapter(Protocol):

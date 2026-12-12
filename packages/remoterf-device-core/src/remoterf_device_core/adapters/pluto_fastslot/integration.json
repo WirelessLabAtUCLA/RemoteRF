@@ -4,6 +4,6 @@
   "contract_version": "0.1",
   "factory": "remoterf_device_core.adapters.pluto_fastslot:create_adapter",
   "device_types": ["adalm_pluto"],
-  "profiles": ["slotted"],
+  "profiles": ["slotted", "closed_loop"],
   "actions": ["health", "run"]
 }

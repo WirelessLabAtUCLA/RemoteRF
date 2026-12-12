@@ -81,10 +81,18 @@ class Binding:
 
 class Runtime:
     def __init__(self, registry, *, capacity=16, workers=4, action_capacity=64,
-                 timeout=30.0, timeouts=None, user_code=(), clock=time.monotonic,
-                 park_timeout=10.0):
+                 timeout=30.0, timeouts=None, user_code=(), adapter_options=None,
+                 clock=time.monotonic, park_timeout=10.0):
         # timeouts: operator {integration_id: {start|action|stop_timeout_s: seconds}}.
         timeouts = {key: dict(value) for key, value in (timeouts or {}).items()}
+        frozen_adapter_options = {}
+        if adapter_options is not None:
+            if not isinstance(adapter_options, Mapping):
+                raise ValueError("invalid runtime bounds")
+            for key, value in adapter_options.items():
+                if type(key) is not str or not isinstance(value, Mapping):
+                    raise ValueError("invalid runtime bounds")
+                frozen_adapter_options[key] = freeze_device_limits(value)
         if (not 1 <= workers <= capacity <= 64 or not 1 <= action_capacity <= 256
                 or not 0 < timeout < 3600 or not 0 < park_timeout < 3600
                 or any(not 0 < value < 3600 for row in timeouts.values() for value in row.values())):
@@ -96,6 +104,7 @@ class Runtime:
         self.park_timeout = park_timeout
         self.timeouts = timeouts
         self.user_code = frozenset(user_code)
+        self.adapter_options = frozen_adapter_options
         self.clock = clock
         self._lock = RLock()
         self._operations = {}
@@ -167,7 +176,8 @@ class Runtime:
                                       start_timeout_s=self._timeout(integration_id, "start_timeout_s"),
                                       action_timeout_s=self._timeout(integration_id, "action_timeout_s"),
                                       stop_timeout_s=self._timeout(integration_id, "stop_timeout_s"),
-                                      device_limits=freeze_device_limits(binding.device_limits)),
+                                      device_limits=freeze_device_limits(binding.device_limits),
+                                      adapter_options=self.adapter_options.get(integration_id)),
                       details={})
             self._operations[op["id"]] = op
             self._keys[key] = op["id"]

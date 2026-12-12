@@ -1,0 +1,215 @@
+"""Unit and fuzz tests for the pluto_fastslot UDP control wire protocol (control.py)."""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import math
+import os
+import random
+import struct
+
+import pytest
+
+from remoterf_device_core.adapters.pluto_fastslot import control
+
+
+KEY = bytes(range(32))
+OTHER_KEY = bytes(reversed(range(32)))
+NONCE = b"\x01\x02\x03\x04\x05\x06\x07\x08"
+OTHER_NONCE = b"\x08\x07\x06\x05\x04\x03\x02\x01"
+
+
+def test_roundtrip_all_message_types():
+    hello = control.Hello(
+        slot_period_us=10_000,
+        channels=4,
+        power_levels=3,
+        max_payload=255,
+        first_slot_unix_us=1_750_000_000_123_456,
+    )
+    pkt = control.encode_hello(KEY, NONCE, hello)
+    assert len(pkt) <= control.MAX_DATAGRAM_BYTES
+    mtype, nonce, decoded = control.decode_datagram(pkt, KEY, expected_nonce=NONCE)
+    assert mtype == control.MSG_HELLO
+    assert nonce == NONCE
+    assert decoded == hello
+
+    obs_no_rx = control.Obs(
+        slot=42,
+        slot_start_unix_us=1_750_000_000_500_000,
+        action=control.ACT_LISTEN,
+        reason=control.REASON_MISSED_DECISION,
+        ch=2,
+        energy_dbfs=-45.25,
+        snr_db=float("nan"),
+        rx_ok=False,
+    )
+    pkt_obs0 = control.encode_obs(KEY, NONCE, obs_no_rx)
+    mtype, nonce, dec_obs0 = control.decode_datagram(pkt_obs0, KEY, expected_nonce=NONCE)
+    assert mtype == control.MSG_OBS
+    assert nonce == NONCE
+    assert dec_obs0.slot == 42
+    assert dec_obs0.slot_start_unix_us == 1_750_000_000_500_000
+    assert dec_obs0.action == control.ACT_LISTEN
+    assert dec_obs0.reason == control.REASON_MISSED_DECISION
+    assert dec_obs0.ch == 2
+    assert dec_obs0.energy_dbfs == pytest.approx(-45.25, abs=1e-4)
+    assert math.isnan(dec_obs0.snr_db)
+    assert dec_obs0.rx_ok is False
+    assert dec_obs0.payload == b""
+
+    payload = bytes(range(255))
+    obs_rx = control.Obs(
+        slot=43,
+        slot_start_unix_us=1_750_000_000_510_000,
+        action=control.ACT_LISTEN,
+        reason=control.REASON_OK,
+        ch=1,
+        energy_dbfs=-18.5,
+        snr_db=21.25,
+        rx_ok=True,
+        link_id=7,
+        kind=9,
+        seq=65535,
+        mcs=2,
+        payload=payload,
+    )
+    pkt_obs1 = control.encode_obs(KEY, NONCE, obs_rx)
+    assert len(pkt_obs1) <= control.MAX_DATAGRAM_BYTES
+    mtype, nonce, dec_obs1 = control.decode_datagram(pkt_obs1, KEY, expected_nonce=NONCE)
+    assert mtype == control.MSG_OBS
+    assert dec_obs1.rx_ok is True
+    assert dec_obs1.link_id == 7
+    assert dec_obs1.kind == 9
+    assert dec_obs1.seq == 65535
+    assert dec_obs1.mcs == 2
+    assert dec_obs1.payload == payload
+    assert dec_obs1.snr_db == pytest.approx(21.25, abs=1e-4)
+
+    decision = control.Decision(
+        for_slot=100,
+        act=control.ACT_TX,
+        ch=3,
+        mcs=1,
+        pwr_idx=2,
+        link_id=12,
+        kind=34,
+        seq=5678,
+        payload=b"hello-closed-loop",
+    )
+    pkt_dec = control.encode_decision(KEY, NONCE, decision)
+    mtype, nonce, dec_dec = control.decode_datagram(pkt_dec, KEY, expected_nonce=NONCE)
+    assert mtype == control.MSG_DECISION
+    assert dec_dec == decision
+
+    pkt_ka = control.encode_keepalive(KEY, NONCE)
+    mtype, nonce, dec_ka = control.decode_datagram(pkt_ka, KEY, expected_nonce=NONCE)
+    assert mtype == control.MSG_KEEPALIVE
+    assert dec_ka == control.Keepalive()
+
+    end = control.End(end_reason=control.END_CONTROLLER_LOST, slots=999)
+    pkt_end = control.encode_end(KEY, NONCE, end)
+    mtype, nonce, dec_end = control.decode_datagram(pkt_end, KEY, expected_nonce=NONCE)
+    assert mtype == control.MSG_END
+    assert dec_end == end
+
+    # encode_message dispatches every message type identically.
+    for msg, expected_pkt in (
+        (hello, pkt),
+        (obs_no_rx, pkt_obs0),
+        (obs_rx, pkt_obs1),
+        (decision, pkt_dec),
+        (control.Keepalive(), pkt_ka),
+        (end, pkt_end),
+    ):
+        assert control.encode_message(KEY, NONCE, msg) == expected_pkt
+
+
+def _sign_raw(key: bytes, prefix: bytes) -> bytes:
+    return prefix + hmac.new(key, prefix, hashlib.sha256).digest()[: control.HMAC_BYTES]
+
+
+def test_hmac_magic_version_nonce_type_size_and_source_rejection():
+    pkt = control.encode_decision(
+        KEY, NONCE, control.Decision(for_slot=5, act=control.ACT_TX, payload=b"abc")
+    )
+
+    # Flipping any single byte in the entire datagram invalidates HMAC/framing.
+    for idx in range(len(pkt)):
+        corrupted = bytearray(pkt)
+        corrupted[idx] ^= 0x01
+        assert control.decode_datagram(bytes(corrupted), KEY, expected_nonce=NONCE) is None
+
+    # Wrong key and wrong nonce rejected.
+    assert control.decode_datagram(pkt, OTHER_KEY, expected_nonce=NONCE) is None
+    assert control.decode_datagram(pkt, KEY, expected_nonce=OTHER_NONCE) is None
+    assert control.decode_datagram(pkt, b"short", expected_nonce=NONCE) is None
+
+    # Type filter rejects mismatched type.
+    assert control.decode_datagram(
+        pkt, KEY, expected_nonce=NONCE, expected_types=(control.MSG_KEEPALIVE,)
+    ) is None
+
+    # Oversized (>600 B) and undersized (<30 B) datagrams rejected even with valid HMAC.
+    oversized = _sign_raw(KEY, struct.pack("<4sBB8s", control.MAGIC, 1, control.MSG_KEEPALIVE, NONCE) + b"x" * 571)
+    assert len(oversized) == 601
+    assert control.decode_datagram(oversized, KEY, expected_nonce=NONCE) is None
+    assert control.decode_datagram(b"RRFS" + b"\x00" * 25, KEY, expected_nonce=NONCE) is None
+
+    # Valid HMAC with bad magic, bad version, unknown msg_type, trailing bytes, or bad rx_ok rejected.
+    bad_magic = _sign_raw(KEY, struct.pack("<4sBB8s", b"XXXX", 1, control.MSG_KEEPALIVE, NONCE))
+    bad_ver = _sign_raw(KEY, struct.pack("<4sBB8s", control.MAGIC, 2, control.MSG_KEEPALIVE, NONCE))
+    bad_type = _sign_raw(KEY, struct.pack("<4sBB8s", control.MAGIC, 1, 99, NONCE))
+    ka_extra = _sign_raw(KEY, struct.pack("<4sBB8s", control.MAGIC, 1, control.MSG_KEEPALIVE, NONCE) + b"\x00")
+    end_short = _sign_raw(KEY, struct.pack("<4sBB8s", control.MAGIC, 1, control.MSG_END, NONCE) + b"\x00\x01")
+    obs_bad_rx = _sign_raw(
+        KEY,
+        struct.pack("<4sBB8s", control.MAGIC, 1, control.MSG_OBS, NONCE)
+        + struct.pack("<IQBBBffB", 0, 0, 0, 0, 0, -50.0, 0.0, 2),
+    )
+    dec_mismatch_len = _sign_raw(
+        KEY,
+        struct.pack("<4sBB8s", control.MAGIC, 1, control.MSG_DECISION, NONCE)
+        + struct.pack("<IBBBBBBHB", 1, 2, 0, 0, 0, 0, 0, 0, 5)
+        + b"abc",
+    )
+    for bad in (bad_magic, bad_ver, bad_type, ka_extra, end_short, obs_bad_rx, dec_mismatch_len):
+        assert control.decode_datagram(bad, KEY, expected_nonce=NONCE) is None
+
+    # Source address verification (IPv4 + canonical IPv6 + rejections).
+    assert control.source_matches(("127.0.0.1", 9000), "127.0.0.1", 9000) is True
+    assert control.source_matches(("127.0.0.1", 9001), "127.0.0.1", 9000) is False
+    assert control.source_matches(("127.0.0.2", 9000), "127.0.0.1", 9000) is False
+    assert control.source_matches(("0:0:0:0:0:0:0:1", 9000, 0, 0), "::1", 9000) is True
+    assert control.source_matches(("fe80::1%eth0", 9000, 0, 0), "fe80::1", 9000) is False
+    assert control.source_matches("not-a-tuple", "127.0.0.1", 9000) is False
+    assert control.source_matches((None, 9000), "127.0.0.1", 9000) is False
+
+
+def test_fuzz_random_datagrams_never_raises():
+    rng = random.Random(20261212)
+    # 1. Pure random bytes of sizes 0..700.
+    for _ in range(2500):
+        size = rng.randint(0, 700)
+        blob = rng.randbytes(size)
+        assert control.decode_datagram(blob, KEY, expected_nonce=NONCE) is None
+
+    # 2. Valid header + valid HMAC + arbitrary random body for every msg type (0..10).
+    for _ in range(2500):
+        mtype = rng.randint(0, 10)
+        body_len = rng.randint(0, 570)
+        body = rng.randbytes(body_len)
+        pkt = _sign_raw(KEY, struct.pack("<4sBB8s", control.MAGIC, 1, mtype, NONCE) + body)
+        res = control.decode_datagram(pkt, KEY, expected_nonce=NONCE)
+        if res is not None:
+            dec_type, dec_nonce, _msg = res
+            assert dec_type in (1, 2, 3, 4, 5)
+            assert dec_nonce == NONCE
+
+    # 3. Non-bytes inputs never raise.
+    for weird in (None, 123, "string", [], {}, object()):
+        assert control.decode_datagram(weird, KEY, expected_nonce=NONCE) is None
+
+    # generate_nonce returns fresh 8-byte nonces.
+    n1, n2 = control.generate_nonce(), control.generate_nonce()
+    assert len(n1) == control.NONCE_BYTES and len(n2) == control.NONCE_BYTES and n1 != n2
