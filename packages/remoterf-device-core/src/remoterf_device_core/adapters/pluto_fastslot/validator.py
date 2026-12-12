@@ -15,6 +15,7 @@ import re
 
 import numpy as np
 
+from remoterf_device_core.drivers.adalm_pluto.lockout_keys import ALL_LOCKOUT_KEYS
 from remoterf_device_core.freq_ranges import (
     DirectionFreqLimits,
     FREQ_LIMIT_KEYS,
@@ -66,6 +67,7 @@ MIN_LBT_THRESHOLD_DB = -200.0
 MAX_LBT_THRESHOLD_DB = 100.0
 
 _TX_FREQ_KEYS = frozenset({"tx_min_freq", "tx_max_freq", "tx_allow", "tx_deny"})
+_ALLOWED_DEVICE_LIMIT_KEYS = ALL_LOCKOUT_KEYS | {"_freq_limits"}
 
 ALLOWED_CONFIG_KEYS = frozenset({
     "sample_rate",
@@ -192,9 +194,13 @@ def parse_device_limits(device_limits) -> NormalizedLimits:
         raise ValueError("device_limits keys must be strings")
     if not device_limits:
         return _hardware_default_limits()
+    unknown_limit_keys = set(device_limits) - _ALLOWED_DEVICE_LIMIT_KEYS
+    if unknown_limit_keys:
+        raise ValueError(
+            f"unknown device_limits key(s): {', '.join(sorted(unknown_limit_keys))}"
+        )
 
     freq_subset = {k: device_limits[k] for k in FREQ_LIMIT_KEYS if k in device_limits}
-    raw_fl = device_limits.get("_freq_limits")
     parsed_fl = None
     if freq_subset:
         parsed_fl = parse_freq_limits(
@@ -204,7 +210,8 @@ def parse_device_limits(device_limits) -> NormalizedLimits:
             strict_min_max=True,
             reject_unknown=True,
         )
-    if raw_fl is not None:
+    if "_freq_limits" in device_limits:
+        raw_fl = device_limits["_freq_limits"]
         if not isinstance(raw_fl, FreqLimits):
             raise ValueError("device_limits _freq_limits is invalid")
         if parsed_fl is not None and (parsed_fl.tx != raw_fl.tx or parsed_fl.rx != raw_fl.rx):
@@ -232,7 +239,7 @@ def parse_device_limits(device_limits) -> NormalizedLimits:
         raise ValueError("tx_enabled must be a bool")
 
     tx_allowed_channels = None
-    if "tx_allowed_channels" in device_limits and device_limits["tx_allowed_channels"] is not None:
+    if "tx_allowed_channels" in device_limits:
         raw_ch = device_limits["tx_allowed_channels"]
         if (
             not isinstance(raw_ch, (list, tuple))
@@ -244,7 +251,7 @@ def parse_device_limits(device_limits) -> NormalizedLimits:
         tx_allowed_channels = tuple(raw_ch)
 
     max_sample_rate = None
-    if "max_sample_rate" in device_limits and device_limits["max_sample_rate"] is not None:
+    if "max_sample_rate" in device_limits:
         sr_cap = _finite_number(device_limits["max_sample_rate"], "max_sample_rate")
         if not MIN_SAMPLE_RATE_HZ <= sr_cap <= MAX_SAMPLE_RATE_HZ:
             raise ValueError(
@@ -253,7 +260,7 @@ def parse_device_limits(device_limits) -> NormalizedLimits:
         max_sample_rate = sr_cap
 
     tx_max_buffer_samples = None
-    if "tx_max_buffer_samples" in device_limits and device_limits["tx_max_buffer_samples"] is not None:
+    if "tx_max_buffer_samples" in device_limits:
         buf_cap = _exact_int(device_limits["tx_max_buffer_samples"], "tx_max_buffer_samples")
         if buf_cap <= 0:
             raise ValueError("tx_max_buffer_samples must be a positive integer")

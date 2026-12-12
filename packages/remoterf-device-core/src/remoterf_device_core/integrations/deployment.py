@@ -21,7 +21,7 @@ from .registry import Manifest, Registry
 _PLUTO_HEX_SERIAL = re.compile(r'[0-9A-Fa-f]{1,64}')
 _PLUTO_BASE_INIT_KEYS = frozenset({'serial', 'poe', 'ip', 'poe_port', 'poe_switch', 'poe_user'})
 _PLUTO_ALLOWED_INIT_KEYS = _PLUTO_BASE_INIT_KEYS | ALL_LOCKOUT_KEYS
-_PLUTO_STR_OPTIONS = ('poe_port', 'poe_switch', 'poe_user')
+_PLUTO_STR_OPTIONS = ('poe_switch', 'poe_user')
 
 
 def _valid_ipv4(value):
@@ -116,6 +116,9 @@ def inventory_pluto(record):
     ip = _valid_ipv4(init.get('ip'))
     if ip is None:
         return None
+    poe_port = init.get('poe_port')
+    if type(poe_port) is not str or not 1 <= len(poe_port) <= 128 or poe_port.strip() != poe_port:
+        return None
     for key in _PLUTO_STR_OPTIONS:
         if key in init:
             val = init[key]
@@ -178,7 +181,7 @@ class Configuration:
         if type(rows) is not dict or len(rows) > 64:
             raise IntegrationError('invalid_configuration', 'invalid device configuration')
         for gid, row in rows.items():
-            if (not re.fullmatch(r'[1-9][0-9]{0,17}', gid) or type(row) is not dict
+            if (not re.fullmatch(r'(?:0|[1-9][0-9]{0,17})', gid) or type(row) is not dict
                     or not {'serial', 'integrations'} <= set(row) <= {'device_type', 'serial', 'integrations'}):
                 raise IntegrationError('invalid_configuration', 'invalid device declaration')
             device_type = row.get('device_type', 'usrp')
@@ -280,8 +283,7 @@ class Configuration:
                 info = inventory_pluto(row)
                 if info is not None and info['serial'] in pluto_targets:
                     pluto_matches[int_gid] = info
-                    if info['serial'] in pluto_configured:
-                        mapping[int_gid] = info['physical_id']
+                    mapping[int_gid] = info['physical_id']
 
             for target_serial in pluto_targets:
                 if len(serial_gids.get(target_serial, ())) > 1:

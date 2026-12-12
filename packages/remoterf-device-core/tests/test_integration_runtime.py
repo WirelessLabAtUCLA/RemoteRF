@@ -794,3 +794,129 @@ def test_artifact_quota_breach_fails_and_cleans_up(rig, tmp_path, monkeypatch, w
     if when == 'action':
         assert runtime.action_status(binding, operation_id, action_id)['error'] == 'artifact_limit'
     assert state['stops'] == 1 and not (tmp_path / 'artifacts').exists()
+
+
+def test_recover_requires_park_native_and_native_released(rig):
+    runtime, binding, state, adapter, entered, proceed, start = rig
+    park_state = dict(calls=0, fail=True, parked=False)
+
+    def park_native():
+        park_state['calls'] += 1
+        if park_state['fail']:
+            raise IntegrationError('recovery_required', 'switch unreachable')
+        park_state['parked'] = True
+
+    def native_released():
+        return (not state['native']) and (not park_state['calls'] or park_state['parked'])
+
+    pluto_binding = replace(binding, park_native=park_native, native_released=native_released)
+    op = start(bound=pluto_binding)['operation_id']
+    wait_for(lambda: runtime.status(pluto_binding, op)['state'] == 'RUNNING')
+    state['authorized'] = False
+    runtime.poll()
+    wait_for(lambda: not runtime._operations[op]['cleanup'] and runtime.status(pluto_binding, op)['error'] == 'recovery_required')
+    assert not runtime.status(pluto_binding, op)['released']
+    assert pluto_binding.gate.snapshot()['blocked']
+
+    # Recovery while park_native still fails must stay recovery_required and keep gate blocked.
+    with pytest.raises(IntegrationError) as caught:
+        runtime.recover(pluto_binding, op, verify=lambda: True)
+    assert caught.value.code == 'recovery_required'
+    assert pluto_binding.gate.snapshot()['blocked']
+    assert not runtime.status(pluto_binding, op)['released']
+
+    # Recovery when park_native succeeds but native_released() is still False must also stay fenced.
+    park_state['fail'] = False
+    state['native'] = True
+    with pytest.raises(IntegrationError) as caught2:
+        runtime.recover(pluto_binding, op, verify=lambda: True)
+    assert caught2.value.code == 'recovery_required'
+    assert pluto_binding.gate.snapshot()['blocked']
+
+    # Once park_native succeeds and native_released() is True, recovery releases the gate.
+    state['native'] = False
+    park_state['parked'] = False
+    calls_before = park_state['calls']
+    snap = runtime.recover(pluto_binding, op, verify=lambda: True)
+    assert snap['released'] is True
+    assert park_state['calls'] == calls_before + 1
+    assert park_state['parked'] is True
+    assert not pluto_binding.gate.snapshot()['blocked']
+
+
+def test_stop_releases_gate_when_restore_raises_expired_after_safe_park(rig):
+    runtime, binding, state, adapter, entered, proceed, start = rig
+    parked = [False]
+
+    def restore_raises_expired_after_park():
+        parked[0] = True
+        state['authorized'] = False
+        raise IntegrationError('expired', 'reservation ended during native reacquisition')
+
+    pluto_binding = replace(
+        binding,
+        restore_native=restore_raises_expired_after_park,
+        native_released=lambda: (not state['native']) and (parked[0] or state['authorized']),
+    )
+    op = start(bound=pluto_binding)['operation_id']
+    wait_for(lambda: runtime.status(pluto_binding, op)['state'] == 'RUNNING')
+    runtime.stop(pluto_binding, op)
+    wait_for(lambda: not runtime._operations[op]['cleanup'] and runtime.status(pluto_binding, op)['released'])
+    snap = runtime.status(pluto_binding, op)
+    assert snap['released'] is True
+    assert snap['state'] == 'IDLE'
+    assert snap['error'] is None
+    assert parked[0] is True
+    assert not pluto_binding.gate.snapshot()['blocked']
+
+
+def test_stop_stays_recovery_required_when_restore_raises_expired_without_safe_park(rig):
+    runtime, binding, state, adapter, entered, proceed, start = rig
+    parked = [False]
+
+    def restore_raises_expired_without_park():
+        state['authorized'] = False
+        raise IntegrationError('expired', 'authority ended before safe-park')
+
+    pluto_binding = replace(
+        binding,
+        restore_native=restore_raises_expired_without_park,
+        park_native=lambda: parked.__setitem__(0, True),
+        native_released=lambda: (not state['native']) and (parked[0] or state['authorized']),
+    )
+    op = start(bound=pluto_binding)['operation_id']
+    wait_for(lambda: runtime.status(pluto_binding, op)['state'] == 'RUNNING')
+    runtime.stop(pluto_binding, op)
+    wait_for(lambda: not runtime._operations[op]['cleanup'] and runtime.status(pluto_binding, op)['error'] == 'recovery_required')
+    snap = runtime.status(pluto_binding, op)
+    assert snap['released'] is False
+    assert snap['error'] == 'recovery_required'
+    assert pluto_binding.gate.snapshot()['blocked']
+
+
+def test_stop_expired_path_parks_before_checking_native_released(rig):
+    runtime, binding, state, adapter, entered, proceed, start = rig
+    events = []
+    parked = [False]
+
+    def park_native():
+        events.append('park_native')
+        parked[0] = True
+
+    def native_released():
+        events.append(('native_released', parked[0]))
+        if state['native']:
+            return False
+        # Before worker starts (authorized=True), release_native alone suffices;
+        # after expiry (authorized=False), safe-park confirmation is required (C3).
+        return True if state['authorized'] else parked[0]
+
+    pluto_binding = replace(binding, park_native=park_native, native_released=native_released)
+    op = start(bound=pluto_binding)['operation_id']
+    wait_for(lambda: runtime.status(pluto_binding, op)['state'] == 'RUNNING')
+    events.clear()
+    state['authorized'] = False
+    runtime.poll()
+    wait_for(lambda: runtime.status(pluto_binding, op)['released'])
+    assert events == ['park_native', ('native_released', True)]
+    assert not pluto_binding.gate.snapshot()['blocked']

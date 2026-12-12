@@ -111,16 +111,19 @@ def test_pluto_identity_accepts_poe_with_lockouts_and_normalizes_serial(tmp_path
     {"TYPE": "adalm_pluto", "INIT": {"serial": SERIAL, "poe": "true", "ip": "192.168.4.101"}},
     {"TYPE": "adalm_pluto", "INIT": {"serial": SERIAL, "poe": 1, "ip": "192.168.4.101"}},
     {"TYPE": "adalm_pluto", "INIT": {"serial": SERIAL, "poe": True}},  # missing ip
-    {"TYPE": "adalm_pluto", "INIT": {"serial": SERIAL, "poe": True, "ip": "::1"}},  # IPv6
-    {"TYPE": "adalm_pluto", "INIT": {"serial": SERIAL, "poe": True, "ip": "192.168.4.101:30431"}},
-    {"TYPE": "adalm_pluto", "INIT": {"serial": "NOT_HEX", "poe": True, "ip": "192.168.4.101"}},
-    {"TYPE": "adalm_pluto", "INIT": {"serial": SERIAL, "poe": True, "ip": "192.168.4.101", "unknown_key": 1}},
-    {"TYPE": "adalm_pluto", "INIT": {"serial": SERIAL, "poe": True, "ip": "192.168.4.101", "usb": "1.2"}},
-    {"TYPE": "adalm_pluto", "INIT": {"serial": SERIAL, "poe": True, "ip": "192.168.4.101", "POE": True}},
-    {"TYPE": "adalm_pluto", "INIT": {"serial": SERIAL, "poe": True, "ip": "192.168.4.101", "tx_max_gain_db": 5}},
-    {"TYPE": "adalm_pluto_mimo", "INIT": {"serial": SERIAL, "poe": True, "ip": "192.168.4.101"}},
-    {"TYPE": "pluto_phaser", "INIT": {"serial": SERIAL, "poe": True, "ip": "192.168.4.101"}},
-    {"TYPE": "usrp", "INIT": {"serial": SERIAL, "poe": True, "ip": "192.168.4.101"}},
+    {"TYPE": "adalm_pluto", "INIT": {"serial": SERIAL, "poe": True, "ip": "192.168.4.101"}},  # missing poe_port
+    {"TYPE": "adalm_pluto", "INIT": {"serial": SERIAL, "poe": True, "ip": "192.168.4.101", "poe_port": ""}},
+    {"TYPE": "adalm_pluto", "INIT": {"serial": SERIAL, "poe": True, "ip": "192.168.4.101", "poe_port": " ether2 "}},
+    {"TYPE": "adalm_pluto", "INIT": {"serial": SERIAL, "poe": True, "ip": "::1", "poe_port": "ether2"}},  # IPv6
+    {"TYPE": "adalm_pluto", "INIT": {"serial": SERIAL, "poe": True, "ip": "192.168.4.101:30431", "poe_port": "ether2"}},
+    {"TYPE": "adalm_pluto", "INIT": {"serial": "NOT_HEX", "poe": True, "ip": "192.168.4.101", "poe_port": "ether2"}},
+    {"TYPE": "adalm_pluto", "INIT": {"serial": SERIAL, "poe": True, "ip": "192.168.4.101", "poe_port": "ether2", "unknown_key": 1}},
+    {"TYPE": "adalm_pluto", "INIT": {"serial": SERIAL, "poe": True, "ip": "192.168.4.101", "poe_port": "ether2", "usb": "1.2"}},
+    {"TYPE": "adalm_pluto", "INIT": {"serial": SERIAL, "poe": True, "ip": "192.168.4.101", "poe_port": "ether2", "POE": True}},
+    {"TYPE": "adalm_pluto", "INIT": {"serial": SERIAL, "poe": True, "ip": "192.168.4.101", "poe_port": "ether2", "tx_max_gain_db": 5}},
+    {"TYPE": "adalm_pluto_mimo", "INIT": {"serial": SERIAL, "poe": True, "ip": "192.168.4.101", "poe_port": "ether2"}},
+    {"TYPE": "pluto_phaser", "INIT": {"serial": SERIAL, "poe": True, "ip": "192.168.4.101", "poe_port": "ether2"}},
+    {"TYPE": "usrp", "INIT": {"serial": SERIAL, "poe": True, "ip": "192.168.4.101", "poe_port": "ether2"}},
 ])
 def test_pluto_identity_rejects_non_poe_subtypes_and_bad_init(tmp_path, record):
     assert inventory_pluto(record) is None
@@ -376,17 +379,266 @@ def test_validate_response_enforces_fetch_and_envelope_bounds():
     assert e_nonjson.value.code == "invalid_payload"
 
 
-def test_poe_read_password_prefers_host_root_and_falls_back_to_parent(tmp_path, monkeypatch):
-    from remoterf_device_core.drivers.adalm_pluto import poe
-
+def test_poe_read_password_consistent_order_across_lab_host_and_recovery(tmp_path, monkeypatch):
     parent = tmp_path / "remoterf"
     host = parent / "host"
     host.mkdir(parents=True)
-    (parent / "poe_switch_password").write_text("parent-pw\n")
-    assert poe._read_poe_password(host) == "parent-pw"
+    monkeypatch.delenv("REMOTERF_CONFIG_DIR", raising=False)
+    monkeypatch.setattr(poe, "get_remoterf_root", lambda: parent)
 
+    # Host-only password is found identically by live host, startup recovery, and explicit root.
     (host / "poe_switch_password").write_text("host-pw\n")
     assert poe._read_poe_password(host) == "host-pw"
-
-    monkeypatch.setenv("REMOTERF_CONFIG_DIR", str(host))
+    assert poe._read_poe_password(parent) == "host-pw"
     assert poe._read_poe_password() == "host-pw"
+
+    # Once parent (lab) password exists, every path uses one consistent order (parent before host).
+    (parent / "poe_switch_password").write_text("parent-pw\n")
+    assert poe._read_poe_password(parent) == "parent-pw"
+    assert poe._read_poe_password(host) == "parent-pw"
+    assert poe._read_poe_password() == "parent-pw"
+
+    # With REMOTERF_CONFIG_DIR pointing at host, lookup matches config_root=host identically.
+    monkeypatch.setenv("REMOTERF_CONFIG_DIR", str(host))
+    assert poe._read_poe_password() == poe._read_poe_password(host) == "parent-pw"
+
+    # Custom REMOTERF_CONFIG_DIR with only its own host/poe_switch_password finds it.
+    custom = tmp_path / "custom" / "host"
+    custom.mkdir(parents=True)
+    (custom / "poe_switch_password").write_text("custom-host-pw\n")
+    monkeypatch.setenv("REMOTERF_CONFIG_DIR", str(custom))
+    assert poe._read_poe_password() == poe._read_poe_password(custom) == "custom-host-pw"
+
+
+def test_poe_off_dwell_enforced_across_instances_and_set_poe(monkeypatch):
+    now = [100.0]
+    events = []
+
+    def fake_monotonic():
+        return now[0]
+
+    def fake_sleep(dt):
+        events.append(("sleep", round(dt, 4)))
+        now[0] += dt
+
+    monkeypatch.setattr(poe.time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(poe.time, "sleep", fake_sleep)
+    monkeypatch.setattr(poe, "_iiod_up", lambda ip: True)
+    monkeypatch.setattr(poe, "_LAST_POWER_OFF", {})
+    fake_adi = types.ModuleType("adi")
+    fake_adi.Pluto = lambda uri: types.SimpleNamespace(uri=uri, _ctx=types.SimpleNamespace(attrs={"hw_serial": SERIAL}))
+    monkeypatch.setitem(sys.modules, "adi", fake_adi)
+
+    class FakeRouterOS:
+        def __init__(self, host, user, password, timeout=5):
+            self.host = host
+
+        def cmd(self, *words):
+            events.append(("ros", self.host, words))
+            return [["!done"]]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(poe, "RouterOS", FakeRouterOS)
+
+    # Instance 1 powers off at t=100.0; Instance 2 powers on at t=100.5 -> must sleep remainder (2.5 s).
+    dev1 = poe.PoePluto(ip="192.168.4.101", port="ether2", serial=SERIAL, switch="192.168.88.1")
+    dev1.power_down()
+    now[0] = 100.5
+    events.clear()
+
+    # Different port on same switch does NOT wait for ether2's dwell.
+    dev_other = poe.PoePluto(ip="192.168.4.102", port="ether3", serial=SERIAL, switch="192.168.88.1")
+    dev_other.power_up()
+    assert not any(ev[0] == "sleep" for ev in events)
+
+    events.clear()
+    dev2 = poe.PoePluto(ip="192.168.4.101", port="ether2", serial=SERIAL, switch="192.168.88.1")
+    dev2.power_up()
+    assert events[0] == ("sleep", 2.5)
+    assert events[1][0] == "ros" and "=poe-out=auto-on" in events[1][2]
+    assert sum(1 for ev in events if ev[0] == "sleep") == 1
+
+    # Direct set_poe(on=False) -> set_poe(on=True) also enforces OFF_S.
+    events.clear()
+    poe.set_poe(switch="192.168.88.1", user="admin", password="pw", port="ether4", on=False)
+    now[0] += 1.0
+    poe.set_poe(switch="192.168.88.1", user="admin", password="pw", port="ether4", on=True)
+    assert ("sleep", poe.OFF_S - 1.0) in events
+
+    # Once OFF_S has already elapsed, no sleep occurs.
+    events.clear()
+    poe.set_poe(switch="192.168.88.1", user="admin", password="pw", port="ether4", on=False)
+    now[0] += poe.OFF_S + 0.5
+    poe.set_poe(switch="192.168.88.1", user="admin", password="pw", port="ether4", on=True)
+    assert not any(ev[0] == "sleep" for ev in events)
+
+
+def test_poe_boot_cuts_power_when_adi_pluto_raises(monkeypatch):
+    calls = []
+    fail_off = [False]
+
+    def fake_set_poe(**kw):
+        calls.append((kw["port"], kw["on"]))
+        if not kw["on"] and fail_off[0]:
+            raise OSError("switch lost")
+
+    monkeypatch.setattr(poe, "set_poe", fake_set_poe)
+    monkeypatch.setattr(poe, "_iiod_up", lambda ip: True)
+    monkeypatch.setattr(poe.time, "sleep", lambda _: None)
+    monkeypatch.setattr(poe, "_LAST_POWER_OFF", {})
+    fake_adi = types.ModuleType("adi")
+
+    def boom(uri):
+        raise OSError("libiio open failed")
+
+    fake_adi.Pluto = boom
+    monkeypatch.setitem(sys.modules, "adi", fake_adi)
+
+    dev = poe.PoePluto(ip="192.168.4.101", port="ether2", serial=SERIAL)
+    with pytest.raises(OSError, match="libiio open failed"):
+        dev.power_up()
+    assert calls == [("ether2", True), ("ether2", False)]
+    assert vars(dev)["_pluto"] is None
+    assert vars(dev)["_powered"] is False
+    assert vars(dev)["_power_off_failed"] is False
+    assert dev.power_state == "fault"
+
+    # If the cleanup power-off itself fails during _boot, _power_off_failed stays latched.
+    calls.clear()
+    fail_off[0] = True
+    with pytest.raises(OSError, match="libiio open failed"):
+        dev.power_up()
+    assert calls[0] == ("ether2", True)
+    assert calls[-1] == ("ether2", False)
+    assert vars(dev)["_power_off_failed"] is True
+    assert dev.power_state == "fault"
+
+
+def test_startup_recovery_powers_off_pluto_before_mapping_and_supervisor_aborts(tmp_path, monkeypatch, caplog):
+    from remoterf_device_core.hardware_access import AccessTable
+    from remoterf_device_core.integrations.controller import Controller, initialize
+
+    (tmp_path / "poe_switch_password").write_text("swpass\n")
+    state = tmp_path / "db" / "integrations"
+    physical_id = f"adalm_pluto:serial:{SERIAL}"
+    journal = Journal(state / "ownership")
+    journal.claim(physical_id, {
+        "lease": "old-lease",
+        "session": "old-session",
+        "generation": 1,
+        "integration": "org.example.pluto_app",
+        "resources": "owner01",
+    })
+    journal.close()
+
+    records = {101: _poe_record(serial=SERIAL, ip="192.168.4.101", poe_port="ether2")}
+    poe_calls = []
+    monkeypatch.setattr(poe, "set_poe", lambda **kw: poe_calls.append((kw["port"], kw["on"], kw["password"])))
+    monkeypatch.setattr(poe.time, "sleep", lambda _: None)
+
+    # 1. Pluto removed from integrations.json: still powers off and stays fenced in AccessTable.
+    (tmp_path / "integrations.json").write_text(json.dumps({"version": 1, "enabled": True, "devices": {}}))
+    manager = types.SimpleNamespace(integrations=Controller())
+    access = AccessTable()
+    ctrl = initialize(manager, access, records, tmp_path)
+    try:
+        assert poe_calls == [("ether2", False, "swpass")]
+        assert access.blocked(101)
+    finally:
+        ctrl.journal.close()
+
+    # 2. Corrupt integrations.json: logs warning, still powers off Pluto and keeps it fenced.
+    poe_calls.clear()
+    (tmp_path / "integrations.json").write_text("{broken json")
+    manager2 = types.SimpleNamespace(integrations=Controller())
+    access2 = AccessTable()
+    with caplog.at_level("WARNING", logger="remoterf_device_core.integrations.controller"):
+        ctrl2 = initialize(manager2, access2, records, tmp_path)
+    try:
+        assert poe_calls == [("ether2", False, "swpass")]
+        assert access2.blocked(101)
+        assert ctrl2.unavailable == "invalid_configuration"
+        assert any("failed to load integration configuration" in rec.message for rec in caplog.records)
+    finally:
+        ctrl2.journal.close()
+
+    # 3. Corrupt / post-reboot scopes.json aborts with recovery_required AFTER cutting PoE power.
+    poe_calls.clear()
+    (tmp_path / "integrations.json").write_text(json.dumps({
+        "version": 1,
+        "enabled": True,
+        "cgroup_root": str(tmp_path / "cgroup"),
+        "devices": {"101": {"device_type": "adalm_pluto", "serial": SERIAL, "integrations": []}},
+    }))
+    proc_dir = state / "processes"
+    proc_dir.mkdir(parents=True, exist_ok=True)
+    (proc_dir / "scopes.json").write_text(json.dumps({
+        "boot": "11111111-1111-1111-1111-111111111111",
+        "root": [1, 2],
+        "scopes": {"owner01": {"name": "rrf-" + "0" * 32, "identity": [1, 3], "state": "ready"}},
+    }))
+    manager3 = types.SimpleNamespace(integrations=Controller())
+    with pytest.raises(IntegrationError) as caught:
+        initialize(manager3, AccessTable(), records, tmp_path)
+    assert caught.value.code == "recovery_required"
+    assert poe_calls == [("ether2", False, "swpass")]
+
+
+def test_operator_recover_cuts_pluto_power_on_boot_mismatch_but_not_stale_lease(tmp_path, monkeypatch):
+    state = tmp_path / "db" / "integrations"
+    cgroup = tmp_path / "cgroup"
+    cgroup.mkdir()
+    physical_id = f"adalm_pluto:serial:{SERIAL}"
+    journal = Journal(state / "ownership")
+    journal.claim(physical_id, {
+        "lease": "lease-1",
+        "session": "sess-1",
+        "generation": 1,
+        "integration": "org.example.pluto_app",
+        "resources": "owner01",
+    })
+    journal.close()
+
+    poe_calls = []
+    monkeypatch.setattr(poe, "set_poe", lambda **kw: poe_calls.append((kw["port"], kw["on"])))
+    monkeypatch.setattr(poe.time, "sleep", lambda _: None)
+    monkeypatch.setattr(admin, "_supervisor", lambda root, sdir: (_ for _ in ()).throw(admin.RecoveryError()))
+    records = {101: _poe_record()}
+
+    # Stale lease must NOT cut PoE power.
+    with pytest.raises(IntegrationError) as stale:
+        admin.recover(state, cgroup, physical_id=physical_id, lease="wrong-lease", config_root=tmp_path, records=records)
+    assert stale.value.code == "stale_owner"
+    assert poe_calls == []
+
+    # Matching lease with post-reboot _supervisor failure still cuts PoE power before failing closed.
+    with pytest.raises(admin.RecoveryError) as caught:
+        admin.recover(state, cgroup, physical_id=physical_id, lease="lease-1", config_root=tmp_path, records=records)
+    assert caught.value.physical_released is False
+    assert poe_calls == [("ether2", False)]
+    reopened = Journal(state / "ownership")
+    assert physical_id in reopened.records()
+    reopened.close()
+
+
+def test_configuration_accepts_gid_zero_and_deferred_scope_defaults_to_30s(tmp_path):
+    from remoterf_device_core.integrations.controller import DeferredScope
+
+    config = _pluto_config(tmp_path, gid="0")
+    assert 0 in config.devices
+    assert config.devices[0]["physical_id"] == f"adalm_pluto:serial:{SERIAL}"
+    records = {0: _poe_record()}
+    assert config.physical_mapping(records) == {0: f"adalm_pluto:serial:{SERIAL}"}
+    assert config.device_contexts(records)[0]["selector"] == {"serial": SERIAL, "uri": "ip:192.168.4.101"}
+    config.require_enabled(0)
+
+    # Leading zeros like "00" or "01" remain rejected.
+    for bad_gid in ("00", "01"):
+        bad_dir = tmp_path / f"bad_{bad_gid}"
+        bad_dir.mkdir()
+        _assert_code("invalid_configuration", lambda bd=bad_dir, g=bad_gid: _pluto_config(bd, gid=g))
+
+    scope = DeferredScope(supervisor=None, owner_id="owner", work_dir=tmp_path / "work")
+    assert scope.stop_timeout == 30.0

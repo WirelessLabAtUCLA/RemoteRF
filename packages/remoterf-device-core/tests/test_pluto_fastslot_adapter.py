@@ -572,14 +572,14 @@ def test_run_failures_return_sanitized_ok_false(tmp_path, monkeypatch):
     assert miss_res["ok"] is False
     assert "artifact" in miss_res["error"]
 
-    # Timeout stops hung worker and returns ok=False.
+    # Timeout stops hung worker and raises so Runtime fails into _stop() + PoE safe-park.
     procs.write_artifact = True
     procs.hang_run = True
     monkeypatch.setattr(pluto_fastslot, "POLL_INTERVAL_S", 0.005)
     monkeypatch.setattr(adapter, "_run_wait_s", lambda _t: 0.05)
     monkeypatch.setattr(adapter, "_bound", lambda name, margin=5.0: 0.05)
-    t_res = adapter.call("run", {})
-    assert t_res == {"ok": False, "error": "run worker timed out"}
+    with pytest.raises(RuntimeError, match="timed out"):
+        adapter.call("run", {})
     assert len(procs.stop_calls) == 1
     assert adapter.status()["worker_alive"] is False
 
@@ -712,6 +712,98 @@ def test_runtime_end_to_end_multi_run_fetch_and_clean_stop(tmp_path):
         assert native["held"] is True
         assert radio.tx_hardwaregain_chan0 == MIN_TX_GAIN_DB
     finally:
+        runtime.shutdown()
+        _wait_until(lambda: runtime.drained(binding))
+        runtime.close()
+        journal.close()
+
+
+@pytest.mark.parametrize("stop_mode", ["ok", "returns_false", "raises"])
+def test_run_timeout_raises_and_triggers_runtime_cleanup_and_safe_park(tmp_path, monkeypatch, stop_mode):
+    manifest_path = Path(pluto_fastslot.__file__).with_name("integration.json")
+    manifest = Manifest.from_file(manifest_path)
+    registry = Registry([manifest], enabled={"7": [manifest.integration_id]})
+
+    journal = Journal(tmp_path / "ownership")
+    gate = Gate("pluto:10447392da11", journal)
+    work_dir = tmp_path / "work"
+    (work_dir / "artifacts").mkdir(parents=True)
+    procs = ControlledFakeProcesses(hang_run=True)
+    if stop_mode == "returns_false":
+        procs.stop_ok = False
+    elif stop_mode == "raises":
+        def boom_stop(**kwargs):
+            procs.stop_calls.append(kwargs)
+            raise OSError("cgroup.kill write failed")
+        procs.stop = boom_stop
+
+    native = {"held": True, "parked": False}
+    restore_calls = []
+
+    def restore_native():
+        restore_calls.append("restore")
+        native["parked"] = True
+        native["held"] = True
+
+    def resources_released():
+        if stop_mode != "ok":
+            return False
+        return all(r["returncode"] is not None for r in procs.snapshot()["processes"])
+
+    monkeypatch.setattr(pluto_fastslot, "POLL_INTERVAL_S", 0.005)
+    monkeypatch.setattr(PlutoFastslot, "_run_wait_s", lambda self, _t: 0.05)
+    monkeypatch.setattr(PlutoFastslot, "_bound", lambda self, name, margin=5.0: 0.05)
+
+    binding = Binding(
+        gate=gate,
+        device_id="7",
+        device_type="adalm_pluto",
+        session_id="sess-timeout",
+        generation=1,
+        work_dir=work_dir,
+        authority=lambda: True,
+        release_native=lambda: native.update(held=False),
+        native_released=lambda: not native["held"],
+        restore_native=restore_native,
+        resources_released=resources_released,
+        selector={"serial": "10447392da11", "uri": "ip:192.168.4.101"},
+        processes=procs,
+        finalize=lambda: (None if procs.stop(timeout=0.05) else (_ for _ in ()).throw(RuntimeError("stop failed"))),
+        park_native=lambda: native.update(parked=True),
+    )
+    runtime = Runtime(registry, capacity=2, workers=2, timeout=30.0)
+    try:
+        cfg = _config(channels=[2_450_000_000], tx_gain_db=0.0, slot_samples=512, slot_period_us=500, schedule="t0:p0", repeat=1)
+        op_id = runtime.start(binding, manifest.integration_id, "slotted", cfg, request_key="start-to")["operation_id"]
+        _wait_until(lambda: runtime.status(binding, op_id)["state"] == "RUNNING")
+
+        act_id = runtime.call(binding, op_id, "run", {}, request_key="run-to")["action_id"]
+        _wait_until(lambda: runtime.action_status(binding, op_id, act_id)["state"] == "ERROR")
+        _wait_until(lambda: not runtime._operations[op_id]["active"] and not runtime._operations[op_id]["cleanup"])
+
+        act = runtime.action_status(binding, op_id, act_id)
+        assert act["state"] == "ERROR"
+        op_st = runtime.status(binding, op_id)
+        assert op_st["state"] == "ERROR"
+        if stop_mode == "ok":
+            # Runtime ran _stop() -> restore_native (safe-park) well before the 30 s Runtime deadline.
+            assert op_st["released"] is True
+            assert restore_calls == ["restore"]
+            assert native["parked"] is True
+        else:
+            # Hung process could not be stopped -> must stay fenced in recovery_required, NEVER SUCCEEDED.
+            assert op_st["released"] is False
+            assert gate.snapshot()["blocked"] is True
+    finally:
+        if not runtime.drained(binding):
+            procs._stop_evt.set()
+            for p in procs._procs.values():
+                p["returncode"] = -9
+                p["logs_drained"] = True
+            for t in procs._threads:
+                t.join(timeout=2.0)
+            native["held"] = False
+            runtime.recover(binding, op_id, verify=lambda: True)
         runtime.shutdown()
         _wait_until(lambda: runtime.drained(binding))
         runtime.close()

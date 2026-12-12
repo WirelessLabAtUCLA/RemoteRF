@@ -167,10 +167,8 @@ class PlutoFastslot:
             if row is None or row["returncode"] is not None:
                 break
             time.sleep(min(POLL_INTERVAL_S, max(0.0, grace_deadline - time.monotonic())))
-        try:
-            self._context.processes.stop(timeout=min(1.5, stop_budget))
-        except Exception:
-            pass
+        if not self._context.processes.stop(timeout=min(1.5, stop_budget)):
+            raise RuntimeError("timed-out run worker cleanup could not be verified")
 
     def validate(self, profile: str, configuration: dict) -> dict:
         device_type = getattr(self._context, "device_type", None)
@@ -408,7 +406,7 @@ class PlutoFastslot:
                 now = time.monotonic()
                 if now >= deadline:
                     self._abort_timed_out_worker(work_dir)
-                    return {"ok": False, "error": "run worker timed out"}
+                    raise RuntimeError("run worker timed out")
                 time.sleep(min(POLL_INTERVAL_S, max(0.0, deadline - now)))
 
             if (

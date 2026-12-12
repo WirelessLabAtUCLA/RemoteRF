@@ -37,6 +37,38 @@ OFF_S = 3  # long enough for the Pluto to lose power before it is switched back 
 # Reservations starting together (the top of an hour) power every Pluto at
 # once: keep the switch's API logins to a few at a time.
 _SWITCH_SESSIONS = threading.BoundedSemaphore(4)
+# Process-wide per-(switch, port) monotonic timestamp of the last confirmed
+# power-off so every subsequent power-on honours OFF_S even across PoePluto
+# instances (e.g. sidecar safe-park followed immediately by a new holder).
+_LAST_POWER_OFF_LOCK = threading.Lock()
+_LAST_POWER_OFF: dict[tuple[str, str], float] = {}
+
+
+def _port_key(switch, port) -> tuple[str, str]:
+    return (str(switch).strip(), str(port).strip())
+
+
+def _record_power_off(switch, port) -> None:
+    now = time.monotonic()
+    with _LAST_POWER_OFF_LOCK:
+        _LAST_POWER_OFF[_port_key(switch, port)] = now
+
+
+def _wait_off_dwell(switch, port) -> None:
+    key = _port_key(switch, port)
+    while True:
+        with _LAST_POWER_OFF_LOCK:
+            off_at = _LAST_POWER_OFF.get(key)
+        if off_at is None:
+            return
+        elapsed = time.monotonic() - off_at
+        remaining = OFF_S if elapsed < 0 else (OFF_S - elapsed)
+        if remaining > 0:
+            time.sleep(remaining)
+        with _LAST_POWER_OFF_LOCK:
+            if _LAST_POWER_OFF.get(key) == off_at:
+                _LAST_POWER_OFF.pop(key, None)
+                return
 
 
 class RouterOS:
@@ -90,12 +122,16 @@ class RouterOS:
 
 
 def set_poe(*, switch, user, password, port, on):
+    if on:
+        _wait_off_dwell(switch, port)
     with _SWITCH_SESSIONS:
         ros = RouterOS(switch, user, password)
         try:
             ros.cmd("/interface/ethernet/poe/set", f"=.id={port}", f"=poe-out={'auto-on' if on else 'off'}")
         finally:
             ros.close()
+    if not on:
+        _record_power_off(switch, port)
 
 
 def port_running(*, switch, user, password, port):
@@ -144,12 +180,15 @@ class PoePluto:
         return f"<PoE Pluto {self.uri} on {self._port}, {'on' if on else 'off'}>"
 
     def _poe(self, on):
+        if on:
+            _wait_off_dwell(self._switch["switch"], self._port)
         # The switch API occasionally times out; a lost power-off leaves the Pluto on.
         for attempt in range(3):
             try:
                 res = set_poe(port=self._port, on=on, **self._switch)
                 vars(self)["_powered"] = bool(on)
                 if not on:
+                    _record_power_off(self._switch["switch"], self._port)
                     vars(self)["_power_epoch"] = vars(self).get("_power_epoch", 0) + 1
                 return res
             except OSError:
@@ -177,7 +216,6 @@ class PoePluto:
                 if vars(self).get("_power_off_failed"):
                     self._poe(False)
                     vars(self)["_power_off_failed"] = False
-                    time.sleep(OFF_S)
                 self._boot()
             except Exception as e:
                 vars(self)["fault"] = str(e)
@@ -187,34 +225,42 @@ class PoePluto:
 
     def _boot(self):
         self._poe(True)
-        started = time.monotonic()
-        link_checked = False
-        while not _iiod_up(self._ip):
-            waited = time.monotonic() - started
-            if waited > BOOT_TIMEOUT_S:
-                self._poe(False)
-                raise RuntimeError(f"PoE Pluto {self.uri} did not boot within {BOOT_TIMEOUT_S} s on {self._port}")
-            if waited > LINK_CHECK_S and not link_checked:
-                link_checked = True
-                try:
-                    running = port_running(port=self._port, **self._switch)
-                except Exception:
-                    running = True  # switch unreachable: keep waiting for IIOD
-                if not running:
-                    self._poe(False)
-                    raise RuntimeError(
-                        f"Pluto {self.uri}: PoE on {self._port} but no Ethernet link after {LINK_CHECK_S} s (cable/port/board fault)"
-                    )
-            time.sleep(1)
-        import adi
+        pluto = None
+        try:
+            started = time.monotonic()
+            link_checked = False
+            while not _iiod_up(self._ip):
+                waited = time.monotonic() - started
+                if waited > BOOT_TIMEOUT_S:
+                    raise RuntimeError(f"PoE Pluto {self.uri} did not boot within {BOOT_TIMEOUT_S} s on {self._port}")
+                if waited > LINK_CHECK_S and not link_checked:
+                    link_checked = True
+                    try:
+                        running = port_running(port=self._port, **self._switch)
+                    except Exception:
+                        running = True  # switch unreachable: keep waiting for IIOD
+                    if not running:
+                        raise RuntimeError(
+                            f"Pluto {self.uri}: PoE on {self._port} but no Ethernet link after {LINK_CHECK_S} s (cable/port/board fault)"
+                        )
+                time.sleep(1)
+            import adi
 
-        pluto = adi.Pluto(self.uri)
-        found = str(pluto._ctx.attrs.get("hw_serial", "")).strip()
-        if self._serial and found.lower() != self._serial.lower():
-            del pluto
-            self._poe(False)
-            raise RuntimeError(f"{self.uri} on {self._port} is Pluto {found}, expected {self._serial}")
-        vars(self)["_pluto"] = pluto
+            pluto = adi.Pluto(self.uri)
+            found = str(pluto._ctx.attrs.get("hw_serial", "")).strip()
+            if self._serial and found.lower() != self._serial.lower():
+                raise RuntimeError(f"{self.uri} on {self._port} is Pluto {found}, expected {self._serial}")
+            vars(self)["_pluto"] = pluto
+        except BaseException:
+            # Drop any partially opened context and cut PoE so a failed boot
+            # or adi.Pluto() error never leaks a powered radio.
+            pluto = None
+            try:
+                self._poe(False)
+            except Exception as off_err:
+                vars(self)["_power_off_failed"] = True
+                vars(self)["fault"] = f"PoE power-off failed on {self._port}: {off_err}"
+            raise
 
     def release_context(self):
         """Drop the lab's libiio context without cutting PoE power.
@@ -249,7 +295,6 @@ class PoePluto:
     def power_cycle(self):
         with self._lock:
             self.power_down()
-            time.sleep(OFF_S)
             self.power_up()
 
     # The server closes device handles on shutdown: leave the Pluto off.
@@ -270,25 +315,32 @@ def is_poe(init):
     return str(init.get("poe", init.get("POE", ""))).strip().lower() in ("true", "yes", "1")
 
 
+def _poe_password_roots(root: Path) -> tuple[Path, Path]:
+    """Return (base_root, host_root) in one consistent lookup order (base before host)."""
+    if root.name == "host":
+        return (root.parent, root)
+    return (root, root / "host")
+
+
 def _read_poe_password(config_root=None):
     candidates = []
     if config_root is not None:
-        root = Path(config_root)
-        candidates.append(root / "poe_switch_password")
-        if root.name == "host":
-            candidates.append(root.parent / "poe_switch_password")
+        base, host_dir = _poe_password_roots(Path(config_root))
+        candidates.extend((base / "poe_switch_password", host_dir / "poe_switch_password"))
     else:
         override = os.environ.get("REMOTERF_CONFIG_DIR")
         if override:
-            override_root = Path(override).expanduser()
-            candidates.append(override_root / "poe_switch_password")
-            if override_root.name == "host":
-                candidates.append(override_root.parent / "poe_switch_password")
+            base, host_dir = _poe_password_roots(Path(override).expanduser())
+            candidates.extend((base / "poe_switch_password", host_dir / "poe_switch_password"))
         remoterf_root = get_remoterf_root()
         candidates.append(remoterf_root / "poe_switch_password")
         candidates.append(remoterf_root / "host" / "poe_switch_password")
+    seen = set()
     for pw_file in candidates:
-        if pw_file.exists():
+        if pw_file in seen:
+            continue
+        seen.add(pw_file)
+        if pw_file.is_file():
             return pw_file.read_text().strip()
     return ""
 

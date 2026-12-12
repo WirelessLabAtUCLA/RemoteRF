@@ -818,3 +818,238 @@ def test_overrun_flag_recorded_when_slot_exceeds_period(tmp_path):
     with (tmp_path / "artifacts" / "run-0001.csv").open(encoding="utf-8") as fh:
         rows = list(csv.DictReader(fh))
     assert [r["overrun"] for r in rows] == ["1", "1"]
+
+
+def test_quiet_radio_attempts_all_steps_and_raises_and_exits_worker(tmp_path):
+    from remoterf_device_core.adapters.pluto_fastslot.worker import _QuietRadioError, quiet_radio
+
+    radio = FakePluto(fastlock=True)
+    radio.tx_hardwaregain_chan0 = 0.0
+    orig_tx_destroy = radio.tx_destroy_buffer
+
+    def fail_first_destroy():
+        orig_tx_destroy()
+        raise OSError("iio link dropped")
+
+    radio.tx_destroy_buffer = fail_first_destroy
+    with pytest.raises(_QuietRadioError, match="iio link dropped"):
+        quiet_radio(radio)
+    # Every subsequent quiet step still ran despite tx_destroy_buffer failing.
+    assert radio.rx_buffer_destroyed >= 1
+    assert radio.disable_dds_calls >= 1
+    assert all(v == 0 for v in radio.dds_scales)
+    assert radio.tx_hardwaregain_chan0 == MIN_TX_GAIN_DB
+
+    # In run_worker_loop, a quiet_radio failure after a completed run must exit non-zero
+    # (never report ok=True or keep looping) so Runtime triggers PoE safe-park.
+    startup_spec = _make_job(schedule="t0:p0", repeat=1, slot_period_us=500)
+    write_json_atomic(tmp_path / "worker.json", startup_spec)
+    radio2 = FakePluto(fastlock=True)
+    destroy_count = [0]
+    real_destroy = radio2.tx_destroy_buffer
+
+    def fail_after_run_destroy():
+        destroy_count[0] += 1
+        real_destroy()
+        # 1: startup _initial_quiet, 2: startup quiet_radio, 3: run _initial_quiet, 4+: post-run quiet_radio
+        if destroy_count[0] >= 4:
+            raise OSError("ethernet socket lost during quiet")
+
+    radio2.tx_destroy_buffer = fail_after_run_destroy
+    write_json_atomic(tmp_path / "jobs" / "run-0001.json", _make_job(schedule="t0:p0", repeat=1, slot_period_us=500))
+    with pytest.raises(_QuietRadioError, match="ethernet socket lost"):
+        run_worker_loop(tmp_path, radio=radio2, poll_interval_s=0.005)
+    assert not (tmp_path / "artifacts" / "run-0001.csv").exists()
+    assert not (tmp_path / "results" / "run-0001.json").exists()
+
+
+def test_long_slot_period_sleeps_in_bounded_slices_and_prevents_post_stop_tx(tmp_path):
+    from remoterf_device_core.adapters.pluto_fastslot.worker import MAX_SLEEP_SLICE_S, _WorkerStopped
+
+    job = _make_job(channels=[915_000_000], schedule="r0 t0:p0", slot_period_us=2_000_000, repeat=1)
+    radio = FakePluto(fastlock=True)
+    clock = FakeClock(step_s=0.0001)
+    sleep_slices: list[float] = []
+    stop_flag = [False]
+
+    def recorded_sleep(dt: float):
+        sleep_slices.append(dt)
+        clock.sleep(dt)
+        if sum(sleep_slices) >= 0.05:
+            stop_flag[0] = True
+
+    with pytest.raises(_WorkerStopped):
+        run_plan(
+            job,
+            radio=radio,
+            artifacts_dir=tmp_path / "artifacts",
+            clock=clock,
+            sleep=recorded_sleep,
+            stop_check=lambda: stop_flag[0],
+        )
+    assert sleep_slices
+    assert all(dt <= MAX_SLEEP_SLICE_S + 1e-9 for dt in sleep_slices)
+    assert len(radio.tx_calls) == 0  # never transmits after stop requested mid-sleep
+    assert radio.tx_hardwaregain_chan0 == MIN_TX_GAIN_DB
+    assert not list((tmp_path / "artifacts").iterdir())
+
+
+def test_sigterm_baseexception_not_swallowed_by_fastlock_or_quiet_radio(tmp_path):
+    from remoterf_device_core.adapters.pluto_fastslot.worker import _WorkerTerminated, quiet_radio
+
+    # 1. _WorkerTerminated during fastlock_store must abort immediately without raising TX gain.
+    job = _make_job(channels=[915_000_000, 920_000_000], schedule="t0:p0", repeat=1)
+    radio = FakePluto(fastlock=True)
+
+    class TermAttr:
+        @property
+        def value(self):
+            return ""
+
+        @value.setter
+        def value(self, _val):
+            raise _WorkerTerminated("SIGTERM during fastlock_store")
+
+    radio._ctrl.find_channel("altvoltage1", True).attrs["fastlock_store"] = TermAttr()
+    with pytest.raises(_WorkerTerminated):
+        run_plan(job, radio=radio, artifacts_dir=tmp_path / "artifacts", clock=FakeClock(), sleep=lambda _: None)
+    assert radio.tx_calls == []
+    assert all(val == MIN_TX_GAIN_DB for name, val in radio.events if name == "tx_gain")
+    assert radio.tx_hardwaregain_chan0 == MIN_TX_GAIN_DB
+
+    # 2. _WorkerTerminated mid-quiet_radio still finishes all quiet steps before re-raising.
+    radio2 = FakePluto(fastlock=True)
+    radio2.tx_hardwaregain_chan0 = 0.0
+    radio2.tx_destroy_buffer = lambda: (_ for _ in ()).throw(_WorkerTerminated("SIGTERM during quiet"))
+    with pytest.raises(_WorkerTerminated):
+        quiet_radio(radio2)
+    assert radio2.rx_buffer_destroyed == 1
+    assert radio2.disable_dds_calls == 1
+    assert radio2.tx_hardwaregain_chan0 == MIN_TX_GAIN_DB
+
+
+def test_overrunning_run_enforces_wall_clock_deadline_and_quiets_radio(tmp_path):
+    job = _make_job(channels=[915_000_000], schedule="t0:p0", slot_period_us=1000, repeat=100)
+    job["action_timeout_s"] = 6.0  # worker deadline = 2.5 s (< 4.0 s adapter wait)
+    clock = FakeClock(step_s=0.0001)
+    # Each TX takes 0.1 s -> 100 slots would take 10 s, far past the 2.5 s wall-clock deadline.
+    radio = FakePluto(fastlock=True, on_tx=lambda _idx: clock.sleep(0.1))
+    artifacts_dir = tmp_path / "artifacts"
+
+    with pytest.raises(RuntimeError, match="time budget"):
+        run_plan(job, radio=radio, artifacts_dir=artifacts_dir, clock=clock, sleep=clock.sleep)
+    assert 1 <= len(radio.tx_calls) < 35
+    assert radio.tx_hardwaregain_chan0 == MIN_TX_GAIN_DB
+    assert not list(artifacts_dir.iterdir())
+
+
+def test_hardware_init_resets_filters_channels_chan1_rf_bw_tunes_before_gain_and_refreshes_lo(tmp_path):
+    class ExtendedFakePluto(FakePluto):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.rx_dec8_filter_en = True
+            self.tx_int8_filter_en = True
+            self.rx_enabled_channels = [0, 1]
+            self.tx_enabled_channels = [0, 1]
+            self.tx_hardwaregain_chan1 = -5.0
+            self.rx_rf_bandwidth = 200_000
+            self.tx_rf_bandwidth = 200_000
+            self.lo_reads: list[str] = []
+
+        @property
+        def rx_lo(self):
+            self.lo_reads.append("rx")
+            return self._rx_lo
+
+        @rx_lo.setter
+        def rx_lo(self, value):
+            FakePluto.rx_lo.fset(self, value)
+
+        @property
+        def tx_lo(self):
+            self.lo_reads.append("tx")
+            return self._tx_lo
+
+        @tx_lo.setter
+        def tx_lo(self, value):
+            FakePluto.tx_lo.fset(self, value)
+
+    # 1. Resets dec8/int8/enabled_channels/chan1, sets rf_bandwidth, refreshes LO reads, tunes BEFORE raising tx_gain.
+    radio = ExtendedFakePluto(fastlock=False)
+    job = _make_job(channels=[915_000_000], schedule="i t0:p0", repeat=1)
+    clock = FakeClock(step_s=0.00005)
+    summary = run_plan(job, radio=radio, artifacts_dir=tmp_path / "artifacts", clock=clock, sleep=clock.sleep)
+    assert summary["ok"] is True
+    assert radio.rx_dec8_filter_en is False
+    assert radio.tx_int8_filter_en is False
+    assert radio.rx_enabled_channels == [0]
+    assert radio.tx_enabled_channels == [0]
+    assert radio.tx_hardwaregain_chan1 == MIN_TX_GAIN_DB
+    assert radio.rx_rf_bandwidth == 2_000_000
+    assert radio.tx_rf_bandwidth == 2_000_000
+    assert "rx" in radio.lo_reads and "tx" in radio.lo_reads
+    tx_lo_idx = next(i for i, ev in enumerate(radio.events) if ev == ("tx_lo", 915_000_000))
+    tx_gain_raise_idx = next(i for i, ev in enumerate(radio.events) if ev == ("tx_gain", -15.0))
+    assert tx_lo_idx < tx_gain_raise_idx
+
+    # 2. Actual LO write error during FastLock setup is NOT swallowed into fallback or TX gain raise.
+    radio_lo_err = FakePluto(fastlock=True)
+
+    def broken_tx_lo(_self, _val):
+        raise OSError("AD9361 synth unlock")
+
+    radio_lo_err.__class__ = type("BrokenLoPluto", (FakePluto,), {"tx_lo": property(FakePluto.tx_lo.fget, broken_tx_lo)})
+    with pytest.raises(OSError, match="synth unlock"):
+        run_plan(job, radio=radio_lo_err, artifacts_dir=tmp_path / "artifacts2", clock=FakeClock(), sleep=lambda _: None)
+    assert all(val == MIN_TX_GAIN_DB for name, val in radio_lo_err.events if name == "tx_gain")
+    assert radio_lo_err.tx_calls == []
+
+
+def test_final_slot_waits_for_playout_before_quiet_radio(tmp_path):
+    job = _make_job(channels=[915_000_000], schedule="t0:p0", slot_period_us=65_536, repeat=1)
+    clock = FakeClock(step_s=0.0001)
+    tx_times: list[float] = []
+    quiet_times: list[float] = []
+
+    class TimedPluto(FakePluto):
+        def tx(self, samples):
+            tx_times.append(clock.now)
+            super().tx(samples)
+
+        def tx_destroy_buffer(self):
+            if tx_times:
+                quiet_times.append(clock.now)
+            super().tx_destroy_buffer()
+
+    radio = TimedPluto(fastlock=True)
+    summary = run_plan(job, radio=radio, artifacts_dir=tmp_path / "artifacts", clock=clock, sleep=clock.sleep)
+    assert summary["ok"] is True
+    assert len(tx_times) == 1 and len(quiet_times) >= 1
+    assert (quiet_times[0] - tx_times[0]) >= 0.065
+    assert summary["duration_s"] >= 0.065
+
+
+def test_csv_streams_to_temp_file_during_run_and_cleans_up_on_abort(tmp_path):
+    artifacts_dir = tmp_path / "artifacts"
+    seen_during_tx: list[list[str]] = []
+
+    def inspect_dir(_idx: int):
+        seen_during_tx.append(sorted(p.name for p in artifacts_dir.iterdir()))
+
+    job = _make_job(channels=[915_000_000], schedule="t0:p0", repeat=3)
+    radio = FakePluto(fastlock=True, on_tx=inspect_dir)
+    clock = FakeClock(step_s=0.00005)
+    summary = run_plan(job, radio=radio, artifacts_dir=artifacts_dir, clock=clock, sleep=clock.sleep)
+    assert summary["ok"] is True
+    assert len(seen_during_tx) == 3
+    # During execution, only a dot-prefixed temp file exists (never the final CSV).
+    assert all(len(names) == 1 and names[0].startswith(".run-0001.csv.") for names in seen_during_tx)
+    # After completion, only the final CSV exists.
+    assert [p.name for p in artifacts_dir.iterdir()] == ["run-0001.csv"]
+
+    # On mid-run failure, the streamed temp file is unlinked cleanly with no leftovers.
+    artifacts_err = tmp_path / "artifacts_err"
+    radio_fail = FakePluto(fastlock=True, fail_on_tx_call=1)
+    with pytest.raises(OSError, match="injected TX hardware fault"):
+        run_plan(job, radio=radio_fail, artifacts_dir=artifacts_err, clock=FakeClock(), sleep=lambda _: None)
+    assert list(artifacts_err.iterdir()) == []

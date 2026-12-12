@@ -387,18 +387,30 @@ class Runtime:
             # Expired sessions must not reacquire; the next holder opens normally.
             if op["native_released"] and binding.authority():
                 self._phase(op, "restoring_native")
-                binding.restore_native()
-                # Authority can end during a cold native reacquisition.
-                if not binding.authority():
-                    binding.release_native()
+                try:
+                    binding.restore_native()
+                except IntegrationError as exc:
+                    if exc.code != "expired":
+                        raise
                     if binding.native_released() is not True:
-                        raise IntegrationError("recovery_required", "expired native reacquisition still owns resources")
+                        raise IntegrationError(
+                            "recovery_required",
+                            "expired native reacquisition still owns resources",
+                        ) from None
+                else:
+                    # Authority can end during a cold native reacquisition.
+                    if not binding.authority():
+                        binding.release_native()
+                        if binding.park_native is not None:
+                            binding.park_native()
+                        if binding.native_released() is not True:
+                            raise IntegrationError("recovery_required", "expired native reacquisition still owns resources")
             elif op["native_released"]:
-                if binding.native_released() is not True:
-                    raise IntegrationError("recovery_required", "native resources remain owned")
                 if binding.park_native is not None:
                     self._phase(op, "restoring_native")
                     binding.park_native()
+                if binding.native_released() is not True:
+                    raise IntegrationError("recovery_required", "native resources remain owned")
             self._phase(op, "releasing_lease")
             binding.gate.release(op["lease"], verify=binding.resources_released)
             with self._lock:
@@ -531,7 +543,26 @@ class Runtime:
                 return self._snapshot(op)
             op["cleanup"] = True
         try:
-            artifacts.discard(op["binding"].work_dir)
+            op_binding = op["binding"]
+            artifacts.discard(op_binding.work_dir)
+            if op["release_attempted"] or op["native_released"]:
+                if op_binding.park_native is not None:
+                    try:
+                        op_binding.park_native()
+                    except IntegrationError as exc:
+                        with self._lock:
+                            op.update(state="ERROR", error="recovery_required")
+                        if exc.code == "recovery_required":
+                            raise
+                        raise IntegrationError("recovery_required", "native safe-park failed") from exc
+                    except BaseException as exc:
+                        with self._lock:
+                            op.update(state="ERROR", error="recovery_required")
+                        raise IntegrationError("recovery_required", "native safe-park failed") from exc
+                if op_binding.native_released() is not True:
+                    with self._lock:
+                        op.update(state="ERROR", error="recovery_required")
+                    raise IntegrationError("recovery_required", "native resources remain owned")
             binding.gate.release(op["lease"], verify=verify)
             with self._lock:
                 op.update(released=True, state="ERROR")

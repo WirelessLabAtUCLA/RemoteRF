@@ -625,3 +625,22 @@ def test_selector_valid():
         "serial": "10447392da110010f9ff",
         "uri": "ip:192.168.4.101",
     }
+
+
+@pytest.mark.parametrize("bad_limits", [
+    {"tx_enable": False},  # typo for tx_enabled must fail closed, never hardware defaults
+    {"TX_MIN_FREQ": 902e6, "TX_MAX_FREQ": 928e6, "TX_MAX_GAIN_DB": -30.0},  # uppercase keys
+    {"tx_min_freq": 902e6, "tx_max_freq": 928e6, "tx_max_gain_db": -10.0, "unknown_key": 1},
+    {"_freq_limits": None},
+    {"max_sample_rate": None},
+    {"tx_max_buffer_samples": None},
+    {"tx_allowed_channels": None},
+    {"tx_min_freq": 902e6, "tx_max_freq": 928e6, "tx_max_gain_db": -10.0, "max_sample_rate": None},
+    {"tx_min_freq": 902e6, "tx_max_freq": 928e6, "tx_max_gain_db": -10.0, "tx_max_buffer_samples": None},
+    {"tx_min_freq": 902e6, "tx_max_freq": 928e6, "tx_max_gain_db": -10.0, "tx_allowed_channels": None},
+])
+def test_parse_device_limits_rejects_unknown_keys_and_explicit_none(bad_limits):
+    with pytest.raises(ValueError):
+        parse_device_limits(bad_limits)
+    with pytest.raises(ValueError):
+        validate_configuration("slotted", _config(), device_limits=bad_limits)

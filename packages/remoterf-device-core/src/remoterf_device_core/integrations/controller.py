@@ -6,6 +6,7 @@ operator enablement is the activation gate, and recovery is local-only.
 """
 from dataclasses import replace
 from functools import partial
+import logging
 from pathlib import Path
 from threading import RLock
 import time
@@ -13,15 +14,17 @@ import time
 from remoterf_device_core.integrations import CONTRACT_VERSION, IntegrationError, object_data
 from remoterf_device_core.integrations.payload import MAX_REQUEST_BYTES
 from remoterf_device_core.integrations.artifacts import ARTIFACTS, MAX_FETCH_BYTES
-from remoterf_device_core.integrations.deployment import Configuration, scope_id, read_object
+from remoterf_device_core.integrations.deployment import Configuration, inventory_pluto, scope_id, read_object
 from remoterf_device_core.integrations.ownership import Journal
 from remoterf_device_core.integrations.runtime import Runtime
 from remoterf_device_core.native_lifetime import submit_cleanup
 
+_log = logging.getLogger(__name__)
+
 
 class DeferredScope:
     """No filesystem/process work on RPC; prepare runs after durable ownership."""
-    def __init__(self, supervisor, owner_id, work_dir, limits=None, stop_timeout=5.0):
+    def __init__(self, supervisor, owner_id, work_dir, limits=None, stop_timeout=30.0):
         self.supervisor, self.owner_id, self.work_dir = supervisor, owner_id, work_dir
         self.limits = limits or {}
         self.stop_timeout = stop_timeout
@@ -219,7 +222,7 @@ class Controller:
                         directory = self.state_dir / 'work' / owner
                         scope = DeferredScope(self.supervisor, owner, directory,
                                               self.config.limits.get(integration_id),
-                                              self.config.timeouts.get(integration_id, {}).get('stop_timeout_s', 5.0))
+                                              self.config.timeouts.get(integration_id, {}).get('stop_timeout_s', 30.0))
                         binding = manager.integration_binding(session.session_id, work_dir=directory,
                                                               resources_released=scope.resources_released)
                         device_ctx = self.device_contexts.get(session.gid)
@@ -337,6 +340,37 @@ class Controller:
             self.journal.close()
 
 
+def _power_off_unresolved_plutos(unresolved, records, root):
+    """Power off every unresolved PoE Pluto owner before any check can abort startup."""
+    pluto_ids = [pid for pid in sorted(unresolved) if isinstance(pid, str) and pid.startswith('adalm_pluto:serial:')]
+    if not pluto_ids:
+        return
+    from remoterf_device_core.drivers.adalm_pluto.poe import power_down_pluto_init
+
+    first_error = None
+    for physical_id in pluto_ids:
+        matches = []
+        for rec in records.values():
+            info = inventory_pluto(rec)
+            if info is not None and info['physical_id'] == physical_id:
+                matches.append(rec)
+        if len(matches) != 1:
+            if first_error is None:
+                first_error = (
+                    'unresolved Pluto owner is missing from inventory'
+                    if not matches
+                    else 'unresolved Pluto owner is ambiguous in inventory'
+                )
+            continue
+        try:
+            power_down_pluto_init(matches[0].get('INIT') or {}, config_root=root)
+        except Exception:
+            if first_error is None:
+                first_error = 'failed to power off PoE Pluto with unresolved owner'
+    if first_error is not None:
+        raise IntegrationError('recovery_required', first_error)
+
+
 def initialize(manager, access, records, root):
     """Run before startup inventory opens/preloads hardware; no auto recovery."""
     root = Path(root)
@@ -348,13 +382,18 @@ def initialize(manager, access, records, root):
     config_error = None
     try:
         configuration = Configuration.load(config_path)
-    except (OSError, IntegrationError):
+    except (OSError, IntegrationError) as exc:
+        _log.warning('failed to load integration configuration %s: %s', config_path, exc)
         configuration = Configuration()
         config_error = 'invalid_configuration'
     journal = Journal(state / 'ownership')
     supervisor = None
     try:
-        mapping = configuration.physical_mapping(records, unresolved=journal.records())
+        unresolved = journal.records()
+        # Cut PoE power for every unresolved Pluto owner directly from devices.yml
+        # BEFORE physical_mapping, scopes.json, or CgroupSupervisor can abort startup.
+        _power_off_unresolved_plutos(unresolved, records, root)
+        mapping = configuration.physical_mapping(records, unresolved=unresolved)
         access.configure(mapping, journal)
         process_file = state / 'processes' / 'scopes.json'
         persisted_processes = read_object(process_file).get('scopes') if process_file.exists() else {}
@@ -372,7 +411,7 @@ def initialize(manager, access, records, root):
             # Removed supervisor configuration cannot erase orphan identity.
             raise IntegrationError('recovery_required', 'process supervision must be reconciled before startup')
         if supervisor is not None:
-            linked = {row.get('resources') for row in journal.records().values()}
+            linked = {row.get('resources') for row in unresolved.values()}
             for owner in supervisor.describe()['owners']:
                 if owner not in linked:
                     orphan = supervisor.reopen(owner)
@@ -381,21 +420,6 @@ def initialize(manager, access, records, root):
                     # A crash after hardware release can leave a verified-empty
                     # scope. It is safe to finish removing that resource record.
                     orphan.close()
-        unresolved = journal.records()
-        if unresolved:
-            by_physical = {physical: gid for gid, physical in mapping.items()}
-            for physical_id in sorted(unresolved):
-                if not physical_id.startswith('adalm_pluto:serial:'):
-                    continue
-                gid = by_physical.get(physical_id)
-                rec = records.get(gid) if gid is not None else None
-                if rec is None:
-                    raise IntegrationError('recovery_required', 'unresolved Pluto owner is missing from inventory')
-                try:
-                    from remoterf_device_core.drivers.adalm_pluto.poe import power_down_pluto_init
-                    power_down_pluto_init(rec.get('INIT') or {}, config_root=root)
-                except Exception:
-                    raise IntegrationError('recovery_required', 'failed to power off PoE Pluto with unresolved owner') from None
         manager.integrations = Controller(configuration, state_dir=state, journal=journal, supervisor=supervisor,
                                           unavailable=config_error, installed_mapping=mapping,
                                           device_contexts=configuration.device_contexts(records))

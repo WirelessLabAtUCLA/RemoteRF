@@ -238,11 +238,15 @@ def recover(state_dir, cgroup_root, *, physical_id, lease, timeout=5, config_roo
     journal = _journal(state_dir)
     supervisor = None
     physical_released = False
+    lease_verified = False
+    pluto_powered_off = False
+    is_pluto = physical_id.startswith('adalm_pluto:serial:')
     try:
         rows = journal.records()
         row = rows.get(physical_id)
         if row is None or row['lease'] != lease:
             raise IntegrationError('stale_owner', 'the requested hardware lease is not current')
+        lease_verified = True
         owner = row.get('resources')
         if (type(owner) is not str or not backend._OWNER.fullmatch(owner)
                 or sum(other.get('resources') == owner for other in rows.values()) != 1):
@@ -251,9 +255,10 @@ def recover(state_dir, cgroup_root, *, physical_id, lease, timeout=5, config_roo
         scope = supervisor.reopen(owner)
         if not scope.stop(timeout=timeout) or not scope.resources_released():
             raise RecoveryError()
-        if physical_id.startswith('adalm_pluto:serial:'):
+        if is_pluto:
             # Safe-park PoE Pluto by cutting power before clearing ownership.
             _power_off_pluto_for_recovery(physical_id, state_dir, config_root=config_root, records=records)
+            pluto_powered_off = True
         # Reported, not blocking: processes are verified gone and fetch is scope-bound.
         try:
             artifacts.discard(Path(state_dir) / 'work' / owner)
@@ -268,8 +273,18 @@ def recover(state_dir, cgroup_root, *, physical_id, lease, timeout=5, config_roo
     except IntegrationError as exc:
         if exc.code in {'stale_owner', 'journal_busy'}:
             raise
+        if lease_verified and is_pluto and not pluto_powered_off:
+            try:
+                _power_off_pluto_for_recovery(physical_id, state_dir, config_root=config_root, records=records)
+            except Exception:
+                pass
         raise RecoveryError(physical_released=physical_released) from None
     except (OSError, ValueError):
+        if lease_verified and is_pluto and not pluto_powered_off:
+            try:
+                _power_off_pluto_for_recovery(physical_id, state_dir, config_root=config_root, records=records)
+            except Exception:
+                pass
         raise RecoveryError(physical_released=physical_released) from None
     finally:
         try:

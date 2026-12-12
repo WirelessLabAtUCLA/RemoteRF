@@ -1037,6 +1037,7 @@ def test_poe_power_up_after_failed_power_down_power_cycles_first(monkeypatch):
     events.clear()
     monkeypatch.setattr(poe, "set_poe", lambda **kw: events.append(("poe", kw["on"])))
     monkeypatch.setattr(poe, "_iiod_up", lambda ip: True)
+    monkeypatch.setattr(poe.time, "monotonic", lambda: 100.0)
     board = types.SimpleNamespace(_ctx=types.SimpleNamespace(attrs={}))
     monkeypatch.setattr(sys.modules["adi"], "Pluto", lambda uri: board, raising=False)
 
@@ -1069,8 +1070,14 @@ def test_poe_later_successful_power_down_clears_power_off_fault_but_keeps_boot_f
 
     monkeypatch.setattr(poe, "_iiod_up", lambda ip: False)
     monkeypatch.setattr(poe, "port_running", lambda **kw: False)
-    times = iter([0.0, poe.LINK_CHECK_S + 1.0])
-    monkeypatch.setattr(poe.time, "monotonic", lambda: next(times))
+    tick = [0.0]
+
+    def _advance_monotonic():
+        val = tick[0]
+        tick[0] += poe.LINK_CHECK_S + 1.0
+        return val
+
+    monkeypatch.setattr(poe.time, "monotonic", _advance_monotonic)
     with pytest.raises(RuntimeError, match="no Ethernet link"):
         pluto.power_up()
     assert pluto.power_state == "fault" and "no Ethernet link" in pluto.fault
