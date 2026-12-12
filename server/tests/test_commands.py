@@ -375,6 +375,67 @@ class NonInteractiveGroupCommandsTests(unittest.TestCase):
         self.assertIn("--blacklist-tags", groups_help)
         self.assertIn("--clear-blacklist-tags", groups_help)
 
+    def test_group_create_edit_and_list_whitelist_tags_flags(self):
+        rc, output = self.run_shell([
+            "groups", "create", "sidecar-grp", "--devices", "3",
+            "--whitelist-tags", "+SIDECAR,DEBUG,sidecar", "--yes", "--json",
+        ])
+        self.assertEqual(rc, 0, output)
+        created = json.loads(output)
+        self.assertEqual(created["whitelisted_tags"], ["SIDECAR", "DEBUG"])
+        row = self.handler.get_all_user_groups(include_users=False)[-1]
+        self.assertEqual(row["whitelisted_tags"], ["SIDECAR", "DEBUG"])
+
+        rc, output = self.run_shell(["groups", "list", "--json"])
+        self.assertEqual(rc, 0, output)
+        listed = {g["group_name"]: g for g in json.loads(output)}
+        self.assertEqual(listed["sidecar-grp"]["whitelisted_tags"], ["SIDECAR", "DEBUG"])
+
+        rc, output = self.run_shell(["groups", "show", "--json"])
+        self.assertEqual(rc, 0, output)
+        shown = {g["group_name"]: g for g in json.loads(output)}
+        self.assertEqual(shown["sidecar-grp"]["whitelisted_tags"], ["SIDECAR", "DEBUG"])
+
+        with mock.patch("remoteRF_server.common.utils.ansi_codes.printf", side_effect=lambda *args, **kw: print("".join(str(a) for a in args[::2]))):
+            rc, output = self.run_shell(["groups", "list"])
+        self.assertEqual(rc, 0, output)
+        self.assertIn("whitelisted_tags", output)
+        self.assertIn("SIDECAR, DEBUG", output)
+
+        rc, output = self.run_shell([
+            "groups", "edit", "sidecar-grp", "--whitelist-tags", "+ONLY", "--yes", "--json",
+        ])
+        self.assertEqual(rc, 0, output)
+        self.assertEqual(json.loads(output)["whitelisted_tags"], ["ONLY"])
+        row = self.handler.get_all_user_groups(include_users=False)[-1]
+        self.assertEqual(row["whitelisted_tags"], ["ONLY"])
+
+        rc, output = self.run_shell([
+            "groups", "edit", "sidecar-grp", "--clear-whitelist-tags", "--yes", "--json",
+        ])
+        self.assertEqual(rc, 0, output)
+        self.assertEqual(json.loads(output)["whitelisted_tags"], [])
+        row = self.handler.get_all_user_groups(include_users=False)[-1]
+        self.assertEqual(row["whitelisted_tags"], [])
+
+        rc, output = self.run_shell([
+            "groups", "edit", "sidecar-grp", "--whitelist-tags", "SIDECAR",
+            "--clear-whitelist-tags", "--yes",
+        ])
+        self.assertEqual(rc, 1)
+        self.assertIn("mutually exclusive", output)
+
+        for bad in (",,,", "+", "++SIDECAR"):
+            rc, output = self.run_shell([
+                "groups", "create", "badwl", "--devices", "3",
+                "--whitelist-tags", bad, "--yes",
+            ])
+            self.assertEqual(rc, 1, bad)
+
+        groups_help = "\n".join(commands.help_text(in_daemon=False, section="Groups"))
+        self.assertIn("--whitelist-tags", groups_help)
+        self.assertIn("--clear-whitelist-tags", groups_help)
+
     def test_codes_remove_one_invite_and_all_for_group(self):
         rc, output = self.create_group()
         group_id = json.loads(output)["group_id"]

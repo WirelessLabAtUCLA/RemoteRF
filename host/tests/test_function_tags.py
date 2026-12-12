@@ -71,6 +71,11 @@ class _TaggedHostRadio(DeviceSchema):
         self.rx_calls += 1
         return self.rx_calls
 
+    @idl_expose(kind="call", tag="+SIDECAR")
+    def call_sidecar(self) -> str:
+        self.tx_calls.append(("call_sidecar", None))
+        return "sidecar-ok"
+
 
 class _FakeRXStreamer:
     def get_max_num_samps(self):
@@ -795,6 +800,62 @@ class HostDirectPathTagEnforcementTests(unittest.TestCase):
         self.assertTrue(drop_race)
         self.assertEqual(unmap_arg(race_res["a"]), direct_host.GRANT_ENDED)
         run_call_spy.assert_not_called()
+
+    def test_inverted_tag_blocked_on_host_rpc_tunnel_and_direct_grant(self):
+        # 1) reservation_start accepts '+SIDECAR' in blocked_tags.
+        with mock.patch("remoteRF_host.server.tunnel_agent.prepare_reservation") as prepare:
+            self.agent._handle_control(host_pb2.Control(
+                kind="reservation_start",
+                device_id="7",
+                payload=json.dumps({"tag": "res-sc", "lockout_bypass": False, "blocked_tags": ["+SIDECAR"]}),
+            ))
+        prepare.assert_called_once_with(
+            7, bypass=False, tag="res-sc", resync=False, blocked_tags=("+SIDECAR",)
+        )
+
+        # 2) DirectHost grant carrying '+SIDECAR' blocks +SIDECAR call by exact casefold match,
+        # while allowing normal TX and untagged RX.
+        token = self._token(blocked_tags=["+sidecar"], jti="grant-sidecar")
+        self.host.refresh(7, token)
+        self.assertEqual(self.host._grants[7]["_blocked_tags"], ("+sidecar",))
+
+        radio = _TaggedHostRadio()
+        radio.bind(object())
+        context = {"schema": radio, "blocked_tags": ()}
+        sidecar_req = grpc_pb2.GenericRPCRequest(function_name="tagged_host_radio:sidecar:CALL0")
+        tx_req = grpc_pb2.GenericRPCRequest(function_name="tagged_host_radio:tx_lo:SET")
+        tx_req.args["tx_lo"].CopyFrom(map_arg(915_000_000))
+
+        with mock.patch("remoteRF_host.server.rpc_manager.get_device", return_value=radio), \
+                mock.patch("remoteRF_host.server.device_manager.get_local_device_context", return_value=context):
+            sc_res, drop_sc = asyncio.run(self.host._serve_call(7, "reservation-1", sidecar_req))
+            tx_res, drop_tx = asyncio.run(self.host._serve_call(7, "reservation-1", tx_req))
+
+            self.assertFalse(drop_sc)
+            self.assertEqual(
+                unmap_arg(sc_res["Error"]),
+                "sidecar is blocked for your user groups on this device (tag +SIDECAR)",
+            )
+            self.assertFalse(drop_tx)
+            self.assertNotIn("Error", tx_res)
+            self.assertEqual(radio.tx_calls, [("set_tx_lo", 915_000_000)])
+
+            # 3) Wildcard '*' blocks +SIDECAR too, and master bypass allows it.
+            context["blocked_tags"] = (BLOCK_ALL_TAG,)
+            wild_res = rpc_manager.RpcManager().run_rpc(
+                function_name="tagged_host_radio:sidecar:CALL0",
+                args={"g": map_arg(7)},
+            )
+            self.assertEqual(
+                unmap_arg(wild_res["Error"]),
+                "sidecar is blocked for your user groups on this device (tag +SIDECAR)",
+            )
+            master_res = rpc_manager.RpcManager().run_rpc(
+                function_name="tagged_host_radio:sidecar:CALL0",
+                args={"g": map_arg(7), "__rrf_master_bypass": map_arg(True)},
+            )
+            self.assertNotIn("Error", master_res)
+            self.assertEqual(unmap_arg(master_res["sidecar"]), "sidecar-ok")
 
 
 if __name__ == "__main__":

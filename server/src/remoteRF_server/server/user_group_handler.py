@@ -24,7 +24,11 @@ from pathlib import Path
 from functools import wraps
 from typing import Optional, Tuple, List
 
-from remoterf_device_core.idl.tags import BLOCK_ALL_TAG, normalize_tags
+from remoterf_device_core.idl.tags import (
+    BLOCK_ALL_TAG,
+    normalize_tags,
+    normalize_whitelisted_tags,
+)
 
 from ..common.utils import *
 from .federation.migrations import ADMIN_GROUP, migrate_gate_f_usergroups_schema
@@ -109,6 +113,29 @@ def _parse_blacklisted_tags(raw) -> list[str]:
         return list(normalize_tags(parsed))
     except (TypeError, ValueError):
         return [BLOCK_ALL_TAG]
+
+
+def _parse_whitelisted_tags(raw) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return []
+        try:
+            parsed = json.loads(text)
+        except Exception:
+            return []
+    elif isinstance(raw, (list, tuple)):
+        parsed = list(raw)
+    else:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    try:
+        return list(normalize_whitelisted_tags(parsed))
+    except (TypeError, ValueError):
+        return []
 
 
 class UserGroupHandler:
@@ -202,6 +229,7 @@ class UserGroupHandler:
         lan_only: bool = False,
         max_horizon_sec: int = DEFAULT_HORIZON_SEC,
         blacklisted_tags: list[str] | None = None,
+        whitelisted_tags: list[str] | None = None,
     ) -> Optional[int]:
         try:
             if not isinstance(group_name, str) or not group_name.strip():
@@ -227,6 +255,16 @@ class UserGroupHandler:
                 except (TypeError, ValueError):
                     return None
 
+            if whitelisted_tags is None:
+                wl_tags_list: list[str] = []
+            else:
+                if isinstance(whitelisted_tags, str) or not isinstance(whitelisted_tags, (list, tuple)):
+                    return None
+                try:
+                    wl_tags_list = list(normalize_whitelisted_tags(whitelisted_tags))
+                except (TypeError, ValueError):
+                    return None
+
             try:
                 max_reservation_time_sec = int(max_reservation_time_sec)
                 max_reservations = int(max_reservations)
@@ -244,13 +282,14 @@ class UserGroupHandler:
 
             devices_json = json.dumps(devices_whitelist)
             tags_json = json.dumps(tags_list)
+            wl_tags_json = json.dumps(wl_tags_list)
 
             # ---- insert ----
             self.cursor.execute(
                 """
                 INSERT INTO UserGroups
-                (group_name, devices_whitelist, max_reservation_time_sec, max_reservations, lifetime_sec, created_at, lan_only, max_horizon_sec, blacklisted_tags)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (group_name, devices_whitelist, max_reservation_time_sec, max_reservations, lifetime_sec, created_at, lan_only, max_horizon_sec, blacklisted_tags, whitelisted_tags)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     group_name.strip(),
@@ -262,6 +301,7 @@ class UserGroupHandler:
                     int(bool(lan_only)),
                     max_horizon_sec,
                     tags_json,
+                    wl_tags_json,
                 ),
             )
             group_id = self.cursor.lastrowid
@@ -441,6 +481,7 @@ class UserGroupHandler:
         lan_only: bool = None,
         max_horizon_sec: int = None,
         blacklisted_tags: list[str] = None,
+        whitelisted_tags: list[str] = None,
     ) -> bool:
         try:
             try:
@@ -536,6 +577,16 @@ class UserGroupHandler:
                 sets.append("blacklisted_tags = ?")
                 params.append(json.dumps(tags_list))
 
+            if whitelisted_tags is not None:
+                if isinstance(whitelisted_tags, str) or not isinstance(whitelisted_tags, (list, tuple)):
+                    return False
+                try:
+                    wl_tags_list = list(normalize_whitelisted_tags(whitelisted_tags))
+                except (TypeError, ValueError):
+                    return False
+                sets.append("whitelisted_tags = ?")
+                params.append(json.dumps(wl_tags_list))
+
             if not sets:
                 return False
 
@@ -551,7 +602,12 @@ class UserGroupHandler:
         try:
             include_users = bool(include_users)
 
-            self.cursor.execute("""
+            cols = {
+                str(r[1])
+                for r in self.cursor.execute("PRAGMA table_info(UserGroups)").fetchall() or []
+            }
+            wl_col = "whitelisted_tags" if "whitelisted_tags" in cols else "'[]'"
+            self.cursor.execute(f"""
                 SELECT
                     group_id,
                     group_name,
@@ -562,7 +618,8 @@ class UserGroupHandler:
                     created_at,
                     lan_only,
                     max_horizon_sec,
-                    blacklisted_tags
+                    blacklisted_tags,
+                    {wl_col}
                 FROM UserGroups
                 ORDER BY group_id ASC
             """)
@@ -617,6 +674,7 @@ class UserGroupHandler:
                     "lan_only": bool(r[7]),
                     "max_horizon_sec": int(r[8]),
                     "blacklisted_tags": _parse_blacklisted_tags(r[9]),
+                    "whitelisted_tags": _parse_whitelisted_tags(r[10]),
                     "created_at": str(created_at) if created_at is not None else None,
                 }
                 if include_users:
@@ -1107,6 +1165,69 @@ class UserGroupHandler:
                 device_id,
             )
             return (False, [])
+
+    @db_connection
+    def get_users_whitelisted_tags(
+        self, *, uid: int, device_id: int
+    ) -> tuple[bool, bool, list[str]]:
+        """(allowed, is_admin_group, whitelisted_tags) for ``uid`` on ``device_id``.
+
+        Only groups that grant access to ``device_id`` participate, and an
+        inverted tag is granted when ANY such group whitelists it (union,
+        case-insensitive). Members of ``admin`` have ``is_admin_group=True``
+        and bypass all tag restrictions.
+        """
+        try:
+            uid = int(uid)
+            device_id = int(device_id)
+            if uid < 0 or device_id < 0:
+                return (False, False, [])
+
+            group_ids = self._user_group_ids(uid)
+            if not group_ids:
+                return (False, False, [])
+
+            cols = {
+                str(r[1])
+                for r in self.cursor.execute("PRAGMA table_info(UserGroups)").fetchall() or []
+            }
+            wl_col = "whitelisted_tags" if "whitelisted_tags" in cols else "'[]'"
+            placeholders = ",".join(["?"] * len(group_ids))
+            self.cursor.execute(
+                f"SELECT group_name, devices_whitelist, {wl_col} FROM UserGroups WHERE group_id IN ({placeholders})",
+                tuple(group_ids),
+            )
+            rows = self.cursor.fetchall()
+            if not rows:
+                return (False, False, [])
+
+            allowed = False
+            seen: set[str] = set()
+            whitelisted: list[str] = []
+
+            for group_name, wl_str, tags_raw in rows:
+                if group_name == ADMIN_GROUP:
+                    return (True, True, [])
+                whitelist = _parse_devices_whitelist(wl_str)
+                if not whitelist_allows(whitelist, device_id):
+                    continue
+                allowed = True
+                for tag in _parse_whitelisted_tags(tags_raw):
+                    folded = tag.casefold()
+                    if folded not in seen:
+                        seen.add(folded)
+                        whitelisted.append(tag)
+
+            if not allowed:
+                return (False, False, [])
+            return (True, False, whitelisted)
+        except Exception:
+            logger.exception(
+                "Failed querying whitelisted function tags for uid=%r device_id=%r",
+                uid,
+                device_id,
+            )
+            raise
 
     @db_connection
     def get_users_max_reservations(self, *, uid: int, device_id: int) -> tuple[bool, int]:

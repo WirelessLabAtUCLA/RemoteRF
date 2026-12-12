@@ -53,10 +53,14 @@ from remoterf_device_core.drivers.usrp_phaser.usrp_phaser_schema import UsrpPhas
 from remoterf_device_core.idl import (
     BLOCK_ALL_TAG,
     DeviceSchema,
+    INVERTED_TAG_PREFIX,
     blocked_tag_message,
     find_blocked_tag,
     idl_expose,
+    inverted_tags_of,
+    is_inverted_tag,
     normalize_tags,
+    normalize_whitelisted_tags,
     v1_function_label,
     v1_method_name,
 )
@@ -108,6 +112,136 @@ class FunctionTagHelperTests(unittest.TestCase):
         self.assertEqual(v1_function_label("tx", "CALL1"), "tx")
         self.assertEqual(v1_function_label("tx_lo", "SET"), "set_tx_lo")
         self.assertEqual(v1_function_label("tx_lo", "GET"), "get_tx_lo")
+
+    def test_inverted_tag_helpers_and_whitelist_normalization(self):
+        self.assertEqual(INVERTED_TAG_PREFIX, "+")
+        self.assertTrue(is_inverted_tag("+SIDECAR"))
+        self.assertTrue(is_inverted_tag(" +SIDECAR "))
+        self.assertTrue(is_inverted_tag("+a"))
+        for normal_or_bad in ("TX", "SIDECAR", "", "   ", "+", "+   ", None, 42):
+            self.assertFalse(is_inverted_tag(normal_or_bad), repr(normal_or_bad))
+
+        self.assertEqual(normalize_whitelisted_tags(None), ())
+        self.assertEqual(normalize_whitelisted_tags([]), ())
+        self.assertEqual(normalize_whitelisted_tags(()), ())
+        self.assertEqual(normalize_whitelisted_tags("SIDECAR"), ("SIDECAR",))
+        self.assertEqual(normalize_whitelisted_tags("+SIDECAR"), ("SIDECAR",))
+        self.assertEqual(normalize_whitelisted_tags("  +SIDECAR  "), ("SIDECAR",))
+        self.assertEqual(
+            normalize_whitelisted_tags(["+SIDECAR", "sidecar", "+Debug", "DEBUG"]),
+            ("SIDECAR", "Debug"),
+        )
+        self.assertEqual(
+            normalize_whitelisted_tags(("sidecar", "+SIDECAR")),
+            ("sidecar",),
+        )
+        for bad in ("", "   ", "+", " + ", "+ SIDECAR", "++SIDECAR", ["SIDECAR", ""], ["SIDECAR", "+"], ["SIDECAR", 1], 123, {"SIDECAR"}):
+            with self.assertRaises((TypeError, ValueError), msg=repr(bad)):
+                normalize_whitelisted_tags(bad)
+
+        # find_blocked_tag matches inverted tags by exact casefold match, and '*' blocks them too.
+        self.assertEqual(find_blocked_tag(("+SIDECAR",), ("+SIDECAR",)), "+SIDECAR")
+        self.assertEqual(find_blocked_tag(("+SIDECAR",), ("+sidecar",)), "+SIDECAR")
+        self.assertIsNone(find_blocked_tag(("+SIDECAR",), ("SIDECAR",)))
+        self.assertEqual(find_blocked_tag(("+SIDECAR",), (BLOCK_ALL_TAG,)), "+SIDECAR")
+        self.assertEqual(find_blocked_tag(("TX", "+SIDECAR"), ("+SIDECAR",)), "+SIDECAR")
+        self.assertIsNone(find_blocked_tag(("TX",), ("+SIDECAR",)))
+
+    def test_inverted_tags_of_v1_v2_and_unreadable_schemas(self):
+        class InvertedV1Radio(DeviceSchema):
+            device_type = "inv_v1"
+            driver_version = "0.1.0"
+
+            @idl_expose(kind="call", tag="TX")
+            def call_tx(self) -> None:
+                pass
+
+            @idl_expose(kind="call", tag="+SIDECAR")
+            def call_sidecar(self) -> None:
+                pass
+
+            @idl_expose(kind="call", tag=("TX", "+sidecar", "+Debug"))
+            def call_sidecar_debug(self) -> None:
+                pass
+
+            @idl_expose(kind="call")
+            def call_rx(self) -> None:
+                pass
+
+        class NormalV1Radio(DeviceSchema):
+            device_type = "inv_v1"
+            driver_version = "0.1.0"
+
+            @idl_expose(kind="call", tag="TX")
+            def call_tx(self) -> None:
+                pass
+
+            @idl_expose(kind="call")
+            def call_sidecar(self) -> None:
+                pass
+
+            @idl_expose(kind="call")
+            def call_sidecar_debug(self) -> None:
+                pass
+
+            @idl_expose(kind="call")
+            def call_rx(self) -> None:
+                pass
+
+        inv_v1 = InvertedV1Radio()
+        norm_v1 = NormalV1Radio()
+        self.assertEqual(inv_v1.get_idl_hash(), norm_v1.get_idl_hash())
+        self.assertEqual(inverted_tags_of(inv_v1), ("+SIDECAR", "+Debug"))
+        self.assertEqual(inverted_tags_of(norm_v1), ())
+
+        v2_schema = build_schema(
+            device_type="inv_v2",
+            client_class="InvV2",
+            driver_version="0.1.0",
+            native_api={"name": "inv", "target_version": "1.0"},
+            hardware_profiles=["default"],
+            objects=[
+                object_type(
+                    "inv.Radio",
+                    kind="remote_handle",
+                    mutability="remote_handle",
+                    methods=["tx", "sidecar", "rx"],
+                )
+            ],
+            methods=[
+                method("tx", "inv.Radio", [overload("default", [])], tag="TX"),
+                method("sidecar", "inv.Radio", [overload("default", [])], tag=("+SIDECAR", "+Extra")),
+                method("rx", "inv.Radio", [overload("default", [])]),
+            ],
+            errors=[],
+            capability_fields=[],
+            coverage={
+                "inv.Radio.tx": "implemented",
+                "inv.Radio.sidecar": "implemented",
+                "inv.Radio.rx": "implemented",
+            },
+        )
+        self.assertEqual(inverted_tags_of(v2_schema), ("+SIDECAR", "+Extra"))
+        # Plain dict copy resolves via schema_hash registry.
+        self.assertEqual(inverted_tags_of(dict(v2_schema)), ("+SIDECAR", "+Extra"))
+        # Wrapper exposing get_idl_v2() is also supported.
+        wrapper = types.SimpleNamespace(get_idl_v2=lambda: v2_schema)
+        self.assertEqual(inverted_tags_of(wrapper), ("+SIDECAR", "+Extra"))
+
+        # Schema with both v1 and v2 methods collects inverted tags from both.
+        class HybridRadio(InvertedV1Radio):
+            def get_idl_v2(self):
+                return v2_schema
+
+        self.assertEqual(inverted_tags_of(HybridRadio()), ("+SIDECAR", "+Debug", "+Extra"))
+
+        # Unreadable schemas raise TypeError/RuntimeError.
+        for unreadable in (None, object(), 123, "bad", {}, {"bogus": 1}):
+            with self.assertRaises(TypeError, msg=repr(unreadable)):
+                inverted_tags_of(unreadable)
+        bad_wrapper = types.SimpleNamespace(get_idl_v2=lambda: None)
+        with self.assertRaises(TypeError):
+            inverted_tags_of(bad_wrapper)
 
 
 class V1DecoratorTagTests(unittest.TestCase):
