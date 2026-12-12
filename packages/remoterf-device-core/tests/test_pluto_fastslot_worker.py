@@ -1185,6 +1185,8 @@ def test_slotted_runtime_duty_blocking_defense_in_depth(tmp_path, monkeypatch):
 
     # Bypass static check only to prove the worker's runtime 100-slot ring independently blocks TX.
     monkeypatch.setattr(validator, "check_static_tx_duty", lambda *a, **kw: None)
+    # Slotted runs must not load the PHY; other tests may already have imported it.
+    monkeypatch.delitem(sys.modules, "remoterf_device_core.adapters.pluto_fastslot.phy", raising=False)
     # 102 slots: cap=2 -> slots 0, 1 TX; slots 2..99 blocked; slot 100 allowed again (slot 0 fell out);
     # slot 101 allowed again (slot 1 fell out).
     job = _make_job(
