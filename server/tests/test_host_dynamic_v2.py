@@ -324,5 +324,254 @@ class HostLabCopyTests(unittest.TestCase):
             self.assertEqual(registry.get_host_device_schema_hash("lab-host", "7"), "")
 
 
+class HostIntegrationForwardingTests(unittest.TestCase):
+    """Lab forwards all 7 integration methods to host Plutos with wire/size bounds."""
+
+    def setUp(self):
+        import base64
+        import json
+        from remoterf_device_core.integrations.artifacts import MAX_FETCH_BYTES
+        from remoterf_device_core.integrations.wire import INTEGRATION_METHODS
+        from remoteRF_server.common.grpc import grpc_host_pb2
+        from remoteRF_server.server import dynamic_v2 as v2
+
+        self.json = json
+        self.base64 = base64
+        self.MAX_FETCH_BYTES = MAX_FETCH_BYTES
+        self.INTEGRATION_METHODS = INTEGRATION_METHODS
+        self.grpc_host_pb2 = grpc_host_pb2
+        self.v2 = v2
+        self.proxy = HostDynamicV2Proxy()
+        self.device = VirtualDevice(
+            gid=101,
+            host_id="pluto-box",
+            device_id="101",
+            label="pluto-101",
+            serial="104473b80a160019efff2c005a01be9b75",
+            kind="adalm_pluto",
+        )
+        self.forwarded = []
+        self.next_invoke_response = None
+        self.fetch_raw = bytes((i * 19) % 256 for i in range(MAX_FETCH_BYTES))
+
+        def forward(registry, *, host_id, device_id, function_name, args, timeout_sec):
+            operation = function_name.split(":", 1)[1]
+            wire = unmap_arg(args["wire"])
+            self.forwarded.append((host_id, device_id, operation, wire))
+
+            if operation == "OpenSession":
+                req = grpc_pb2.OpenSessionRequest.FromString(wire)
+                self.assertEqual(req.token, "")
+                response = grpc_pb2.OpenSessionResponse(
+                    session_id="host-pluto-session",
+                    device_handle="host-pluto-root",
+                    schema_hash="sha256:pluto-v2",
+                    capabilities_json=json.dumps({
+                        "device_type": "adalm_pluto",
+                        "application_integrations": {
+                            "contract_version": "0.1",
+                            "enabled": True,
+                            "reason": None,
+                        },
+                    }),
+                )
+            elif operation == "Invoke":
+                req = grpc_pb2.InvokeRequest.FromString(wire)
+                self.assertEqual(req.session_id, "host-pluto-session")
+                if self.next_invoke_response is not None:
+                    response = self.next_invoke_response
+                    self.next_invoke_response = None
+                else:
+                    body = json.loads(req.args[0].value.json_value)
+                    if req.method == "integration_list":
+                        payload = {"contract_version": "0.1", "generation": 1, "enabled": True, "integrations": []}
+                    elif req.method == "integration_describe":
+                        payload = {"id": body["integration_id"], "enabled": True}
+                    elif req.method == "integration_start":
+                        payload = {"operation_id": "op-1", "state": "STARTING", "released": False}
+                    elif req.method == "integration_status":
+                        payload = {"operation_id": body["operation_id"], "state": "RUNNING", "released": False}
+                    elif req.method == "integration_call":
+                        payload = {"operation_id": body["operation_id"], "action_id": "act-1", "state": "RUNNING"}
+                    elif req.method == "integration_fetch":
+                        chunk = self.fetch_raw[: body.get("limit", MAX_FETCH_BYTES)]
+                        payload = {
+                            "operation_id": body["operation_id"],
+                            "artifact": body["artifact"],
+                            "offset": body["offset"],
+                            "size": len(self.fetch_raw),
+                            "eof": True,
+                            "data": base64.b64encode(chunk).decode("ascii"),
+                        }
+                    elif req.method == "integration_stop":
+                        payload = {"operation_id": body["operation_id"], "state": "STOPPING", "released": False}
+                    else:
+                        raise AssertionError(f"unexpected method {req.method}")
+                    response = grpc_pb2.InvokeResponse(
+                        result=grpc_pb2.DynamicValue(json_value=json.dumps(payload, separators=(",", ":")))
+                    )
+            elif operation == "CloseSession":
+                response = grpc_pb2.CloseResponse(closed=True)
+            else:
+                raise AssertionError(f"unexpected operation {operation}")
+            return {"wire": map_arg(response.SerializeToString())}
+
+        @contextmanager
+        def acquire(token):
+            yield 101, self.device
+
+        self.patches = [
+            patch("remoteRF_server.server.host_dynamic_v2.acquire_device", acquire),
+            patch("remoteRF_server.server.host_dynamic_v2.resolve_gid_for_token", return_value=101),
+            patch("remoteRF_server.server.host_dynamic_v2.get_device_by_id", return_value=(self.device, "s", "h")),
+            patch(
+                "remoteRF_server.server.host_dynamic_v2.hts.get_tunnel_registry",
+                return_value=type("Registry", (), {"get_host_device_schema_hash": lambda self, *a, **k: ""})(),
+            ),
+            patch("remoteRF_server.server.host_dynamic_v2.hts.handle_host_device", side_effect=forward),
+            patch.object(v2, "host_session_proxy", self.proxy),
+        ]
+        for item in self.patches:
+            item.start()
+            self.addCleanup(item.stop)
+
+    def _open(self):
+        servicer = self.v2.DynamicControlV2Servicer()
+        opened = servicer.OpenSession(
+            grpc_pb2.OpenSessionRequest(
+                token="pluto-tok",
+                control_protocol_version="2.0",
+                streaming_protocol_version="1.0",
+            ),
+            None,
+        )
+        self.assertEqual(opened.error.code, "")
+        self.assertEqual(opened.session_id, "host-pluto-session")
+        caps = self.json.loads(opened.capabilities_json)
+        self.assertTrue(caps["application_integrations"]["enabled"])
+        return servicer, opened
+
+    def _invoke(self, servicer, opened, method, raw_json):
+        return servicer.Invoke(
+            grpc_pb2.InvokeRequest(
+                session_id=opened.session_id,
+                handle=opened.device_handle,
+                method=method,
+                overload_id="request",
+                args=[grpc_pb2.NamedValue(
+                    name="request",
+                    value=grpc_pb2.DynamicValue(json_value=raw_json),
+                )],
+            ),
+            None,
+        )
+
+    def test_lab_forwards_all_seven_integration_methods_and_validates_requests(self):
+        servicer, opened = self._open()
+        requests = {
+            "integration_list": {},
+            "integration_describe": {"integration_id": "org.example.pluto"},
+            "integration_start": {
+                "integration_id": "org.example.pluto",
+                "profile": "rx",
+                "configuration": {},
+                "request_key": "k1",
+                "generation": 1,
+            },
+            "integration_status": {"operation_id": "op-1"},
+            "integration_call": {
+                "operation_id": "op-1",
+                "action": "capture",
+                "parameters": {},
+                "request_key": "a1",
+            },
+            "integration_fetch": {
+                "operation_id": "op-1",
+                "artifact": "slot.bin",
+                "offset": 0,
+                "limit": 1024,
+            },
+            "integration_stop": {"operation_id": "op-1"},
+        }
+        self.assertEqual(set(requests), set(self.INTEGRATION_METHODS))
+        for method, body in requests.items():
+            resp = self._invoke(servicer, opened, method, self.json.dumps(body))
+            self.assertEqual(resp.error.code, "", method)
+            parsed = self.json.loads(resp.result.json_value)
+            self.assertIsInstance(parsed, dict)
+
+        # Malformed request (duplicate key / reserved key) is rejected before hitting the host tunnel.
+        before = len(self.forwarded)
+        bad = self._invoke(servicer, opened, "integration_start", '{"x":1,"x":2}')
+        self.assertEqual(bad.error.code, "RemoteRFProtocolError")
+        self.assertEqual(self.json.loads(bad.error.details_json)["integration_code"], "invalid_payload")
+        self.assertEqual(len(self.forwarded), before)
+
+    def test_lab_integration_fetch_384kib_fits_tunnel_and_enforces_reply_bounds(self):
+        servicer, opened = self._open()
+        resp = self._invoke(
+            servicer,
+            opened,
+            "integration_fetch",
+            self.json.dumps({
+                "operation_id": "op-1",
+                "artifact": "slot.bin",
+                "offset": 0,
+                "limit": self.MAX_FETCH_BYTES,
+            }),
+        )
+        self.assertEqual(resp.error.code, "")
+        parsed = self.json.loads(resp.result.json_value)
+        self.assertEqual(len(parsed["data"]), 524288)
+        self.assertEqual(self.base64.b64decode(parsed["data"]), self.fetch_raw)
+
+        # Verify serialized HostFrame easily fits the 100 MiB lab<->host tunnel and 768 KiB relay limits.
+        wire = resp.SerializeToString()
+        gresp = grpc_pb2.GenericRPCResponse()
+        gresp.results["wire"].CopyFrom(map_arg(wire))
+        frame = self.grpc_host_pb2.HostFrame(
+            rpc_response=self.grpc_host_pb2.RpcResponse(
+                req_id="req-fetch",
+                ok=True,
+                response=gresp,
+            )
+        )
+        self.assertLess(frame.ByteSize(), 768 * 1024)
+        self.assertLess(frame.ByteSize(), 100 * 1024 * 1024)
+
+        # Oversized integration_fetch reply (> 540 KiB) is rejected by the lab proxy.
+        self.next_invoke_response = grpc_pb2.InvokeResponse(
+            result=grpc_pb2.DynamicValue(json_value=self.json.dumps({"data": "A" * (541 * 1024)}))
+        )
+        too_big_fetch = self._invoke(servicer, opened, "integration_fetch", self.json.dumps({
+            "operation_id": "op-1", "artifact": "slot.bin", "offset": 0,
+        }))
+        self.assertEqual(too_big_fetch.error.code, "RemoteRFProtocolError")
+        self.assertEqual(self.json.loads(too_big_fetch.error.details_json)["integration_code"], "payload_limit")
+
+        # Non-fetch reply exceeding 64 KiB is rejected even though fetch allows 540 KiB.
+        self.next_invoke_response = grpc_pb2.InvokeResponse(
+            result=grpc_pb2.DynamicValue(json_value=self.json.dumps({"blob": "B" * (70 * 1024)}))
+        )
+        too_big_status = self._invoke(servicer, opened, "integration_status", self.json.dumps({"operation_id": "op-1"}))
+        self.assertEqual(too_big_status.error.code, "RemoteRFProtocolError")
+        self.assertEqual(self.json.loads(too_big_status.error.details_json)["integration_code"], "payload_limit")
+
+        # Host replies carrying reserved keys or mutations are rejected.
+        self.next_invoke_response = grpc_pb2.InvokeResponse(
+            result=grpc_pb2.DynamicValue(json_value='{"__remoterf_handle__":"h","__remoterf_type__":"T"}')
+        )
+        reserved = self._invoke(servicer, opened, "integration_status", self.json.dumps({"operation_id": "op-1"}))
+        self.assertEqual(reserved.error.code, "RemoteRFProtocolError")
+        self.assertEqual(self.json.loads(reserved.error.details_json)["integration_code"], "invalid_payload")
+
+        mut_resp = grpc_pb2.InvokeResponse(result=grpc_pb2.DynamicValue(json_value="{}"))
+        mut_resp.mutations.add(target="x", value=grpc_pb2.DynamicValue(json_value="1"))
+        self.next_invoke_response = mut_resp
+        mutated = self._invoke(servicer, opened, "integration_status", self.json.dumps({"operation_id": "op-1"}))
+        self.assertEqual(mutated.error.code, "RemoteRFProtocolError")
+        self.assertEqual(self.json.loads(mutated.error.details_json)["integration_code"], "invalid_payload")
+
+
 if __name__ == "__main__":
     unittest.main()

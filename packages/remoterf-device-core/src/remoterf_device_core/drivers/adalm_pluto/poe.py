@@ -20,6 +20,7 @@ adi.Pluto handle, so whatever a schema method touches powers the Pluto up and
 connects first; power_down() cuts its switch port.
 """
 
+import os
 from pathlib import Path
 import socket
 import struct
@@ -269,21 +270,42 @@ def is_poe(init):
     return str(init.get("poe", init.get("POE", ""))).strip().lower() in ("true", "yes", "1")
 
 
+def _read_poe_password(config_root=None):
+    candidates = []
+    if config_root is not None:
+        root = Path(config_root)
+        candidates.append(root / "poe_switch_password")
+        if root.name == "host":
+            candidates.append(root.parent / "poe_switch_password")
+    else:
+        override = os.environ.get("REMOTERF_CONFIG_DIR")
+        if override:
+            override_root = Path(override).expanduser()
+            candidates.append(override_root / "poe_switch_password")
+            if override_root.name == "host":
+                candidates.append(override_root.parent / "poe_switch_password")
+        remoterf_root = get_remoterf_root()
+        candidates.append(remoterf_root / "poe_switch_password")
+        candidates.append(remoterf_root / "host" / "poe_switch_password")
+    for pw_file in candidates:
+        if pw_file.exists():
+            return pw_file.read_text().strip()
+    return ""
+
+
 def make_poe_pluto(init, *, config_root=None):
     """Construct a PoePluto from an init mapping without touching the switch."""
     ip = str(init.get("ip") or "").strip()
     port = str(init.get("poe_port") or "").strip()
     if not ip or not port:
         raise ValueError("a PoE Pluto needs init.ip and init.poe_port")
-    root = Path(config_root) if config_root is not None else get_remoterf_root()
-    pw_file = root / "poe_switch_password"
     return PoePluto(
         ip=ip,
         port=port,
         serial=init.get("serial", ""),
         switch=str(init.get("poe_switch") or "192.168.88.1"),
         user=str(init.get("poe_user") or "admin"),
-        password=pw_file.read_text().strip() if pw_file.exists() else "",
+        password=_read_poe_password(config_root),
     )
 
 

@@ -179,12 +179,19 @@ def _arguments(physical_id=None, lease=None, owner_id=None, timeout=5):
 
 
 def _load_devices_yaml(config_root):
-    path = Path(config_root) / 'devices.yml'
+    root = Path(config_root)
+    path = root / 'devices.yml'
+    if not path.is_file():
+        path = root / 'devices.yaml'
     if not path.is_file():
         return {}
     try:
-        import yaml
-        data = yaml.safe_load(path.read_text(encoding='utf-8')) or {}
+        text = path.read_text(encoding='utf-8')
+        try:
+            data = json.loads(text) or {}
+        except json.JSONDecodeError:
+            import yaml
+            data = yaml.safe_load(text) or {}
     except Exception:
         raise RecoveryError() from None
     devices = data.get('devices')

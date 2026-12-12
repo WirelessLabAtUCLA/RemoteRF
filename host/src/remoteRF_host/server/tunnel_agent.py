@@ -39,6 +39,7 @@ import re
 import hashlib
 import json
 import math
+import signal
 import time
 import queue
 import grpc
@@ -154,6 +155,7 @@ except Exception:
 from .rpc_manager import rpc_manager  # type: ignore
 
 try:
+    from . import device_manager as _device_manager  # type: ignore
     from .device_manager import (  # type: ignore
         end_reservation,
         get_configured_devices,
@@ -163,6 +165,7 @@ try:
         reload_devices,
     )
 except Exception:
+    _device_manager = None
     end_reservation = None
     get_configured_devices = None
     get_device = None
@@ -583,6 +586,12 @@ class HostTunnelAgent:
             token_state = "set"
 
         try:
+            if (
+                _device_manager is not None
+                and not getattr(_device_manager, "_integrations_initialized", False)
+                and _device_manager._has_integration_state()
+            ):
+                _device_manager.initialize_integrations()
             if callable(reload_devices):
                 reload_devices()  # type: ignore[misc]
             if callable(get_configured_devices):
@@ -1519,6 +1528,10 @@ def _parse_addr(addr: str) -> Tuple[str, int]:
     return host.strip(), int(port_s.strip())
 
 
+class _TerminationRequested(BaseException):
+    """Unwind host agent startup/run on SIGTERM without being swallowed."""
+
+
 # -------------------------
 # Main
 # -------------------------
@@ -1578,15 +1591,50 @@ def main() -> None:
         component="hostrf.tunnel_agent",
     )
 
+    previous_sigterm = None
+    if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGTERM"):
+        terminating = False
+
+        def _handle_sigterm(signum, frame):
+            nonlocal terminating
+            if terminating:
+                return
+            terminating = True
+            raise _TerminationRequested()
+
+        previous_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+
     agent = HostTunnelAgent(cfg)
     try:
+        if _device_manager is not None:
+            _device_manager.initialize_integrations()
         agent.run_forever()
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, _TerminationRequested):
         status("Stopping...", component="hostrf")
         agent.stop()
     except Exception:
         exception("Fatal error in main().", component="hostrf.tunnel_agent")
         raise
+    finally:
+        def _cleanup(name: str, action) -> None:
+            try:
+                action()
+            except BaseException:
+                exception(f"Shutdown cleanup failed: {name}", component="hostrf.tunnel_agent")
+
+        _cleanup("agent", agent.stop)
+        try:
+            from .dynamic_v2 import session_manager as _v2_session_manager
+        except Exception:
+            _v2_session_manager = None
+        if _v2_session_manager is not None:
+            _cleanup("native sessions", lambda: _v2_session_manager.close_all(stop_admission=True))
+        if _device_manager is not None:
+            _cleanup("inventory devices", _device_manager.close_local_devices)
+        if _v2_session_manager is not None:
+            _cleanup("application runtime", _v2_session_manager.integrations.close)
+        if previous_sigterm is not None:
+            signal.signal(signal.SIGTERM, previous_sigterm)
 
 
 if __name__ == "__main__":

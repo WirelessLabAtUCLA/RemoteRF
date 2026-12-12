@@ -31,7 +31,10 @@ from contextlib import contextmanager, nullcontext
 from remoterf_device_core.idl.tags import blocked_tag_message, find_blocked_tag
 from remoterf_device_core.native_lifetime import Activity, submit_cleanup
 from remoterf_device_core.integrations import IntegrationError
+from remoterf_device_core.integrations.contract import freeze_device_limits
 from remoterf_device_core.integrations.wire import INTEGRATION_METHODS, decode_request, validate_arguments, validate_result
+from remoterf_device_core.drivers.adalm_pluto.lockout_keys import parse_lockouts
+from remoterf_device_core.drivers.adalm_pluto.poe import PoePluto, is_poe
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -89,6 +92,64 @@ def _root_type_id(schema_v2: Mapping[str, Any] | None) -> str:
         if schema_v2.get("device_type") == "adalm_pluto":
             return "adi.Pluto"
     return "uhd.usrp.MultiUSRP"
+
+
+def _poe_attr(dev: Any, name: str, default: Any = None) -> Any:
+    if dev is None:
+        return default
+    if isinstance(dev, PoePluto):
+        return vars(dev).get(name, default)
+    return getattr(dev, name, default)
+
+
+def _is_poe_device(dev: Any) -> bool:
+    if dev is None:
+        return False
+    if isinstance(dev, PoePluto):
+        return True
+    return callable(getattr(dev, "release_context", None)) and callable(getattr(dev, "power_down", None))
+
+
+def _is_poe_pluto_device(live_schema: Any, gid: int, context: Mapping[str, Any] | None) -> bool:
+    if _is_poe_device(getattr(live_schema, "device", None)):
+        return True
+    inv_schema = context.get("schema") if isinstance(context, Mapping) else None
+    if _is_poe_device(getattr(inv_schema, "device", None)):
+        return True
+    for schema in (live_schema, inv_schema):
+        init = getattr(schema, "_inventory", None)
+        if isinstance(init, Mapping) and is_poe(init):
+            return True
+    gate = hardware_access.gate(gid)
+    return gate.journal is not None and gate.physical_id.startswith("adalm_pluto:serial:")
+
+
+def _pluto_binding_metadata(
+    session: "DeviceSession",
+    inventory: Mapping[str, Any],
+) -> tuple[dict[str, str] | None, Mapping[str, Any] | None]:
+    inv_schema = inventory.get("schema")
+    init: Mapping[str, Any] | None = None
+    for schema in (inv_schema, session.schema):
+        candidate = getattr(schema, "_inventory", None)
+        if isinstance(candidate, Mapping) and candidate:
+            init = candidate
+            break
+    dev = getattr(session.schema, "device", None) or getattr(inv_schema, "device", None)
+    serial = str((init.get("serial") if init else None) or _poe_attr(dev, "_serial", "") or "").strip().lower()
+    ip = str((init.get("ip") if init else None) or _poe_attr(dev, "_ip", "") or "").strip()
+    selector = {"serial": serial, "uri": f"ip:{ip}"} if serial and ip else None
+    lockouts = getattr(inv_schema, "_lockouts", None)
+    if not isinstance(lockouts, Mapping):
+        lockouts = getattr(session.schema, "_lockouts", None)
+    if not isinstance(lockouts, Mapping) and init is not None:
+        try:
+            lockouts = parse_lockouts(init)
+        except ValueError:
+            lockouts = None
+    return selector, freeze_device_limits(lockouts) if isinstance(lockouts, Mapping) else None
+
+
 _MAX_SAMPLE_PAYLOAD_BYTES = 4 * 1024 * 1024
 _MAX_SESSIONS = 64
 _MAX_HANDLES_PER_SESSION = 64
@@ -641,15 +702,169 @@ class SessionManager:
         self._epochs = {}
         self._stopping = False
         self._cleanup_failures = 0
+        from remoterf_device_core.integrations.controller import Controller
+        self.integrations = Controller()
 
     def _next_generation(self) -> int:
         with self._lock:
             self._generation += 1
             return self._generation
 
-    def integration_binding(self, *args, **kwargs):
-        from remoterf_device_core.integrations import IntegrationError
-        raise IntegrationError("unsupported", "host-attached application integrations are not supported")
+    @staticmethod
+    def integration_gate(gid):
+        return hardware_access.gate(gid)
+
+    def _is_configured_host_pluto(self, gid: int) -> bool:
+        if self.integrations.unavailable == "invalid_configuration":
+            return True
+        entry = self.integrations.config.devices.get(int(gid))
+        if not isinstance(entry, Mapping):
+            return False
+        dtype = entry.get("device_type")
+        if dtype is None:
+            physical = str(entry.get("physical_id") or "")
+            dtype = "adalm_pluto" if physical.startswith("adalm_pluto:") else "usrp"
+        return dtype == "adalm_pluto"
+
+    def integration_binding(self, session_id, *, work_dir=None, resources_released=None):
+        """Internal binding for configured, durably fenced host-attached PoE Plutos.
+
+        The host deployment must install a canonical physical gate shared by
+        every alias before this can succeed. Resource verification comes from
+        trusted supervision, never the client.
+        """
+        from remoterf_device_core.integrations.runtime import Binding
+
+        session = self.get(session_id)
+        inventory = get_local_device_context(session.gid)
+        gate = hardware_access.gate(session.gid)
+        dtype = inventory["dtype"] if inventory else None
+        if not inventory or dtype != "adalm_pluto" or gate.journal is None:
+            raise IntegrationError("unsupported", "host-attached application integrations are not supported for this device")
+        if not _is_poe_pluto_device(session.schema, session.gid, inventory):
+            raise IntegrationError("unsupported_device", "integrations require a configured PoE ADALM-Pluto")
+        if work_dir is None or resources_released is None:
+            raise IntegrationError("invalid_request", "work_dir and resources_released are required")
+        root = self.get_handle(session, session.root_handle)
+        generation = root.generation
+        handoff_device: list[Any] = [None]
+        needs_safe_park = [False]
+        pluto_selector, pluto_limits = _pluto_binding_metadata(session, inventory)
+
+        def authority():
+            if session.closed or not token_matches_device(session.token, session.gid):
+                return False
+            if session.epoch is not None:
+                cur_context = get_local_device_context(session.gid)
+                if (
+                    cur_context is None
+                    or cur_context.get("epoch") != session.epoch
+                    or cur_context.get("reservation_tag") != session.reservation_tag
+                ):
+                    return False
+            return True
+
+        def claim(acquire):
+            aliases = set(hardware_access.aliases(gate))
+            schemas = [context["schema"] for gid in aliases
+                       if (context := get_local_device_context(gid)) is not None]
+            # Never wait behind a long root call on the startup/RPC thread.
+            if not session.control_lock.acquire(blocking=False):
+                raise IntegrationError("device_busy", "native control is active")
+            try:
+                with session.lifecycle_lock:
+                    if not authority():
+                        raise IntegrationError("expired", "reservation authority ended")
+                    if root.generation != generation:
+                        raise IntegrationError("stale_owner", "native ownership generation has changed")
+                    if session.cleanup_error:
+                        raise IntegrationError("recovery_required", "a native resource failed cleanup")
+                    if (session.closing_handles or len(session.handles) != 1
+                            or not session.activity.idle() or root.value is None):
+                        raise IntegrationError("device_busy", "close all native child handles before handoff")
+                    with self._lock, gate.transition():
+                        others = list(self._sessions.values()) + list(self._closing_sessions.values())
+                        if (any(other is not session and other.gid in aliases for other in others)
+                                or self._opening_gids.intersection(aliases)
+                                or any(getattr(schema, "device", None) is not None for schema in schemas)):
+                            raise IntegrationError("device_busy", "another physical alias still owns native resources")
+                        return acquire()
+            finally:
+                session.control_lock.release()
+
+        def release_native():
+            with session.control_lock:
+                dev = session.schema.device
+                root.value = None  # a root handle must not pin the old native radio
+                was_standby = isinstance(dev, PoePluto) and dev.power_state == "standby"
+                if dev is not None:
+                    handoff_device[0] = dev
+                    if was_standby and authority():
+                        dev.power_up()
+                        was_standby = False
+                    release_ctx = getattr(dev, "release_context", None)
+                    if callable(release_ctx):
+                        release_ctx()
+                    else:
+                        session.schema.close_native_device()
+                session.schema.device = None
+                clear_freq = getattr(session.schema, "clear_active_frequencies", None)
+                if callable(clear_freq):
+                    clear_freq()
+                if not (was_standby and not authority()):
+                    needs_safe_park[0] = True
+
+        def native_released():
+            if root.value is not None or session.schema.device is not None:
+                return False
+            if handoff_device[0] is not None:
+                if _poe_attr(handoff_device[0], "_pluto", None) is not None:
+                    return False
+            return True
+
+        def _safe_park_pluto():
+            if not needs_safe_park[0]:
+                return
+            dev = handoff_device[0]
+            if dev is None:
+                raise IntegrationError("recovery_required", "PoE Pluto handle is unavailable for power-off safe-park")
+            try:
+                dev.power_down()
+            except Exception as exc:
+                raise IntegrationError("recovery_required", "PoE Pluto power-off failed; radio TX state is unknown") from exc
+            if bool(_poe_attr(dev, "_power_off_failed", False)):
+                raise IntegrationError("recovery_required", "PoE Pluto reported power-off failure; radio TX state is unknown")
+            needs_safe_park[0] = False
+
+        def restore_native():
+            with session.control_lock:
+                _safe_park_pluto()
+                live_ctx = get_local_device_context(session.gid)
+                inv_schema = (live_ctx or inventory).get("schema", inventory["schema"])
+                live = inv_schema.create_session_schema()
+                try:
+                    self._inherit_freq_limits(inv_schema, live, live_ctx)
+                    metadata = live.build_session_metadata_v2()
+                    with session.lifecycle_lock:
+                        if not authority():
+                            raise IntegrationError("expired", "reservation ended during native reacquisition")
+                        metadata["remote_resource_limits"] = session.capabilities.get("remote_resource_limits", {})
+                        metadata["application_integrations"] = self.integrations.capabilities()
+                        session.schema = live
+                        session.capabilities = metadata
+                        root.value = live.device
+                        root.generation = self._next_generation()
+                except BaseException:
+                    live.close_native_device()
+                    raise
+
+        return Binding(
+            gate, str(session.gid), dtype, session.session_id, generation,
+            work_dir, authority, release_native, native_released, restore_native,
+            resources_released, claim, selector=pluto_selector,
+            device_limits=pluto_limits,
+            park_native=_safe_park_pluto,
+        )
 
     def cleanup_pending(self, gid):
         with self._lock:
@@ -783,7 +998,11 @@ class SessionManager:
                     raise RemoteRFReservationError("previous native cleanup is still in progress")
             if getattr(inventory_schema, "device", None) is not None:
                 try:
-                    inventory_schema.close_native_device()
+                    release_ctx = getattr(inventory_schema, "release_native_context", None)
+                    if callable(release_ctx):
+                        release_ctx()
+                    else:
+                        inventory_schema.close_native_device()
                 except Exception:
                     pass
             live_schema = create()
@@ -812,7 +1031,19 @@ class SessionManager:
                     self._opening_gids.discard(gid)
             raise
 
-        capabilities["application_integrations"] = {"contract_version": "0.1", "enabled": False, "reason": "unsupported_host"}
+        if (
+            context.get("dtype") == "adalm_pluto"
+            and _root_type_id(schema_v2) == "adi.Pluto"
+            and self._is_configured_host_pluto(gid)
+            and _is_poe_pluto_device(live_schema, gid, context)
+        ):
+            capabilities["application_integrations"] = self.integrations.capabilities()
+        else:
+            capabilities["application_integrations"] = {
+                "contract_version": "0.1",
+                "enabled": False,
+                "reason": "unsupported_host",
+            }
         session_id = _opaque_id("sess")
         root_handle = _opaque_id("dev")
         session = DeviceSession(
@@ -1136,6 +1367,18 @@ class SessionManager:
                 raise RemoteRFPolicyError(
                     "live device schema did not retain configured frequency limits"
                 )
+        inv_lockouts = getattr(inventory_schema, "_lockouts", None)
+        if isinstance(inv_lockouts, Mapping):
+            configure = getattr(live_schema, "configure_lockouts", None)
+            if not callable(configure):
+                raise RemoteRFPolicyError(
+                    "live device schema cannot enforce configured device lockouts"
+                )
+            configure(dict(inv_lockouts))
+            if getattr(live_schema, "_lockouts", None) != inv_lockouts:
+                raise RemoteRFPolicyError(
+                    "live device schema did not retain configured device lockouts"
+                )
         if hasattr(live_schema, "lockout_bypass"):
             live_schema.lockout_bypass = bool(
                 context.get("lockout_bypass", False) if context is not None else False
@@ -1304,6 +1547,13 @@ class SessionManager:
                 entry.stop_event.set()
                 entry.rx_prefetch_stop.set()
 
+        try:
+            self.integrations.session_closed(session_id)
+        except Exception:
+            # The independent runtime authority watcher still cancels closed
+            # sessions; a notification failure cannot skip native cleanup.
+            session.cleanup_error = True
+
         def ready():
             with session.lifecycle_lock:
                 return (session.activity.idle() and not session.closing_handles
@@ -1368,6 +1618,8 @@ class SessionManager:
         with self._lock:
             self._stopping = self._stopping or stop_admission
             session_ids = list(self._sessions)
+        if stop_admission:
+            self.integrations.shutdown()
         for session_id in session_ids:
             try:
                 self.close(session_id, wait=False)
@@ -1428,7 +1680,19 @@ class SessionManager:
                            for item in session.schema_v2['methods']):
                     raise IntegrationError("unsupported", "generic integration API is not declared by this driver")
                 self._check_blocked_tags(session, entry.type_id, method_name)
-                raise IntegrationError("unsupported_host", "application integrations are not supported on host radios")
+                context = get_local_device_context(session.gid)
+                dtype = context.get("dtype") if context else None
+                if (
+                    not context
+                    or dtype != "adalm_pluto"
+                    or entry.type_id != "adi.Pluto"
+                    or not self._is_configured_host_pluto(session.gid)
+                    or not _is_poe_pluto_device(session.schema, session.gid, context)
+                ):
+                    raise IntegrationError("unsupported_host", "application integrations are not supported on host radios")
+                # Application control must remain reachable while the native
+                # gate is owned. Never interpret these arguments/results as native helpers.
+                return validate_result(self.integrations.dispatch(self, session, method_name, request), method_name), []
             except IntegrationError as exc:
                 raise RemoteRFProtocolError(str(exc), details={"integration_code": exc.code}, method=method_name) from None
         session = self.get(session_id)
