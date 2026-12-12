@@ -462,7 +462,7 @@ def _setup_radio_and_fastlock(
     *,
     sample_rate: int,
     rx_gain_db: float,
-    slot_samples: int,
+    rx_buffer_size: int,
     channels: list[int],
     clock,
     check_stop,
@@ -486,7 +486,7 @@ def _setup_radio_and_fastlock(
     radio.rx_hardwaregain_chan0 = float(rx_gain_db)
     if _has_attr(radio, "rx_enabled_channels"):
         radio.rx_enabled_channels = [0]
-    radio.rx_buffer_size = int(slot_samples)
+    radio.rx_buffer_size = int(rx_buffer_size)
 
     rxadc = getattr(radio, "_rxadc", None)
     if rxadc is not None and hasattr(rxadc, "set_kernel_buffers_count"):
@@ -728,6 +728,9 @@ def run_closed_loop(
 
     sample_rate = cfg["sample_rate"]
     slot_samples = cfg["slot_samples"]
+    rx_samples = cfg["rx_samples"]
+    tx_offset_us = cfg["tx_offset_us"]
+    tx_offset_s = float(tx_offset_us) / 1_000_000.0
     slot_period_us = cfg["slot_period_us"]
     channels = list(cfg["channels"])
     tx_gain_db = cfg["tx_gain_db"]
@@ -792,9 +795,17 @@ def run_closed_loop(
         except OSError:
             pass
 
-    def _send_end(reason_name: str, slots_done: int) -> None:
+    def _send_end(reason_name: str, slots_done: int, late_count: int = 0) -> None:
         code = control.END_REASON_CODES.get(reason_name, control.END_ERROR)
-        pkt = control.encode_end(key, run_nonce, control.End(end_reason=code, slots=slots_done))
+        pkt = control.encode_end(
+            key,
+            run_nonce,
+            control.End(
+                end_reason=code,
+                slots=slots_done,
+                late_decisions=min(max(0, int(late_count)), 0xFFFFFFFF),
+            ),
+        )
         for _ in range(END_REPEAT_COUNT):
             _send_udp(pkt)
 
@@ -815,6 +826,7 @@ def run_closed_loop(
     listen_count = 0
     idle_count = 0
     decision_missed = 0
+    late_decisions = 0
     duty_blocked = 0
     invalid_decisions = 0
     rx_ok_count = 0
@@ -829,7 +841,7 @@ def run_closed_loop(
     pending_decisions: dict[int, tuple[control.Decision, float]] = {}
 
     def _drain_socket(min_slot: int) -> None:
-        nonlocal last_valid_rx_s, bad_datagrams
+        nonlocal last_valid_rx_s, bad_datagrams, late_decisions
         for _ in range(MAX_DRAIN_PER_CALL):
             try:
                 pkt, addr = sock.recvfrom(control.MAX_DATAGRAM_BYTES + 1)
@@ -855,6 +867,8 @@ def run_closed_loop(
             if msg_type == control.MSG_DECISION:
                 if min_slot <= msg.for_slot <= min_slot + MAX_DECISION_LEAD_SLOTS:
                     pending_decisions[msg.for_slot] = (msg, rx_now)
+                elif msg.for_slot < min_slot and (min_slot - msg.for_slot) <= MAX_DECISION_LEAD_SLOTS:
+                    late_decisions += 1
 
     def _heartbeat_stale(now: float) -> bool:
         return last_valid_rx_s is None or (now - last_valid_rx_s) > heartbeat_s
@@ -885,7 +899,7 @@ def run_closed_loop(
                     radio,
                     sample_rate=sample_rate,
                     rx_gain_db=rx_gain_db,
-                    slot_samples=slot_samples,
+                    rx_buffer_size=rx_samples,
                     channels=channels,
                     clock=clock,
                     check_stop=_check_stop_and_deadline,
@@ -1098,10 +1112,20 @@ def run_closed_loop(
                                 tx_buf = np.zeros(slot_samples, dtype=np.complex64)
                                 tx_buf[: iq.size] = (iq * scale).astype(np.complex64)
 
-                                _drain_socket(s + 1)
-                                _check_stop_and_deadline()
-                                if _heartbeat_stale(clock()):
-                                    _mute_now()
+                                lost_before_tx = False
+                                if tx_offset_s > 0.0:
+                                    _, lost_before_tx = _wait_for_target_monotone(
+                                        scheduled_s + tx_offset_s,
+                                        check_heartbeat=True,
+                                        min_slot=s + 1,
+                                    )
+                                if not lost_before_tx:
+                                    _drain_socket(s + 1)
+                                    _check_stop_and_deadline()
+                                    if _heartbeat_stale(clock()):
+                                        _mute_now()
+                                        lost_before_tx = True
+                                if lost_before_tx:
                                     chosen_act = control.ACT_IDLE
                                     chosen_reason = control.REASON_HEARTBEAT_STALE
                                     chosen_ch = None
@@ -1197,24 +1221,24 @@ def run_closed_loop(
                 try:
                     quiet_radio(radio)
                 finally:
-                    _send_end("stopped", slot_idx)
+                    _send_end("stopped", slot_idx, late_decisions)
                 raise
             except _WorkerTerminated:
                 try:
                     quiet_radio(radio)
                 finally:
-                    _send_end("stopped", slot_idx)
+                    _send_end("stopped", slot_idx, late_decisions)
                 raise
             except BaseException as exc:
                 reason = "deadline" if isinstance(exc, RuntimeError) and "time budget" in str(exc) else "error"
                 try:
                     quiet_radio(radio)
                 finally:
-                    _send_end(reason, slot_idx)
+                    _send_end(reason, slot_idx, late_decisions)
                 raise
             else:
                 quiet_radio(radio)
-                _send_end(end_reason or "completed", slot_idx)
+                _send_end(end_reason or "completed", slot_idx, late_decisions)
         finally:
             sock.close()
             if owned:
@@ -1244,6 +1268,7 @@ def run_closed_loop(
         "listen": listen_count,
         "idle": idle_count,
         "decision_missed": decision_missed,
+        "late_decisions": late_decisions,
         "duty_blocked": duty_blocked,
         "invalid_decisions": invalid_decisions,
         "rx_ok": rx_ok_count,
@@ -1403,7 +1428,7 @@ def run_plan(
                     radio,
                     sample_rate=sample_rate,
                     rx_gain_db=rx_gain_db,
-                    slot_samples=slot_samples,
+                    rx_buffer_size=slot_samples,
                     channels=channels,
                     clock=clock,
                     check_stop=_check_stop_and_deadline,

@@ -53,6 +53,8 @@ DEFAULT_SAMPLE_RATE_HZ = 2_000_000
 MIN_SLOT_SAMPLES = 512
 MAX_SLOT_SAMPLES = 65536
 DEFAULT_SLOT_SAMPLES = 4096
+MIN_RX_SAMPLES = 256
+MAX_RX_SAMPLES = 65536
 
 MAX_CHANNELS = 8
 MAX_WAVEFORMS = 4
@@ -120,6 +122,8 @@ ALLOWED_CONFIG_KEYS = frozenset({
 ALLOWED_CLOSED_LOOP_KEYS = frozenset({
     "sample_rate",
     "slot_samples",
+    "rx_samples",
+    "tx_offset_us",
     "slot_period_us",
     "channels",
     "tx_gain_db",
@@ -651,10 +655,12 @@ def validate_configuration(
         )
 
     min_period_int_us = (slot_samples * 1_000_000 + sr_hz - 1) // sr_hz
-    if "slot_period_us" not in configuration:
+    has_slot_period = "slot_period_us" in configuration
+    raw_period = configuration.get("slot_period_us")
+    if not has_slot_period:
         slot_period_us: int | float = min_period_int_us
+        period = float(min_period_int_us)
     else:
-        raw_period = configuration["slot_period_us"]
         period = _finite_number(raw_period, "slot_period_us")
         if period <= 0:
             raise ValueError("slot_period_us must be positive")
@@ -799,6 +805,57 @@ def validate_configuration(
             "detect": detect,
         }
     else:
+        rx_samples = _exact_int(configuration.get("rx_samples", slot_samples), "rx_samples")
+        if not MIN_RX_SAMPLES <= rx_samples <= MAX_RX_SAMPLES:
+            raise ValueError(f"rx_samples must be between {MIN_RX_SAMPLES} and {MAX_RX_SAMPLES}")
+
+        raw_tx_offset = configuration.get("tx_offset_us", 0)
+        tx_off = _finite_number(raw_tx_offset, "tx_offset_us")
+        if tx_off < 0.0:
+            raise ValueError("tx_offset_us must be non-negative")
+        if tx_off > 0xFFFFFFFF:
+            raise ValueError("tx_offset_us exceeds protocol u32 limit")
+        tx_offset_us: int | float = int(tx_off) if tx_off.is_integer() else tx_off
+
+        if not has_slot_period:
+            min_rx_us = (rx_samples * 1_000_000 + sr_hz - 1) // sr_hz
+            while min_rx_us * sr < rx_samples * 1_000_000 or min_rx_us * sr_hz < rx_samples * 1_000_000:
+                min_rx_us += 1
+            if type(tx_offset_us) is int:
+                min_tx_us = tx_offset_us + min_period_int_us
+            else:
+                min_tx_us = math.ceil(tx_off + (slot_samples * 1_000_000.0) / min(sr, float(sr_hz)))
+            while (
+                (min_tx_us - tx_off) * sr < slot_samples * 1_000_000
+                or (min_tx_us - tx_off) * sr_hz < slot_samples * 1_000_000
+            ):
+                min_tx_us += 1
+            slot_period_us = max(slot_period_us, min_rx_us, min_tx_us)
+        else:
+            if type(raw_period) is int and type(raw_sr) is int:
+                rx_too_short = raw_period * raw_sr < rx_samples * 1_000_000
+            else:
+                rx_too_short = (
+                    period * sr < rx_samples * 1_000_000
+                    or period * sr_hz < rx_samples * 1_000_000
+                )
+            if rx_too_short:
+                raise ValueError("slot_period_us must be >= rx_samples / sample_rate in microseconds")
+
+            if type(raw_period) is int and type(raw_sr) is int and type(raw_tx_offset) is int:
+                tx_too_short = (raw_period - raw_tx_offset) * raw_sr < slot_samples * 1_000_000
+            else:
+                rem = period - tx_off
+                tx_too_short = (
+                    rem < 0.0
+                    or rem * sr < slot_samples * 1_000_000
+                    or rem * sr_hz < slot_samples * 1_000_000
+                )
+            if tx_too_short:
+                raise ValueError(
+                    "slot_period_us must be >= tx_offset_us + slot_samples / sample_rate in microseconds"
+                )
+
         sps = _exact_int(configuration.get("sps", DEFAULT_SPS), "sps")
         if not MIN_SPS <= sps <= MAX_SPS:
             raise ValueError(f"sps must be between {MIN_SPS} and {MAX_SPS}")
@@ -871,6 +928,8 @@ def validate_configuration(
         normalized = {
             "sample_rate": sr_hz,
             "slot_samples": slot_samples,
+            "rx_samples": rx_samples,
+            "tx_offset_us": tx_offset_us,
             "slot_period_us": slot_period_us,
             "channels": norm_channels,
             "tx_gain_db": tx_gain_db,

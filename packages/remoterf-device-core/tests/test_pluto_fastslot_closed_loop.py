@@ -1,4 +1,4 @@
-"""Closed-loop UDP sidecar tests with a real 127.0.0.1 controller thread and fake PHY/Pluto."""
+"""Closed-loop UDP sidecar tests with a real 127.0.0.1 controller thread (fake and real PHY)."""
 from __future__ import annotations
 
 import base64
@@ -17,7 +17,7 @@ import numpy as np
 import pytest
 
 from remoterf_device_core.adapters import pluto_fastslot
-from remoterf_device_core.adapters.pluto_fastslot import control, worker
+from remoterf_device_core.adapters.pluto_fastslot import control, phy, worker
 from remoterf_device_core.adapters.pluto_fastslot.validator import (
     CLOSED_LOOP_PROFILE,
     MAX_IQ_AMPLITUDE,
@@ -139,9 +139,13 @@ def _cl_job(
     max_slots: int = 12,
     slot_period_us: int = 10_000,
     slot_samples: int = 4096,
+    rx_samples: int | None = None,
+    tx_offset_us: int | float | None = None,
+    sps: int = 4,
     channels: list[int] | None = None,
     power_levels_db: list[float] | None = None,
     heartbeat_ms: int = 250,
+    heartbeat_max_ms: int = 1000,
     default_action: str = "listen",
     tx_duty_max_per_100: int | None = None,
     operator_duty: int = 50,
@@ -154,7 +158,7 @@ def _cl_job(
     opts = serialize_adapter_options({
         "tx_duty_max_per_100": operator_duty,
         "closed_loop_peers": ["127.0.0.0/8"] if peers is None else peers,
-        "closed_loop_heartbeat_max_ms": 1000,
+        "closed_loop_heartbeat_max_ms": heartbeat_max_ms,
     })
     raw_cfg = {
         "sample_rate": 2_000_000,
@@ -163,13 +167,17 @@ def _cl_job(
         "channels": [915_000_000, 920_000_000] if channels is None else channels,
         "tx_gain_db": -15.0,
         "rx_gain_db": 25.0,
-        "sps": 4,
+        "sps": sps,
         "power_levels_db": [0.0, -6.0] if power_levels_db is None else power_levels_db,
         "max_slots": max_slots,
         "controller": {"host": host, "port": port, "key_b64": key_b64},
         "heartbeat_ms": heartbeat_ms,
         "default_action": default_action,
     }
+    if rx_samples is not None:
+        raw_cfg["rx_samples"] = rx_samples
+    if tx_offset_us is not None:
+        raw_cfg["tx_offset_us"] = tx_offset_us
     if tx_duty_max_per_100 is not None:
         raw_cfg["tx_duty_max_per_100"] = tx_duty_max_per_100
     if start_at_unix_ms is not None:
@@ -759,6 +767,7 @@ def test_closed_loop_runtime_end_to_end_ownership_and_peer_refusals(tmp_path, mo
         assert act["result"]["ok"] is True
         assert act["result"]["end_reason"] == "completed"
         assert act["result"]["slots"] == 2
+        assert act["result"]["late_decisions"] == 0
         assert act["result"]["artifacts"] == ["run-0001.csv"]
 
         chunk = rt_ok.fetch(binding, op_id, "run-0001.csv", 0)
@@ -869,3 +878,621 @@ def test_closed_loop_rx_only_radio_and_all_exit_paths_quiet_gain_first(tmp_path,
             assert not list((tmp_path / f"err_{mode}").iterdir())
         finally:
             ctrl_e.stop()
+
+
+class ChannelLoopbackPluto(FakePluto):
+    """FakePluto whose rx() loops back the last TX burst through a noisy, CFO-shifted, delayed channel."""
+
+    def __init__(
+        self,
+        *,
+        sps: int = 4,
+        snr_occ_db: float = 24.0,
+        seed: int = 20261212,
+        cfo_range_hz: tuple[float, float] = (2500.0, 5500.0),
+        scale_range: tuple[float, float] = (0.05, 0.12),
+        **kwargs,
+    ):
+        super().__init__(**kwargs)
+        self._sps = sps
+        self._snr_occ_db = snr_occ_db
+        self._rng = np.random.default_rng(seed)
+        self._cfo_range_hz = cfo_range_hz
+        self._scale_range = scale_range
+        self._last_tx: np.ndarray | None = None
+        self.channel_records: list[dict] = []
+
+    def tx(self, samples):
+        super().tx(samples)
+        self._last_tx = np.asarray(samples, dtype=np.complex128).ravel().copy()
+
+    def rx(self):
+        n_rx = int(self._rx_buffer_size)
+        if self._last_tx is None:
+            noise = (self._rng.standard_normal(n_rx) + 1j * self._rng.standard_normal(n_rx)) * 2.0
+            self.rx_calls.append({"len": n_rx})
+            self.events.append(("rx", n_rx))
+            return noise
+
+        burst = self._last_tx
+        nz_idx = np.flatnonzero(np.abs(burst) > 0.0)
+        active_len = int(nz_idx[-1]) + 1 if nz_idx.size else burst.size
+        active = burst[:active_len]
+
+        max_delay = max(0, n_rx - active_len)
+        delay = int(self._rng.integers(0, max_delay + 1)) if max_delay > 0 else 0
+        scale = float(self._rng.uniform(*self._scale_range))
+        sign = -1.0 if len(self.channel_records) % 2 else 1.0
+        cfo_hz = sign * float(self._rng.uniform(*self._cfo_range_hz))
+        phase = float(self._rng.uniform(0.0, 2.0 * math.pi))
+
+        buf = np.zeros(n_rx, dtype=np.complex128)
+        end = min(n_rx, delay + active_len)
+        buf[delay:end] = active[: end - delay]
+
+        t = np.arange(n_rx, dtype=np.float64) / float(self._sample_rate)
+        rx_sig = buf * scale * np.exp(1j * (2.0 * math.pi * cfo_hz * t + phase))
+
+        p_sig = float(np.mean(active.real * active.real + active.imag * active.imag)) if active.size else 1.0
+        snr_lin = 10.0 ** (self._snr_occ_db / 10.0)
+        sigma2 = p_sig * self._sps / ((1.0 + phy.RRC_BETA) * snr_lin)
+        noise_std = scale * math.sqrt(sigma2 * 0.5)
+        rx_sig += (self._rng.standard_normal(n_rx) + 1j * self._rng.standard_normal(n_rx)) * noise_std
+
+        self.channel_records.append({
+            "delay": delay,
+            "active_len": active_len,
+            "rx_len": n_rx,
+            "scale": scale,
+            "cfo_hz": cfo_hz,
+        })
+        self.rx_calls.append({"len": n_rx})
+        self.events.append(("rx", n_rx))
+        return rx_sig
+
+
+def test_closed_loop_real_phy_end_to_end_all_mcs_with_channel_impairments(tmp_path):
+    """End-to-end closed_loop test using the REAL phy.py over real 127.0.0.1 UDP for every MCS."""
+    key, key_b64 = _key_pair()
+    sps = 4
+    slot_samples = 2048
+    rx_samples = 4096
+    tx_offset_us = 1000
+
+    frames = [
+        (phy.MCS_BPSK, 0, 11, 1, 1001, b"bpsk-real-phy-frame-\x00\xff-0123456789"),
+        (phy.MCS_QPSK, 1, 22, 2, 2002, b"qpsk-real-phy-payload-" + bytes(range(32))),
+        (phy.MCS_16QAM, 0, 33, 3, 65500, b"qam16-real-phy-" + bytes(range(96))),
+    ]
+    for mcs, _pwr, _lid, _kind, _seq, payload in frames:
+        assert phy.frame_samples(len(payload), mcs, sps) <= slot_samples
+
+    sent = [False]
+
+    def on_hello(ctrl: RealUdpController, nonce: bytes, hello: control.Hello):
+        if sent[0]:
+            return
+        sent[0] = True
+        # For slot_samples=2048, sps=4: 16-QAM fits up to 195 bytes (frame_samples(195, 2, 4) == 2048).
+        assert hello.max_payload == 195
+        for idx, (mcs, pwr_idx, link_id, kind, seq, payload) in enumerate(frames):
+            tx_slot = idx * 2
+            rx_slot = idx * 2 + 1
+            ch = idx % 2
+            ctrl.send(
+                control.encode_decision(
+                    key,
+                    nonce,
+                    control.Decision(
+                        for_slot=tx_slot,
+                        act=control.ACT_TX,
+                        ch=ch,
+                        mcs=mcs,
+                        pwr_idx=pwr_idx,
+                        link_id=link_id,
+                        kind=kind,
+                        seq=seq,
+                        payload=payload,
+                    ),
+                )
+            )
+            ctrl.send(
+                control.encode_decision(
+                    key,
+                    nonce,
+                    control.Decision(for_slot=rx_slot, act=control.ACT_LISTEN, ch=ch),
+                )
+            )
+
+    def on_obs(ctrl: RealUdpController, nonce: bytes, _obs: control.Obs):
+        ctrl.send(control.encode_keepalive(key, nonce))
+
+    ctrl = RealUdpController(key, on_hello=on_hello, on_obs=on_obs)
+    ctrl.start()
+    try:
+        radio = ChannelLoopbackPluto(fastlock=True, sps=sps, snr_occ_db=24.0, seed=20261212)
+        job = _cl_job(
+            port=ctrl.port,
+            key_b64=key_b64,
+            max_slots=len(frames) * 2,
+            slot_samples=slot_samples,
+            rx_samples=rx_samples,
+            tx_offset_us=tx_offset_us,
+            slot_period_us=8000,
+            sps=sps,
+            heartbeat_ms=500,
+            operator_duty=100,
+        )
+        summary = worker.run_plan(job, radio=radio, artifacts_dir=tmp_path / "artifacts")
+    finally:
+        ctrl.stop()
+
+    assert summary["ok"] is True
+    assert summary["end_reason"] == "completed"
+    assert summary["slots"] == len(frames) * 2
+    assert summary["tx"] == len(frames)
+    assert summary["listen"] == len(frames)
+    assert summary["rx_ok"] == len(frames)
+    assert summary["invalid_decisions"] == 0
+    assert summary["decision_missed"] == 0
+    assert summary["late_decisions"] == 0
+    assert radio.rx_buffer_size == rx_samples
+    assert all(c["len"] == slot_samples for c in radio.tx_calls)
+    assert all(c["len"] == rx_samples for c in radio.rx_calls)
+    assert len(radio.channel_records) == len(frames)
+    assert all(abs(r["cfo_hz"]) >= 2500.0 and r["delay"] > 0 for r in radio.channel_records)
+
+    obs_by_slot = {o.slot: o for o in ctrl.obs}
+    assert len(obs_by_slot) == len(frames) * 2
+    for idx, (mcs, _pwr, link_id, kind, seq, payload) in enumerate(frames):
+        obs = obs_by_slot[idx * 2 + 1]
+        assert obs.action == control.ACT_LISTEN
+        assert obs.reason == control.REASON_OK
+        assert obs.rx_ok is True
+        assert obs.link_id == link_id
+        assert obs.kind == kind
+        assert obs.seq == seq
+        assert obs.mcs == mcs
+        assert obs.payload == payload
+        assert math.isfinite(obs.snr_db) and obs.snr_db > 10.0
+
+    assert ctrl.ends and ctrl.ends[0].end_reason == control.END_COMPLETED
+    assert ctrl.ends[0].slots == len(frames) * 2
+    assert ctrl.ends[0].late_decisions == 0
+
+
+def test_closed_loop_real_phy_oversized_frame_refused_as_invalid_decision(tmp_path):
+    """Real phy.py frame_samples boundary: frames that do not fit slot_samples are refused."""
+    key, key_b64 = _key_pair()
+    sps = 4
+    slot_samples = 1024
+    rx_samples = 2048
+
+    # Exact boundaries for slot_samples=1024, sps=4:
+    # BPSK max_fit=15 (1016 <= 1024, 16 -> 1048 > 1024)
+    # QPSK max_fit=32 (1016 <= 1024, 33 -> 1032 > 1024)
+    # 16QAM max_fit=67 (1024 == 1024, 68 -> 1032 > 1024)
+    oversized = [
+        (phy.MCS_BPSK, 16),
+        (phy.MCS_QPSK, 33),
+        (phy.MCS_16QAM, 68),
+    ]
+    for mcs, plen in oversized:
+        assert phy.frame_samples(plen - 1, mcs, sps) <= slot_samples
+        assert phy.frame_samples(plen, mcs, sps) > slot_samples
+
+    exact_fit_payload = bytes(range(67))
+    assert phy.frame_samples(len(exact_fit_payload), phy.MCS_16QAM, sps) == slot_samples
+
+    sent = [False]
+
+    def on_hello(ctrl: RealUdpController, nonce: bytes, hello: control.Hello):
+        if sent[0]:
+            return
+        sent[0] = True
+        assert hello.max_payload == 67
+        # Slots 0..2: oversized for each MCS -> refused as invalid_decision.
+        for s, (mcs, plen) in enumerate(oversized):
+            ctrl.send(
+                control.encode_decision(
+                    key,
+                    nonce,
+                    control.Decision(
+                        for_slot=s,
+                        act=control.ACT_TX,
+                        ch=0,
+                        mcs=mcs,
+                        pwr_idx=0,
+                        link_id=9,
+                        kind=1,
+                        seq=s,
+                        payload=b"Z" * plen,
+                    ),
+                )
+            )
+        # Slot 3: exact-fit 16-QAM (67 B == 1024 samples) -> accepted and transmitted.
+        ctrl.send(
+            control.encode_decision(
+                key,
+                nonce,
+                control.Decision(
+                    for_slot=3,
+                    act=control.ACT_TX,
+                    ch=0,
+                    mcs=phy.MCS_16QAM,
+                    pwr_idx=0,
+                    link_id=9,
+                    kind=4,
+                    seq=99,
+                    payload=exact_fit_payload,
+                ),
+            )
+        )
+        # Slot 4: LISTEN -> demodulates the exact-fit 16-QAM frame.
+        ctrl.send(control.encode_decision(key, nonce, control.Decision(for_slot=4, act=control.ACT_LISTEN, ch=0)))
+
+    def on_obs(ctrl: RealUdpController, nonce: bytes, _obs: control.Obs):
+        ctrl.send(control.encode_keepalive(key, nonce))
+
+    ctrl = RealUdpController(key, on_hello=on_hello, on_obs=on_obs)
+    ctrl.start()
+    try:
+        radio = ChannelLoopbackPluto(fastlock=True, sps=sps, snr_occ_db=25.0, seed=20261213)
+        job = _cl_job(
+            port=ctrl.port,
+            key_b64=key_b64,
+            max_slots=5,
+            slot_samples=slot_samples,
+            rx_samples=rx_samples,
+            slot_period_us=8000,
+            sps=sps,
+            heartbeat_ms=500,
+            operator_duty=100,
+        )
+        summary = worker.run_plan(job, radio=radio, artifacts_dir=tmp_path / "artifacts")
+    finally:
+        ctrl.stop()
+
+    assert summary["ok"] is True
+    assert summary["end_reason"] == "completed"
+    assert summary["invalid_decisions"] == 3
+    assert summary["idle"] == 3
+    assert summary["tx"] == 1
+    assert summary["listen"] == 1
+    assert summary["rx_ok"] == 1
+    assert len(radio.tx_calls) == 1
+
+    obs_by_slot = {o.slot: o for o in ctrl.obs}
+    for s in range(3):
+        assert obs_by_slot[s].action == control.ACT_IDLE
+        assert obs_by_slot[s].reason == control.REASON_INVALID_DECISION
+    assert obs_by_slot[3].action == control.ACT_TX and obs_by_slot[3].reason == control.REASON_OK
+    assert obs_by_slot[4].rx_ok is True
+    assert obs_by_slot[4].link_id == 9 and obs_by_slot[4].kind == 4 and obs_by_slot[4].seq == 99
+    assert obs_by_slot[4].payload == exact_fit_payload
+
+    with (tmp_path / "artifacts" / "run-0001.csv").open(encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    assert [r["reason"] for r in rows[:3]] == ["invalid_decision", "invalid_decision", "invalid_decision"]
+    assert [r["action"] for r in rows[:3]] == ["idle", "idle", "idle"]
+
+
+def test_closed_loop_late_decisions_summary_end_and_1024_window(tmp_path):
+    """Late decisions (already-started slots within last 1024 slots) counted in summary and END."""
+    key, key_b64 = _key_pair()
+
+    # 1. Real-clock run: slots 0 and 1 start without decisions (missed_decision), then late
+    # valid decisions arrive for slots 0 and 1 -> counted in late_decisions (summary and END),
+    # NOT bad_datagrams, and refresh heartbeat.
+    hello_done = [False]
+    late_sent = [0]
+
+    def on_hello(ctrl: RealUdpController, nonce: bytes, _hello: control.Hello):
+        if not hello_done[0]:
+            hello_done[0] = True
+            # Send decision only for slots 2..4; intentionally omit slots 0 and 1.
+            for s in (2, 3, 4):
+                ctrl.send(control.encode_decision(key, nonce, control.Decision(for_slot=s, act=control.ACT_IDLE)))
+
+    def on_obs(ctrl: RealUdpController, nonce: bytes, obs: control.Obs):
+        if obs.slot == 0 and late_sent[0] == 0:
+            late_sent[0] += 1
+            # Slot 0 already started -> late decision #1 (also refreshes heartbeat).
+            ctrl.send(control.encode_decision(key, nonce, control.Decision(for_slot=0, act=control.ACT_IDLE)))
+        elif obs.slot == 1 and late_sent[0] == 1:
+            late_sent[0] += 1
+            # Slots 0 and 1 both already started -> late decisions #2 and #3.
+            ctrl.send(control.encode_decision(key, nonce, control.Decision(for_slot=0, act=control.ACT_IDLE)))
+            ctrl.send(control.encode_decision(key, nonce, control.Decision(for_slot=1, act=control.ACT_IDLE)))
+        else:
+            ctrl.send(control.encode_keepalive(key, nonce))
+
+    ctrl = RealUdpController(key, on_hello=on_hello, on_obs=on_obs)
+    ctrl.start()
+    try:
+        radio = FakePluto(fastlock=True)
+        job = _cl_job(
+            port=ctrl.port,
+            key_b64=key_b64,
+            max_slots=5,
+            slot_period_us=10_000,
+            heartbeat_ms=400,
+            default_action="idle",
+        )
+        summary = worker.run_plan(job, radio=radio, artifacts_dir=tmp_path / "artifacts1")
+    finally:
+        ctrl.stop()
+
+    assert summary["end_reason"] == "completed"
+    assert summary["decision_missed"] == 2
+    assert summary["late_decisions"] == 3
+    assert summary["bad_datagrams"] == 0
+    assert ctrl.ends and ctrl.ends[0].end_reason == control.END_COMPLETED
+    assert ctrl.ends[0].slots == 5
+    assert ctrl.ends[0].late_decisions == 3
+
+    # 2. Exact 1024-slot lookback boundary using FakeClock: at min_slot=1025,
+    # for_slot=1024 (1 late) and for_slot=1 (1024 late) count, while for_slot=0 (1025 late) does not.
+    clock = FakeClock(step_s=1e-6)
+    boundary_sent = threading.Event()
+    hello_replied = [False]
+
+    class StartFlagPluto(FakePluto):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.slot_loop_started = False
+
+        @FakePluto.tx_hardwaregain_chan0.setter
+        def tx_hardwaregain_chan0(self, value):
+            FakePluto.tx_hardwaregain_chan0.fset(self, value)
+            if float(value) > MIN_TX_GAIN_DB:
+                self.slot_loop_started = True
+
+    def on_hello_win(ctrl2: RealUdpController, nonce: bytes, _hello: control.Hello):
+        if not hello_replied[0]:
+            hello_replied[0] = True
+            ctrl2.send(control.encode_keepalive(key, nonce))
+
+    def on_obs_win(ctrl2: RealUdpController, nonce: bytes, obs: control.Obs):
+        if obs.slot == 1024 and not boundary_sent.is_set():
+            ctrl2.send(control.encode_decision(key, nonce, control.Decision(for_slot=1024, act=control.ACT_IDLE)))
+            ctrl2.send(control.encode_decision(key, nonce, control.Decision(for_slot=1, act=control.ACT_IDLE)))
+            ctrl2.send(control.encode_decision(key, nonce, control.Decision(for_slot=0, act=control.ACT_IDLE)))
+            boundary_sent.set()
+
+    ctrl2 = RealUdpController(key, on_hello=on_hello_win, on_obs=on_obs_win)
+    try:
+        ctrl2.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 524288)
+    except OSError:
+        pass
+    ctrl2.start()
+    radio2 = StartFlagPluto(fastlock=True)
+    slot_sleeps = [0]
+
+    def synced_sleep(dt: float) -> None:
+        if not radio2.slot_loop_started:
+            time.sleep(0.002)
+            return
+        slot_sleeps[0] += 1
+        if slot_sleeps[0] % 100 == 0:
+            time.sleep(0.002)
+        if slot_sleeps[0] == 1025:
+            boundary_sent.wait(timeout=2.0)
+            time.sleep(0.005)
+        clock.sleep(dt)
+
+    try:
+        job2 = _cl_job(
+            port=ctrl2.port,
+            key_b64=key_b64,
+            max_slots=1026,
+            slot_samples=1024,
+            slot_period_us=2500,
+            heartbeat_ms=4000,
+            heartbeat_max_ms=5000,
+            default_action="idle",
+        )
+        summary2 = worker.run_plan(
+            job2,
+            radio=radio2,
+            artifacts_dir=tmp_path / "artifacts2",
+            clock=clock,
+            sleep=synced_sleep,
+        )
+    finally:
+        ctrl2.stop()
+
+    assert summary2["end_reason"] == "completed"
+    assert summary2["slots"] == 1026
+    assert summary2["late_decisions"] == 2
+    assert summary2["bad_datagrams"] == 0
+    assert ctrl2.ends and ctrl2.ends[0].late_decisions == 2
+
+
+def test_closed_loop_rx_samples_and_tx_offset_us_wait_stop_and_heartbeat(tmp_path):
+    """Verify rx_samples LISTEN size, tx_offset_us TX delay, and stop/heartbeat checks during that wait."""
+    key, key_b64 = _key_pair()
+
+    # 1. Worker uses rx_samples for LISTEN capture and waits tx_offset_us into the slot before TX push.
+    tx_push_times: list[float] = []
+    gain_raise_time: list[float] = []
+
+    class TimedOffsetPluto(FakePluto):
+        def tx(self, samples):
+            tx_push_times.append(time.monotonic())
+            super().tx(samples)
+
+        @FakePluto.tx_hardwaregain_chan0.setter
+        def tx_hardwaregain_chan0(self, value):
+            FakePluto.tx_hardwaregain_chan0.fset(self, value)
+            if float(value) > MIN_TX_GAIN_DB and not gain_raise_time:
+                gain_raise_time.append(time.monotonic())
+
+    sent1 = [False]
+
+    def on_hello_1(ctrl: RealUdpController, nonce: bytes, _hello: control.Hello):
+        if not sent1[0]:
+            sent1[0] = True
+            ctrl.send(
+                control.encode_decision(
+                    key, nonce,
+                    control.Decision(for_slot=0, act=control.ACT_TX, ch=0, mcs=phy.MCS_16QAM, payload=b"off"),
+                )
+            )
+            ctrl.send(control.encode_decision(key, nonce, control.Decision(for_slot=1, act=control.ACT_LISTEN, ch=0)))
+
+    ctrl1 = RealUdpController(key, on_hello=on_hello_1)
+    ctrl1.start()
+    try:
+        radio1 = TimedOffsetPluto(fastlock=True)
+        job1 = _cl_job(
+            port=ctrl1.port,
+            key_b64=key_b64,
+            max_slots=2,
+            slot_samples=1024,
+            rx_samples=3072,
+            tx_offset_us=15_000,
+            slot_period_us=25_000,
+            heartbeat_ms=500,
+            operator_duty=100,
+        )
+        summary1 = worker.run_plan(job1, radio=radio1, artifacts_dir=tmp_path / "off_ok")
+    finally:
+        ctrl1.stop()
+
+    assert summary1["end_reason"] == "completed"
+    assert summary1["tx"] == 1 and summary1["listen"] == 1
+    assert radio1.rx_buffer_size == 3072
+    assert len(radio1.rx_calls) == 1 and radio1.rx_calls[0]["len"] == 3072
+    assert len(radio1.tx_calls) == 1 and radio1.tx_calls[0]["len"] == 1024
+    assert gain_raise_time and tx_push_times
+    assert (tx_push_times[0] - gain_raise_time[0]) >= 0.013
+
+    # 2. Stop requested DURING a long tx_offset_us wait aborts promptly with zero TX and gain-first quiet.
+    stop_flag = threading.Event()
+    stop_set_time: list[float] = []
+    sent2 = [False]
+    stop_timer: list[threading.Timer] = []
+
+    def _trigger_stop():
+        stop_set_time.append(time.monotonic())
+        stop_flag.set()
+
+    class StopWaitPluto(FakePluto):
+        @FakePluto.tx_hardwaregain_chan0.setter
+        def tx_hardwaregain_chan0(self, value):
+            FakePluto.tx_hardwaregain_chan0.fset(self, value)
+            if float(value) > MIN_TX_GAIN_DB and not stop_timer:
+                t = threading.Timer(0.03, _trigger_stop)
+                stop_timer.append(t)
+                t.start()
+
+    def on_hello_2(ctrl: RealUdpController, nonce: bytes, _hello: control.Hello):
+        if not sent2[0]:
+            sent2[0] = True
+            ctrl.send(
+                control.encode_decision(
+                    key, nonce,
+                    control.Decision(for_slot=0, act=control.ACT_TX, ch=0, mcs=phy.MCS_16QAM, payload=b"stop"),
+                )
+            )
+
+    ctrl2 = RealUdpController(key, on_hello=on_hello_2)
+    ctrl2.start()
+    try:
+        radio2 = StopWaitPluto(fastlock=True)
+        job2 = _cl_job(
+            port=ctrl2.port,
+            key_b64=key_b64,
+            max_slots=2,
+            slot_samples=1024,
+            rx_samples=2048,
+            tx_offset_us=200_000,
+            slot_period_us=250_000,
+            heartbeat_ms=500,
+            operator_duty=100,
+        )
+        try:
+            with pytest.raises(worker._WorkerStopped):
+                worker.run_plan(
+                    job2,
+                    radio=radio2,
+                    artifacts_dir=tmp_path / "off_stop",
+                    stop_check=stop_flag.is_set,
+                )
+            stop_done_s = time.monotonic()
+        finally:
+            for t in stop_timer:
+                t.cancel()
+    finally:
+        ctrl2.stop()
+
+    assert radio2.tx_calls == []
+    assert radio2.tx_hardwaregain_chan0 == MIN_TX_GAIN_DB
+    assert stop_set_time and (stop_done_s - stop_set_time[0]) < 0.12
+    # Gain -89.75 was written before disable_dds during teardown.
+    last_raise = max(i for i, ev in enumerate(radio2.events) if ev[0] == "tx_gain" and ev[1] > MIN_TX_GAIN_DB)
+    tail_names = [ev[0] for ev in radio2.events[last_raise + 1 :]]
+    assert ("tx_gain", MIN_TX_GAIN_DB) in radio2.events[last_raise + 1 :]
+    assert radio2.events[last_raise + 1 :].index(("tx_gain", MIN_TX_GAIN_DB)) < tail_names.index("disable_dds")
+    assert ctrl2.ends and ctrl2.ends[0].end_reason == control.END_STOPPED
+
+    # 3. Heartbeat expiry DURING a long tx_offset_us wait mutes immediately and skips TX.
+    sent3 = [False]
+    last_ctrl_s: list[float] = []
+    mute_during_wait_s: list[float] = []
+
+    class WaitMutePluto(FakePluto):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self._raised = False
+
+        @FakePluto.tx_hardwaregain_chan0.setter
+        def tx_hardwaregain_chan0(self, value):
+            FakePluto.tx_hardwaregain_chan0.fset(self, value)
+            if float(value) > MIN_TX_GAIN_DB:
+                self._raised = True
+            elif self._raised and float(value) == MIN_TX_GAIN_DB:
+                mute_during_wait_s.append(time.monotonic())
+
+    def on_hello_3(ctrl: RealUdpController, nonce: bytes, _hello: control.Hello):
+        if not sent3[0]:
+            sent3[0] = True
+            ctrl.send(
+                control.encode_decision(
+                    key, nonce,
+                    control.Decision(for_slot=0, act=control.ACT_TX, ch=0, mcs=phy.MCS_16QAM, payload=b"hb"),
+                )
+            )
+            last_ctrl_s.append(time.monotonic())
+            # Go silent so heartbeat expires mid-tx_offset_us wait!
+
+    ctrl3 = RealUdpController(key, on_hello=on_hello_3)
+    ctrl3.start()
+    try:
+        radio3 = WaitMutePluto(fastlock=True)
+        job3 = _cl_job(
+            port=ctrl3.port,
+            key_b64=key_b64,
+            max_slots=2,
+            slot_samples=1024,
+            rx_samples=2048,
+            tx_offset_us=200_000,
+            slot_period_us=250_000,
+            heartbeat_ms=60,
+            operator_duty=100,
+        )
+        summary3 = worker.run_plan(job3, radio=radio3, artifacts_dir=tmp_path / "off_hb")
+    finally:
+        ctrl3.stop()
+
+    assert summary3["end_reason"] == "controller_lost"
+    assert summary3["tx"] == 0
+    assert radio3.tx_calls == []
+    assert radio3.tx_hardwaregain_chan0 == MIN_TX_GAIN_DB
+    assert last_ctrl_s and mute_during_wait_s
+    # Muted well before the 200 ms tx_offset_us would have elapsed!
+    assert (mute_during_wait_s[0] - last_ctrl_s[0]) < 0.14
+    assert ctrl3.obs and ctrl3.obs[0].action == control.ACT_IDLE
+    assert ctrl3.obs[0].reason == control.REASON_HEARTBEAT_STALE
+    assert ctrl3.ends and ctrl3.ends[0].end_reason == control.END_CONTROLLER_LOST

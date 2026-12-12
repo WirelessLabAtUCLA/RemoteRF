@@ -842,3 +842,48 @@ def test_adapter_options_validation_and_start_at_run_override(tmp_path):
         assert abs(res["start_error_us"]) < 100_000.0
     finally:
         adapter.stop()
+
+
+def test_extract_run_summary_closed_loop_includes_and_validates_late_decisions():
+    base = {
+        "ok": True,
+        "end_reason": "completed",
+        "slots": 10,
+        "tx": 3,
+        "listen": 4,
+        "idle": 3,
+        "decision_missed": 2,
+        "late_decisions": 5,
+        "duty_blocked": 0,
+        "invalid_decisions": 1,
+        "rx_ok": 2,
+        "bad_datagrams": 0,
+        "overruns": 0,
+        "duration_s": 0.1,
+        "slot_period_us_p50": 10_000.0,
+        "slot_period_us_p99": 10_100.0,
+        "slot_period_us_max": 10_200.0,
+        "retune_us_p50": 50.0,
+        "retune_us_p99": 60.0,
+        "fastlock": True,
+        "start_error_us": None,
+    }
+    summary = pluto_fastslot._extract_run_summary(
+        base, "run-0001.csv", profile=pluto_fastslot.CLOSED_LOOP_PROFILE
+    )
+    assert summary["late_decisions"] == 5
+    assert summary["decision_missed"] == 2
+    assert summary["artifacts"] == ["run-0001.csv"]
+
+    for bad_val in (-1, True, 1.5, None):
+        bad = dict(base, late_decisions=bad_val)
+        with pytest.raises(ValueError, match="late_decisions"):
+            pluto_fastslot._extract_run_summary(
+                bad, "run-0001.csv", profile=pluto_fastslot.CLOSED_LOOP_PROFILE
+            )
+    missing = dict(base)
+    del missing["late_decisions"]
+    with pytest.raises(ValueError, match="late_decisions"):
+        pluto_fastslot._extract_run_summary(
+            missing, "run-0001.csv", profile=pluto_fastslot.CLOSED_LOOP_PROFILE
+        )

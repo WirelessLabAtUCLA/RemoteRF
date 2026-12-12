@@ -107,11 +107,25 @@ def test_roundtrip_all_message_types():
     assert mtype == control.MSG_KEEPALIVE
     assert dec_ka == control.Keepalive()
 
-    end = control.End(end_reason=control.END_CONTROLLER_LOST, slots=999)
+    end = control.End(end_reason=control.END_CONTROLLER_LOST, slots=999, late_decisions=17)
     pkt_end = control.encode_end(KEY, NONCE, end)
     mtype, nonce, dec_end = control.decode_datagram(pkt_end, KEY, expected_nonce=NONCE)
     assert mtype == control.MSG_END
     assert dec_end == end
+    assert dec_end.late_decisions == 17
+
+    end_default = control.End(end_reason=control.END_COMPLETED, slots=12)
+    assert end_default.late_decisions == 0
+    pkt_end_default = control.encode_end(KEY, NONCE, end_default)
+    mtype, nonce, dec_end_default = control.decode_datagram(pkt_end_default, KEY, expected_nonce=NONCE)
+    assert mtype == control.MSG_END
+    assert dec_end_default == end_default
+
+    for bad_late in (-1, 1 << 32, True, 1.5):
+        with pytest.raises(ValueError, match="late_decisions"):
+            control.encode_end(
+                KEY, NONCE, control.End(end_reason=control.END_COMPLETED, slots=1, late_decisions=bad_late)
+            )
 
     # encode_message dispatches every message type identically.
     for msg, expected_pkt in (
@@ -162,6 +176,12 @@ def test_hmac_magic_version_nonce_type_size_and_source_rejection():
     bad_type = _sign_raw(KEY, struct.pack("<4sBB8s", control.MAGIC, 1, 99, NONCE))
     ka_extra = _sign_raw(KEY, struct.pack("<4sBB8s", control.MAGIC, 1, control.MSG_KEEPALIVE, NONCE) + b"\x00")
     end_short = _sign_raw(KEY, struct.pack("<4sBB8s", control.MAGIC, 1, control.MSG_END, NONCE) + b"\x00\x01")
+    end_legacy_5b = _sign_raw(
+        KEY, struct.pack("<4sBB8s", control.MAGIC, 1, control.MSG_END, NONCE) + struct.pack("<BI", 0, 10)
+    )
+    end_extra = _sign_raw(
+        KEY, struct.pack("<4sBB8s", control.MAGIC, 1, control.MSG_END, NONCE) + struct.pack("<BII", 0, 10, 1) + b"\x00"
+    )
     obs_bad_rx = _sign_raw(
         KEY,
         struct.pack("<4sBB8s", control.MAGIC, 1, control.MSG_OBS, NONCE)
@@ -173,7 +193,9 @@ def test_hmac_magic_version_nonce_type_size_and_source_rejection():
         + struct.pack("<IBBBBBBHB", 1, 2, 0, 0, 0, 0, 0, 0, 5)
         + b"abc",
     )
-    for bad in (bad_magic, bad_ver, bad_type, ka_extra, end_short, obs_bad_rx, dec_mismatch_len):
+    for bad in (
+        bad_magic, bad_ver, bad_type, ka_extra, end_short, end_legacy_5b, end_extra, obs_bad_rx, dec_mismatch_len
+    ):
         assert control.decode_datagram(bad, KEY, expected_nonce=NONCE) is None
 
     # Source address verification (IPv4 + canonical IPv6 + rejections).

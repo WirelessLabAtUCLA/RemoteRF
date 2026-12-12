@@ -687,7 +687,13 @@ is supplied by an authenticated remote UDP controller.
 
 - **Configuration keys:** `sample_rate`, `slot_samples`, `slot_period_us`,
   `channels`, `tx_gain_db`, `rx_gain_db` (same rules and lockouts as `slotted`),
-  plus `sps` (int `2..16`, default `4`), `power_levels_db` (1–4 floats in
+  plus `rx_samples` (int `256..65536`, default `slot_samples`, RX capture window
+  for `listen` slots; `rx_samples / sample_rate` must fit in `slot_period_us`),
+  `tx_offset_us` (number `>= 0`, default `0`, TX burst start offset into the
+  slot so a short TX burst can sit inside a wider RX window across independently
+  clocked Plutos; `tx_offset_us + slot_samples / sample_rate` must fit in
+  `slot_period_us`, and stop/heartbeat checks continue during the wait), `sps`
+  (int `2..16`, default `4`), `power_levels_db` (1–4 floats in
   `[-30, 0]`, default `[0]`, digital IQ scaling only so peak amplitude stays
   `<= 16384 * 10^(p/20)`), `max_slots` (`1..200000`, bounded by `action_timeout_s`),
   `controller` (`{"host": "<IPv4/IPv6 literal>", "port": 1024..65535, "key_b64": "<32 B base64>"}`),
@@ -701,17 +707,22 @@ is supplied by an authenticated remote UDP controller.
   `b"RRFS" | version(1) | type | run_nonce(8 B) | body | HMAC-SHA256[:16]`.
   Messages: `HELLO` (type 1, sent every 100 ms up to 5 s; silence ends run with
   `controller_unreachable` and zero RF), `OBS` (type 2, per-slot telemetry and
-  optional decoded frame), `DECISION` (type 3, addressed to an explicit future
-  slot within `0..1024` slots ahead), `KEEPALIVE` (type 4), and `END` (type 5).
+  optional decoded frame; per-slot reason `missed_decision` flags slots that
+  started without a decision), `DECISION` (type 3, addressed to an explicit future
+  slot within `0..1024` slots ahead; valid `DECISION` datagrams arriving for an
+  already-started slot within the last 1024 slots are dropped and counted in
+  `late_decisions`), `KEEPALIVE` (type 4), and `END` (type 5,
+  `{end_reason u8, slots u32, late_decisions u32}`).
   Invalid source address, size, framing, nonce, or HMAC datagrams are dropped
   and counted in `bad_datagrams`.
-- **Dead-man mute:** Before every TX and at every slot/wait slice, if
+- **Dead-man mute:** Before every TX (including during any `tx_offset_us` wait)
+  and at every slot/wait slice, if
   `now - last_valid_datagram > heartbeat_ms`, the worker immediately writes
   TX gain `-89.75 dB`, stops transmitting, runs `quiet_radio`, sends `END`, and
   publishes the CSV and summary with `end_reason: "controller_lost"`.
 - **Artifacts and summary:** CSV columns are `slot,start_us,action,reason,ch,mcs,pwr_idx,payload_len,energy_dbfs,rx_ok,snr_db,decision_lead_us,duty_in_window,retune_us,overrun`.
   Summary includes `slots`, `tx`, `listen`, `idle`, `decision_missed`,
-  `duty_blocked`, `invalid_decisions`, `rx_ok`, `bad_datagrams`, `end_reason`,
+  `late_decisions`, `duty_blocked`, `invalid_decisions`, `rx_ok`, `bad_datagrams`, `end_reason`,
   `slot_period_us_p50`, `slot_period_us_p99`, `slot_period_us_max`, `overruns`,
   `retune_us_p50`, `retune_us_p99`, `fastlock`, `start_error_us`, and `artifacts`.
 

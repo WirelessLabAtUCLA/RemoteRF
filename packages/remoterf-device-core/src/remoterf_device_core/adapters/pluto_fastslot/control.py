@@ -71,7 +71,7 @@ _HELLO_STRUCT = struct.Struct("<IBBBQ")
 _OBS_BASE_STRUCT = struct.Struct("<IQBBBffB")
 _OBS_RX_STRUCT = struct.Struct("<BBHBB")
 _DECISION_STRUCT = struct.Struct("<IBBBBBBHB")
-_END_STRUCT = struct.Struct("<BI")
+_END_STRUCT = struct.Struct("<BII")
 _MIN_DATAGRAM_BYTES = _HEADER_STRUCT.size + HMAC_BYTES
 
 
@@ -123,6 +123,7 @@ class Keepalive:
 class End:
     end_reason: int
     slots: int
+    late_decisions: int = 0
 
 
 def generate_nonce() -> bytes:
@@ -236,6 +237,7 @@ def encode_end(key: bytes, run_nonce: bytes, msg: End) -> bytes:
     body = _END_STRUCT.pack(
         _check_uint(msg.end_reason, 8, "end_reason"),
         _check_uint(msg.slots, 32, "slots"),
+        _check_uint(msg.late_decisions, 32, "late_decisions"),
     )
     return _frame(key, run_nonce, MSG_END, body)
 
@@ -381,8 +383,12 @@ def decode_datagram(
         if msg_type == MSG_END:
             if body_len != _END_STRUCT.size:
                 return None
-            end_reason, slots = _END_STRUCT.unpack(body)
-            return msg_type, run_nonce, End(end_reason=end_reason, slots=slots)
+            end_reason, slots, late_decisions = _END_STRUCT.unpack(body)
+            return msg_type, run_nonce, End(
+                end_reason=end_reason,
+                slots=slots,
+                late_decisions=late_decisions,
+            )
     except struct.error:
         return None
 

@@ -852,6 +852,8 @@ def test_closed_loop_validation_peers_and_fields():
         CLOSED_LOOP_PROFILE, _closed_loop_config(), device_limits=_limits(), adapter_options=opts
     )
     assert norm["sps"] == 4
+    assert norm["rx_samples"] == 4096
+    assert norm["tx_offset_us"] == 0
     assert norm["power_levels_db"] == [0.0]
     assert norm["heartbeat_ms"] == 250
     assert norm["default_action"] == "listen"
@@ -897,3 +899,159 @@ def test_closed_loop_validation_peers_and_fields():
     for bad in bad_configs:
         with pytest.raises(ValueError):
             validate_configuration(CLOSED_LOOP_PROFILE, bad, device_limits=_limits(), adapter_options=opts)
+
+
+def test_closed_loop_rx_samples_and_tx_offset_us_validation():
+    opts = {"closed_loop_peers": ["127.0.0.0/8"]}
+
+    # Short TX burst inside wider RX window: rx_samples/sr and tx_offset_us + slot_samples/sr
+    # each independently fit within slot_period_us.
+    norm = validate_configuration(
+        CLOSED_LOOP_PROFILE,
+        _closed_loop_config(
+            sample_rate=2_000_000,
+            slot_samples=2048,   # 1024 us TX burst
+            rx_samples=4096,     # 2048 us RX window
+            tx_offset_us=1000,   # 1000 + 1024 = 2024 us <= 2048 us
+            slot_period_us=2048,
+        ),
+        device_limits=_limits(),
+        adapter_options=opts,
+    )
+    assert norm["slot_samples"] == 2048
+    assert norm["rx_samples"] == 4096
+    assert norm["tx_offset_us"] == 1000
+    assert norm["slot_period_us"] == 2048
+    # Re-validating normalized output is idempotent.
+    assert validate_configuration(
+        CLOSED_LOOP_PROFILE, norm, device_limits=_limits(), adapter_options=opts
+    ) == norm
+
+    # Exact range edges for rx_samples: 256 and 65536 allowed (independent of tx_max_buffer_samples).
+    n_min = validate_configuration(
+        CLOSED_LOOP_PROFILE,
+        _closed_loop_config(slot_samples=1024, rx_samples=256, slot_period_us=2000),
+        device_limits=_limits(tx_max_buffer_samples=1024),
+        adapter_options=opts,
+    )
+    assert n_min["rx_samples"] == 256
+    n_max = validate_configuration(
+        CLOSED_LOOP_PROFILE,
+        _closed_loop_config(
+            sample_rate=2_000_000,
+            slot_samples=1024,
+            rx_samples=65536,     # 32768 us
+            slot_period_us=32768,
+            max_slots=10,
+        ),
+        device_limits=_limits(tx_max_buffer_samples=1024),
+        adapter_options=opts,
+    )
+    assert n_max["rx_samples"] == 65536
+
+    # Exact margin/boundary checks matching slot_samples rules (integer & fractional us).
+    validate_configuration(
+        CLOSED_LOOP_PROFILE,
+        _closed_loop_config(sample_rate=3_000_000, slot_samples=1024, rx_samples=4096, slot_period_us=1366),
+        device_limits=_limits(),
+        adapter_options=opts,
+    )
+    with pytest.raises(ValueError, match="rx_samples"):
+        validate_configuration(
+            CLOSED_LOOP_PROFILE,
+            _closed_loop_config(sample_rate=3_000_000, slot_samples=1024, rx_samples=4096, slot_period_us=1365),
+            device_limits=_limits(),
+            adapter_options=opts,
+        )
+
+    validate_configuration(
+        CLOSED_LOOP_PROFILE,
+        _closed_loop_config(sample_rate=2_000_000, slot_samples=4096, tx_offset_us=952, slot_period_us=3000),
+        device_limits=_limits(),
+        adapter_options=opts,
+    )
+    with pytest.raises(ValueError, match="tx_offset_us"):
+        validate_configuration(
+            CLOSED_LOOP_PROFILE,
+            _closed_loop_config(sample_rate=2_000_000, slot_samples=4096, tx_offset_us=953, slot_period_us=3000),
+            device_limits=_limits(),
+            adapter_options=opts,
+        )
+
+    # Fractional us burst duration: 4096 / 3e6 = 1365.333... us; slot_period_us=2000 -> max int offset 634.
+    validate_configuration(
+        CLOSED_LOOP_PROFILE,
+        _closed_loop_config(sample_rate=3_000_000, slot_samples=4096, tx_offset_us=634, slot_period_us=2000),
+        device_limits=_limits(),
+        adapter_options=opts,
+    )
+    with pytest.raises(ValueError, match="tx_offset_us"):
+        validate_configuration(
+            CLOSED_LOOP_PROFILE,
+            _closed_loop_config(sample_rate=3_000_000, slot_samples=4096, tx_offset_us=635, slot_period_us=2000),
+            device_limits=_limits(),
+            adapter_options=opts,
+        )
+
+    # Float tx_offset_us normalized cleanly; exact boundary enforced with float sample_rate too.
+    norm_flt = validate_configuration(
+        CLOSED_LOOP_PROFILE,
+        _closed_loop_config(sample_rate=2_000_000, slot_samples=4096, tx_offset_us=951.5, slot_period_us=3000),
+        device_limits=_limits(),
+        adapter_options=opts,
+    )
+    assert norm_flt["tx_offset_us"] == 951.5
+    with pytest.raises(ValueError, match="tx_offset_us"):
+        validate_configuration(
+            CLOSED_LOOP_PROFILE,
+            _closed_loop_config(sample_rate=2_000_000, slot_samples=4096, tx_offset_us=952.5, slot_period_us=3000),
+            device_limits=_limits(),
+            adapter_options=opts,
+        )
+    with pytest.raises(ValueError, match="rx_samples"):
+        validate_configuration(
+            CLOSED_LOOP_PROFILE,
+            _closed_loop_config(sample_rate=1_999_999.6, slot_samples=1024, rx_samples=4096, slot_period_us=2048),
+            device_limits=_limits(),
+            adapter_options=opts,
+        )
+
+    # Omitting slot_period_us auto-sizes to max(slot_samples/sr, rx_samples/sr, tx_offset_us + slot_samples/sr).
+    cfg_no_period = _closed_loop_config(sample_rate=2_000_000, slot_samples=1024, rx_samples=4096, tx_offset_us=1000)
+    del cfg_no_period["slot_period_us"]
+    auto_rx = validate_configuration(CLOSED_LOOP_PROFILE, cfg_no_period, device_limits=_limits(), adapter_options=opts)
+    assert auto_rx["slot_period_us"] == 2048
+    assert validate_configuration(CLOSED_LOOP_PROFILE, auto_rx, device_limits=_limits(), adapter_options=opts) == auto_rx
+
+    cfg_no_period_tx = _closed_loop_config(sample_rate=2_000_000, slot_samples=1024, rx_samples=2048, tx_offset_us=1500)
+    del cfg_no_period_tx["slot_period_us"]
+    auto_tx = validate_configuration(CLOSED_LOOP_PROFILE, cfg_no_period_tx, device_limits=_limits(), adapter_options=opts)
+    assert auto_tx["slot_period_us"] == 2012  # 1500 + 512
+
+    # Invalid rx_samples and tx_offset_us values rejected.
+    bad_r37 = [
+        _closed_loop_config(rx_samples=255),
+        _closed_loop_config(rx_samples=65537),
+        _closed_loop_config(rx_samples=0),
+        _closed_loop_config(rx_samples=-1),
+        _closed_loop_config(rx_samples=True),
+        _closed_loop_config(rx_samples=4096.0),
+        _closed_loop_config(rx_samples="4096"),
+        _closed_loop_config(tx_offset_us=-1),
+        _closed_loop_config(tx_offset_us=-0.01),
+        _closed_loop_config(tx_offset_us=True),
+        _closed_loop_config(tx_offset_us="0"),
+        _closed_loop_config(tx_offset_us=float("nan")),
+        _closed_loop_config(tx_offset_us=float("inf")),
+        _closed_loop_config(tx_offset_us=1 << 32),
+        _closed_loop_config(rx_samples=6001, slot_period_us=3000),  # 3000.5 us > 3000 us
+        _closed_loop_config(tx_offset_us=10_000, slot_period_us=10_000),  # leaves 0 for burst
+    ]
+    for bad in bad_r37:
+        with pytest.raises(ValueError):
+            validate_configuration(CLOSED_LOOP_PROFILE, bad, device_limits=_limits(), adapter_options=opts)
+
+    # Slotted profile rejects closed_loop-only R3-7 keys as unknown fields.
+    for key_val in ({"rx_samples": 4096}, {"tx_offset_us": 0}):
+        with pytest.raises(ValueError, match="unknown configuration field"):
+            validate_configuration("slotted", _config(**key_val), device_limits=_limits())

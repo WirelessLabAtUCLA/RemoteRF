@@ -106,6 +106,7 @@ def _extract_run_summary(result: dict, artifact_name: str, *, profile: str = PRO
             "listen",
             "idle",
             "decision_missed",
+            "late_decisions",
             "duty_blocked",
             "invalid_decisions",
             "rx_ok",
