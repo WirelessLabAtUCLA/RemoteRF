@@ -165,7 +165,8 @@ Construction must be side-effect free. Frozen `Context` supplies `device_id`,
 `selector` (`{"serial": "..."}` for USRP, `{"serial": "<hex>", "uri": "ip:<ip>"}`
 for PoE Pluto), optional read-only `device_limits` (frozen parsed Pluto lockouts
 from `devices.yml`, or `None` for USRPs and devices with no lockouts; never
-settable from remote requests), and owner-bound `processes`. It contains no
+settable from remote requests), read-only `adapter_options` (frozen per-adapter
+mapping from operator `integrations.json`, `{}` when absent), and owner-bound `processes`. It contains no
 reservation token or native radio object. Never take another device selector,
 executable, arbitrary environment or file path from an unvalidated remote input.
 
@@ -350,7 +351,8 @@ This example stays disabled:
   "cgroup_root": "/sys/fs/cgroup/operator-delegated/remoterf",
   "limits": {"org.acme.receiver": {"memory_mib": 1024, "max_pids": 256,
                                    "start_timeout_s": 120, "action_timeout_s": 60}},
-  "user_code": []
+  "user_code": [],
+  "adapter_options": {}
 }
 ```
 
@@ -363,6 +365,13 @@ scope stop each get `stop_timeout_s`, so cleanup's deadline is twice it). A clea
 its deadline keeps the radio fenced. A malformed entry disables
 integrations. Entries for undeclared IDs are validated and ignored. Limits are
 read at startup and apply to scopes created afterwards.
+
+Optional top-level `adapter_options` maps integration IDs to arbitrary plain JSON
+objects (`<= 64` entries, each compact JSON encoding `<= 4096` bytes; invalid
+entries fail closed with `invalid_configuration`, and valid entries for
+undeclared integration IDs are ignored). The core framework does not interpret
+the contents; it passes a deeply read-only copy to the adapter as
+`Context.adapter_options` (`{}` when absent) on both lab and host paths.
 
 Optional top-level `user_code` lists integration IDs (default empty) whose
 adapters may run caller-supplied code; adapters receive it as the frozen
@@ -589,7 +598,7 @@ change applies even with integrations disabled. Legacy paths, master access,
 new opens and diagnostics must honor the same physical gate.
 
 Stop new starts before shutdown or rollback. Keep unresolved owners unavailable.
-Remove `limits` (or its timeout fields) and `user_code` from `integrations.json`
+Remove `limits` (or its timeout fields), `user_code`, and `adapter_options` from `integrations.json`
 before rolling back to an older server: it rejects the unknown keys and disables
 integrations.
 Do not delete journals, kill a PID copied from a file, or remove an adapter to
@@ -623,7 +632,7 @@ adapter (`remoterf_device_core.adapters.pluto_fastslot`):
 - **Factory:** `remoterf_device_core.adapters.pluto_fastslot:create_adapter`
 - **Device type:** `adalm_pluto` (configured PoE Plutos only; USB, static-IP,
   unconfigured, MIMO, and Phaser Plutos are refused)
-- **Profile:** `slotted`
+- **Profiles:** `slotted`, `closed_loop`
 - **Actions:** `health`, `run`
 
 To locate the installed `integration.json` manifest path in the server or host
@@ -638,6 +647,77 @@ and add `"org.remoterf.pluto_fastslot"` to the PoE Pluto entry's `"integrations"
 list under `"devices"`. Any Pluto lockout keys configured in `devices.yml` are
 passed to the adapter as frozen `device_limits` (invalid lockout configurations
 fail closed with `invalid_configuration`).
+
+### Operator `adapter_options` for `org.remoterf.pluto_fastslot`
+
+Unknown keys or invalid values under `"adapter_options": {"org.remoterf.pluto_fastslot": {...}}`
+fail closed with `invalid_configuration`:
+
+| Option | Type / range | Default | Purpose |
+|---|---|---|---|
+| `tx_duty_max_per_100` | int `1..100` | `50` | Maximum TX slots allowed in any 100 consecutive slots across both profiles. |
+| `closed_loop_peers` | list of `<= 16` IPv4/IPv6 CIDR strings | `[]` | Allowed remote UDP controller CIDRs; empty refuses `closed_loop` with `closed_loop_disabled`. |
+| `closed_loop_heartbeat_max_ms` | int `50..5000` | `1000` | Upper bound on run-configured `heartbeat_ms` dead-man timeout. |
+
+### Rolling TX duty cap, start alignment, and gain-first quiet
+
+- **Rolling TX duty cap (both profiles):** Effective cap is
+  `min(operator tx_duty_max_per_100, run config tx_duty_max_per_100 if given)`.
+  In `slotted`, the validator checks every 100-slot window across `schedule x repeat`
+  (counting `l` LBT tokens as potential TX) and refuses violations with an error
+  mentioning `tx_duty`. At runtime in both profiles, the worker enforces a 100-slot
+  TX ring as defense in depth; any blocked TX becomes an idle slot with CSV reason
+  `duty_blocked` and increments `duty_blocked`.
+- **Start alignment (`start_at_unix_ms`):** Optional integer Unix timestamp in
+  milliseconds for both profiles (also accepted as a `run` action parameter).
+  Refused if already passed or more than 60 s in the future. While waiting, TX gain
+  stays muted at `-89.75 dB` and stop/deadline/parent checks keep running at
+  `<= 10 ms` slices. Summary reports wall-clock `start_error_us`.
+- **Gain-first quiet on every exit:** On stop request, deadline, parent exit,
+  SIGTERM, hardware error, or controller loss, the worker writes
+  `tx_hardwaregain_chan0 = -89.75 dB` first, then disables DDS and cyclic TX,
+  then destroys buffers, while PoE safe-park and ownership recovery paths remain
+  unchanged.
+
+### `closed_loop` profile and UDP control protocol
+
+`closed_loop` runs a hardware-timed slot loop whose per-slot action (`idle`,
+`listen`, or `tx` using the built-in burst PHY `adapters/pluto_fastslot/phy.py`)
+is supplied by an authenticated remote UDP controller.
+
+- **Configuration keys:** `sample_rate`, `slot_samples`, `slot_period_us`,
+  `channels`, `tx_gain_db`, `rx_gain_db` (same rules and lockouts as `slotted`),
+  plus `sps` (int `2..16`, default `4`), `power_levels_db` (1–4 floats in
+  `[-30, 0]`, default `[0]`, digital IQ scaling only so peak amplitude stays
+  `<= 16384 * 10^(p/20)`), `max_slots` (`1..200000`, bounded by `action_timeout_s`),
+  `controller` (`{"host": "<IPv4/IPv6 literal>", "port": 1024..65535, "key_b64": "<32 B base64>"}`),
+  `heartbeat_ms` (`50..closed_loop_heartbeat_max_ms`, default `250`),
+  `default_action` (`"listen"|"idle"`, default `"listen"`), and optional
+  `tx_duty_max_per_100` and `start_at_unix_ms`. Hosts outside `closed_loop_peers`
+  are refused with `closed_loop_peer_denied`; empty `closed_loop_peers` refuses
+  with `closed_loop_disabled`.
+- **Wire protocol (`remoterf_device_core.adapters.pluto_fastslot.control`, stdlib only):**
+  Little-endian UDP datagrams `<= 600` bytes framed as
+  `b"RRFS" | version(1) | type | run_nonce(8 B) | body | HMAC-SHA256[:16]`.
+  Messages: `HELLO` (type 1, sent every 100 ms up to 5 s; silence ends run with
+  `controller_unreachable` and zero RF), `OBS` (type 2, per-slot telemetry and
+  optional decoded frame), `DECISION` (type 3, addressed to an explicit future
+  slot within `0..1024` slots ahead), `KEEPALIVE` (type 4), and `END` (type 5).
+  Invalid source address, size, framing, nonce, or HMAC datagrams are dropped
+  and counted in `bad_datagrams`.
+- **Dead-man mute:** Before every TX and at every slot/wait slice, if
+  `now - last_valid_datagram > heartbeat_ms`, the worker immediately writes
+  TX gain `-89.75 dB`, stops transmitting, runs `quiet_radio`, sends `END`, and
+  publishes the CSV and summary with `end_reason: "controller_lost"`.
+- **Artifacts and summary:** CSV columns are `slot,start_us,action,reason,ch,mcs,pwr_idx,payload_len,energy_dbfs,rx_ok,snr_db,decision_lead_us,duty_in_window,retune_us,overrun`.
+  Summary includes `slots`, `tx`, `listen`, `idle`, `decision_missed`,
+  `duty_blocked`, `invalid_decisions`, `rx_ok`, `bad_datagrams`, `end_reason`,
+  `slot_period_us_p50`, `slot_period_us_p99`, `slot_period_us_max`, `overruns`,
+  `retune_us_p50`, `retune_us_p99`, `fastlock`, `start_error_us`, and `artifacts`.
+
+Adding the `closed_loop` profile updates only the adapter manifest
+(`integration.json`); neither the v1 nor v2 `adalm_pluto` schema hash in
+`schemas.json` changes.
 
 ## Wire and resource bounds
 

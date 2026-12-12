@@ -259,6 +259,7 @@ class Controller:
         )
 
         action_timeout_s = self.config.timeouts.get(integration_id, {}).get('action_timeout_s', 30.0)
+        adapter_options = self.config.adapter_options.get(integration_id)
         try:
             validate_selector(selector)
             validate_configuration(
@@ -266,7 +267,10 @@ class Controller:
                 configuration,
                 device_limits=device_limits,
                 action_timeout_s=action_timeout_s,
+                adapter_options=adapter_options,
             )
+        except IntegrationError as exc:
+            raise IntegrationError(exc.code, _sanitize_validation_message(str(exc))) from None
         except ValueError as exc:
             raise IntegrationError('invalid_configuration', _sanitize_validation_message(str(exc))) from None
 
@@ -401,7 +405,8 @@ class Controller:
                         created_binding = True
                 if self._runtime is None:
                     self._runtime = Runtime(self.registry, timeouts=self.config.timeouts,
-                                            user_code=self.config.user_code)
+                                            user_code=self.config.user_code,
+                                            adapter_options=self.config.adapter_options)
                 try:
                     result = self._runtime.start(binding, integration_id, profile, request['configuration'], request_key=request_key)
                 except Exception:

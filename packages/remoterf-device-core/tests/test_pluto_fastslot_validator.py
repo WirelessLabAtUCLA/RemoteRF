@@ -11,19 +11,22 @@ import pytest
 
 from remoterf_device_core.adapters import pluto_fastslot
 from remoterf_device_core.adapters.pluto_fastslot.validator import (
+    CLOSED_LOOP_PROFILE,
     HW_MAX_LO_HZ,
     HW_MIN_LO_HZ,
     MAX_IQ_AMPLITUDE,
     MAX_WAVEFORMS_B64_BYTES,
+    parse_adapter_options,
     parse_device_limits,
     quantize_tx_gain_db,
+    serialize_adapter_options,
     serialize_device_limits,
     snap_tx_gain_cap_db,
     validate_configuration,
     validate_selector,
 )
 from remoterf_device_core.freq_ranges import DirectionFreqLimits, FreqLimits
-from remoterf_device_core.integrations.payload import MAX_REQUEST_BYTES, object_data
+from remoterf_device_core.integrations.payload import IntegrationError, MAX_REQUEST_BYTES, object_data
 
 
 def _encode_iq(samples: np.ndarray) -> str:
@@ -644,3 +647,253 @@ def test_parse_device_limits_rejects_unknown_keys_and_explicit_none(bad_limits):
         parse_device_limits(bad_limits)
     with pytest.raises(ValueError):
         validate_configuration("slotted", _config(), device_limits=bad_limits)
+
+
+def _closed_loop_config(**overrides) -> dict:
+    key_b64 = base64.b64encode(bytes(range(32))).decode("ascii")
+    base = {
+        "sample_rate": 2_000_000,
+        "slot_samples": 4096,
+        "slot_period_us": 10_000,
+        "channels": [915_000_000, 920_000_000],
+        "tx_gain_db": -20.0,
+        "rx_gain_db": 30.0,
+        "max_slots": 100,
+        "controller": {"host": "127.0.0.1", "port": 9999, "key_b64": key_b64},
+    }
+    base.update(overrides)
+    return base
+
+
+def test_pluto_fastslot_adapter_options_validation_and_roundtrip():
+    defaults = parse_adapter_options(None)
+    assert defaults.tx_duty_max_per_100 == 50
+    assert defaults.closed_loop_peers == ()
+    assert defaults.closed_loop_heartbeat_max_ms == 1000
+    assert parse_adapter_options({}) == defaults
+
+    # Accepts frozen MappingProxyType + tuple peers, IPv4 & IPv6 CIDRs (strict=False).
+    opts_raw = MappingProxyType({
+        "tx_duty_max_per_100": 35,
+        "closed_loop_peers": ("127.0.0.1/8", "::1/128", "10.20.30.40/24"),
+        "closed_loop_heartbeat_max_ms": 2500,
+    })
+    parsed = parse_adapter_options(opts_raw)
+    assert parsed.tx_duty_max_per_100 == 35
+    assert len(parsed.closed_loop_peers) == 3
+    assert parsed.closed_loop_heartbeat_max_ms == 2500
+    assert parse_adapter_options(serialize_adapter_options(opts_raw)) == parsed
+
+    # Exactly 16 peers allowed; 17 refused.
+    parse_adapter_options({"closed_loop_peers": [f"10.0.{i}.0/24" for i in range(16)]})
+    with pytest.raises(IntegrationError) as exc17:
+        parse_adapter_options({"closed_loop_peers": [f"10.0.{i}.0/24" for i in range(17)]})
+    assert exc17.value.code == "invalid_configuration"
+
+
+@pytest.mark.parametrize("bad_opts", [
+    "not-a-mapping",
+    [],
+    {1: 2},
+    {"unknown_key": 1},
+    {"tx_duty_max_per_100": 0},
+    {"tx_duty_max_per_100": 101},
+    {"tx_duty_max_per_100": True},
+    {"tx_duty_max_per_100": 50.0},
+    {"tx_duty_max_per_100": "50"},
+    {"closed_loop_peers": "127.0.0.0/8"},
+    {"closed_loop_peers": [123]},
+    {"closed_loop_peers": ["not-a-cidr"]},
+    {"closed_loop_peers": [" 127.0.0.0/8"]},
+    {"closed_loop_peers": ["fe80::1%eth0/64"]},
+    {"closed_loop_heartbeat_max_ms": 49},
+    {"closed_loop_heartbeat_max_ms": 5001},
+    {"closed_loop_heartbeat_max_ms": False},
+    {"closed_loop_heartbeat_max_ms": 1000.0},
+])
+def test_pluto_fastslot_bad_adapter_options_refuse_invalid_configuration(bad_opts):
+    with pytest.raises(IntegrationError) as exc:
+        parse_adapter_options(bad_opts)
+    assert exc.value.code == "invalid_configuration"
+    with pytest.raises(IntegrationError) as exc2:
+        validate_configuration("slotted", _config(), device_limits=_limits(), adapter_options=bad_opts)
+    assert exc2.value.code == "invalid_configuration"
+
+
+def test_static_duty_validation_window_edges_wrap_and_lbt():
+    # Default 50% keeps t0:p0 r0 t1:p0 r1 valid across repeats.
+    validate_configuration(
+        "slotted",
+        _config(channels=[915_000_000, 920_000_000], schedule="t0:p0 r0 t1:p0 r1", repeat=50),
+        device_limits=_limits(),
+    )
+
+    # Exact 50 TX in 100 slots valid; 50 TX + 49 idle repeated hits 51/100 across boundary -> refused.
+    ok_50_50 = " ".join(["t0:p0"] * 50 + ["i"] * 50)
+    validate_configuration("slotted", _config(schedule=ok_50_50, repeat=3), device_limits=_limits())
+    bad_50_49 = " ".join(["t0:p0"] * 50 + ["i"] * 49)
+    with pytest.raises(ValueError, match="tx_duty"):
+        validate_configuration("slotted", _config(schedule=bad_50_49, repeat=2), device_limits=_limits())
+
+    # Wrap across repeat boundary: 30 TX + 50 idle + 30 TX is valid for repeat=1 (max 50/100),
+    # but repeat=2 puts 60 consecutive TX slots across the boundary -> refused!
+    wrap_sched = " ".join(["t0:p0"] * 30 + ["i"] * 50 + ["t0:p0"] * 30)
+    validate_configuration("slotted", _config(schedule=wrap_sched, repeat=1), device_limits=_limits())
+    with pytest.raises(ValueError, match="tx_duty"):
+        validate_configuration("slotted", _config(schedule=wrap_sched, repeat=2), device_limits=_limits())
+
+    # Short schedules (<100 slots): 50 TX allowed, 51 TX refused.
+    validate_configuration("slotted", _config(schedule=" ".join(["t0:p0"] * 50), repeat=1), device_limits=_limits())
+    with pytest.raises(ValueError, match="tx_duty"):
+        validate_configuration("slotted", _config(schedule=" ".join(["t0:p0"] * 51), repeat=1), device_limits=_limits())
+
+    # LBT tokens count as potential TX ([0, 1] per token): 50/100 passes cap 50, fails cap 49.
+    validate_configuration(
+        "slotted",
+        _config(schedule="l0:p0", repeat=100),
+        device_limits=_limits(),
+        adapter_options={"tx_duty_max_per_100": 50},
+    )
+    with pytest.raises(ValueError, match="tx_duty"):
+        validate_configuration(
+            "slotted",
+            _config(schedule="l0:p0", repeat=100),
+            device_limits=_limits(),
+            adapter_options={"tx_duty_max_per_100": 49},
+        )
+
+    # Effective cap = min(operator, run config): config can tighten, NEVER loosen operator cap.
+    with pytest.raises(ValueError, match="tx_duty"):
+        validate_configuration(
+            "slotted",
+            _config(schedule=" ".join(["t0:p0"] * 21), tx_duty_max_per_100=20),
+            device_limits=_limits(),
+            adapter_options={"tx_duty_max_per_100": 50},
+        )
+    with pytest.raises(ValueError, match="tx_duty"):
+        validate_configuration(
+            "slotted",
+            _config(schedule=" ".join(["t0:p0"] * 21), tx_duty_max_per_100=80),
+            device_limits=_limits(),
+            adapter_options={"tx_duty_max_per_100": 20},
+        )
+    for bad_duty in (0, 101, True, 25.0, "25"):
+        with pytest.raises(ValueError, match="tx_duty_max_per_100"):
+            validate_configuration("slotted", _config(tx_duty_max_per_100=bad_duty), device_limits=_limits())
+
+
+def test_start_at_unix_ms_validation_both_profiles():
+    fixed_now = 1_750_000_000.0
+    now_ms = int(fixed_now * 1000)
+    cl_opts = {"closed_loop_peers": ["127.0.0.0/8"]}
+
+    # Valid future within 60 s accepted in both profiles.
+    n_slot = validate_configuration(
+        "slotted",
+        _config(start_at_unix_ms=now_ms + 5_000),
+        device_limits=_limits(),
+        wall_clock=lambda: fixed_now,
+    )
+    assert n_slot["start_at_unix_ms"] == now_ms + 5_000
+
+    n_cl = validate_configuration(
+        CLOSED_LOOP_PROFILE,
+        _closed_loop_config(start_at_unix_ms=now_ms + 60_000),
+        device_limits=_limits(),
+        adapter_options=cl_opts,
+        wall_clock=lambda: fixed_now,
+    )
+    assert n_cl["start_at_unix_ms"] == now_ms + 60_000
+
+    # Past (<= now) and >60 s future and non-int rejected in both profiles.
+    for bad_ts in (now_ms, now_ms - 1, now_ms + 60_001, float(now_ms + 1000), True, "12345"):
+        with pytest.raises(ValueError, match="start_at_unix_ms"):
+            validate_configuration(
+                "slotted",
+                _config(start_at_unix_ms=bad_ts),
+                device_limits=_limits(),
+                wall_clock=lambda: fixed_now,
+            )
+        with pytest.raises(ValueError, match="start_at_unix_ms"):
+            validate_configuration(
+                CLOSED_LOOP_PROFILE,
+                _closed_loop_config(start_at_unix_ms=bad_ts),
+                device_limits=_limits(),
+                adapter_options=cl_opts,
+                wall_clock=lambda: fixed_now,
+            )
+
+
+def test_closed_loop_validation_peers_and_fields():
+    # Without operator peers -> closed_loop_disabled.
+    with pytest.raises(IntegrationError) as exc_disabled:
+        validate_configuration(
+            CLOSED_LOOP_PROFILE, _closed_loop_config(), device_limits=_limits(), adapter_options={}
+        )
+    assert exc_disabled.value.code == "closed_loop_disabled"
+
+    # Peer outside allowlist -> closed_loop_peer_denied.
+    with pytest.raises(IntegrationError) as exc_denied:
+        validate_configuration(
+            CLOSED_LOOP_PROFILE,
+            _closed_loop_config(controller={
+                "host": "10.0.0.5",
+                "port": 9999,
+                "key_b64": base64.b64encode(bytes(32)).decode("ascii"),
+            }),
+            device_limits=_limits(),
+            adapter_options={"closed_loop_peers": ["127.0.0.0/8"]},
+        )
+    assert exc_denied.value.code == "closed_loop_peer_denied"
+
+    # Valid closed_loop normalizes defaults cleanly.
+    opts = {"closed_loop_peers": ["127.0.0.0/8", "::1/128"], "closed_loop_heartbeat_max_ms": 500}
+    norm = validate_configuration(
+        CLOSED_LOOP_PROFILE, _closed_loop_config(), device_limits=_limits(), adapter_options=opts
+    )
+    assert norm["sps"] == 4
+    assert norm["power_levels_db"] == [0.0]
+    assert norm["heartbeat_ms"] == 250
+    assert norm["default_action"] == "listen"
+    assert object_data(norm, max_bytes=MAX_REQUEST_BYTES) == norm
+
+    # IPv6 peer allowed when inside IPv6 CIDR.
+    norm_v6 = validate_configuration(
+        CLOSED_LOOP_PROFILE,
+        _closed_loop_config(controller={
+            "host": "0:0:0:0:0:0:0:1",
+            "port": 9999,
+            "key_b64": base64.b64encode(bytes(32)).decode("ascii"),
+        }),
+        device_limits=_limits(),
+        adapter_options=opts,
+    )
+    assert norm_v6["controller"]["host"] == "::1"
+
+    # Rejects DNS names, IPv4-mapped IPv6, bad port, wrong key length, bad sps/power/max_slots/heartbeat/default_action.
+    good_key = base64.b64encode(bytes(32)).decode("ascii")
+    bad_configs = [
+        _closed_loop_config(controller={"host": "localhost", "port": 9999, "key_b64": good_key}),
+        _closed_loop_config(controller={"host": "::ffff:127.0.0.1", "port": 9999, "key_b64": good_key}),
+        _closed_loop_config(controller={"host": "127.0.0.1", "port": 1023, "key_b64": good_key}),
+        _closed_loop_config(controller={"host": "127.0.0.1", "port": 65536, "key_b64": good_key}),
+        _closed_loop_config(controller={"host": "127.0.0.1", "port": 9999, "key_b64": base64.b64encode(bytes(16)).decode("ascii")}),
+        _closed_loop_config(controller={"host": "127.0.0.1", "port": 9999, "key_b64": "not-base64!!!"}),
+        _closed_loop_config(sps=1),
+        _closed_loop_config(sps=17),
+        _closed_loop_config(sps=True),
+        _closed_loop_config(power_levels_db=[]),
+        _closed_loop_config(power_levels_db=[0.0, -5.0, -10.0, -15.0, -20.0]),
+        _closed_loop_config(power_levels_db=[-30.1]),
+        _closed_loop_config(power_levels_db=[0.1]),
+        _closed_loop_config(max_slots=0),
+        _closed_loop_config(max_slots=200_001),
+        _closed_loop_config(max_slots=3000, slot_period_us=10_000),  # 30 s > 25 s budget
+        _closed_loop_config(heartbeat_ms=49),
+        _closed_loop_config(heartbeat_ms=501),  # exceeds operator max 500
+        _closed_loop_config(default_action="tx"),
+        _closed_loop_config(schedule="t0:p0"),  # unknown field in closed_loop
+    ]
+    for bad in bad_configs:
+        with pytest.raises(ValueError):
+            validate_configuration(CLOSED_LOOP_PROFILE, bad, device_limits=_limits(), adapter_options=opts)

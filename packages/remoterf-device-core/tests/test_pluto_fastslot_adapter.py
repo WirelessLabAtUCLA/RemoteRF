@@ -292,6 +292,7 @@ def _context(
     *,
     processes=None,
     device_limits=_UNSET,
+    adapter_options=None,
     selector=None,
     device_type: str = "adalm_pluto",
     start_timeout_s: float = 30.0,
@@ -308,6 +309,7 @@ def _context(
         selector={"serial": "10447392da11", "uri": "ip:192.168.4.101"} if selector is None else selector,
         processes=processes if processes is not None else ControlledFakeProcesses(),
         device_limits=_limits() if device_limits is _UNSET else device_limits,
+        adapter_options=MappingProxyType({}) if adapter_options is None else adapter_options,
         start_timeout_s=start_timeout_s,
         action_timeout_s=action_timeout_s,
         stop_timeout_s=stop_timeout_s,
@@ -322,7 +324,7 @@ def test_manifest_loads_through_registry_and_creates_adapter(tmp_path):
     assert manifest.contract_version == "0.1"
     assert manifest.factory == "remoterf_device_core.adapters.pluto_fastslot:create_adapter"
     assert manifest.device_types == ("adalm_pluto",)
-    assert manifest.profiles == ("slotted",)
+    assert manifest.profiles == ("slotted", "closed_loop")
     assert manifest.actions == ("health", "run")
 
     registry = Registry([manifest], enabled={"7": [manifest.integration_id]})
@@ -808,3 +810,35 @@ def test_run_timeout_raises_and_triggers_runtime_cleanup_and_safe_park(tmp_path,
         _wait_until(lambda: runtime.drained(binding))
         runtime.close()
         journal.close()
+
+
+def test_adapter_options_validation_and_start_at_run_override(tmp_path):
+    from remoterf_device_core.integrations import IntegrationError
+
+    # Bad adapter_options refused at validate() with IntegrationError('invalid_configuration').
+    bad_ctx = _context(tmp_path, adapter_options=MappingProxyType({"bad_opt": 1}))
+    with pytest.raises(IntegrationError) as exc:
+        create_adapter(bad_ctx).validate("slotted", _config())
+    assert exc.value.code == "invalid_configuration"
+
+    # Run action supports optional start_at_unix_ms override and returns start_error_us & duty_blocked.
+    radio = FakePluto(serial="10447392da11", fastlock=True)
+    procs = ThreadedWorkerProcesses(radio)
+    ctx = _context(tmp_path, processes=procs)
+    adapter = create_adapter(ctx)
+    adapter.start("slotted", _config(slot_samples=512, slot_period_us=500, repeat=1))
+    try:
+        # Past start_at_unix_ms refused as ok=False without crashing worker.
+        past = adapter.call("run", {"start_at_unix_ms": int((time.time() - 5.0) * 1000)})
+        assert past["ok"] is False
+        assert "passed" in past["error"]
+
+        # Valid near-future start_at_unix_ms succeeds and reports start_error_us.
+        target_ms = int((time.time() + 0.08) * 1000)
+        res = adapter.call("run", {"start_at_unix_ms": target_ms})
+        assert res["ok"] is True
+        assert res["duty_blocked"] == 0
+        assert res["start_error_us"] is not None
+        assert abs(res["start_error_us"]) < 100_000.0
+    finally:
+        adapter.stop()

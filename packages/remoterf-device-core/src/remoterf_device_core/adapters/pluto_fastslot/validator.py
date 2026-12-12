@@ -12,6 +12,7 @@ from dataclasses import dataclass
 import ipaddress
 import math
 import re
+import time
 
 import numpy as np
 
@@ -30,6 +31,8 @@ from remoterf_device_core.integrations.payload import (
 
 
 PROFILE = "slotted"
+CLOSED_LOOP_PROFILE = "closed_loop"
+VALID_PROFILES = frozenset({PROFILE, CLOSED_LOOP_PROFILE})
 
 AD9361_TX_GAIN_STEP_DB = 0.25
 MIN_TX_GAIN_DB = -89.75
@@ -66,8 +69,37 @@ DEFAULT_LBT_THRESHOLD_DB = -60.0
 MIN_LBT_THRESHOLD_DB = -200.0
 MAX_LBT_THRESHOLD_DB = 100.0
 
+DUTY_WINDOW_SLOTS = 100
+DEFAULT_TX_DUTY_MAX_PER_100 = 50
+MIN_TX_DUTY_MAX_PER_100 = 1
+MAX_TX_DUTY_MAX_PER_100 = 100
+
+MAX_START_AT_LEAD_MS = 60_000
+
+MAX_CLOSED_LOOP_PEERS = 16
+DEFAULT_CLOSED_LOOP_HEARTBEAT_MAX_MS = 1000
+MIN_HEARTBEAT_MS = 50
+MAX_HEARTBEAT_MS = 5000
+DEFAULT_HEARTBEAT_MS = 250
+
+MIN_SPS = 2
+MAX_SPS = 16
+DEFAULT_SPS = 4
+MAX_POWER_LEVELS = 4
+MIN_POWER_LEVEL_DB = -30.0
+MAX_POWER_LEVEL_DB = 0.0
+MIN_CONTROLLER_PORT = 1024
+MAX_CONTROLLER_PORT = 65535
+CONTROLLER_KEY_BYTES = 32
+DEFAULT_ACTIONS = frozenset({"listen", "idle"})
+
 _TX_FREQ_KEYS = frozenset({"tx_min_freq", "tx_max_freq", "tx_allow", "tx_deny"})
 _ALLOWED_DEVICE_LIMIT_KEYS = ALL_LOCKOUT_KEYS | {"_freq_limits"}
+_ALLOWED_ADAPTER_OPTION_KEYS = frozenset({
+    "tx_duty_max_per_100",
+    "closed_loop_peers",
+    "closed_loop_heartbeat_max_ms",
+})
 
 ALLOWED_CONFIG_KEYS = frozenset({
     "sample_rate",
@@ -81,6 +113,25 @@ ALLOWED_CONFIG_KEYS = frozenset({
     "repeat",
     "lbt_threshold_db",
     "detect",
+    "tx_duty_max_per_100",
+    "start_at_unix_ms",
+})
+
+ALLOWED_CLOSED_LOOP_KEYS = frozenset({
+    "sample_rate",
+    "slot_samples",
+    "slot_period_us",
+    "channels",
+    "tx_gain_db",
+    "rx_gain_db",
+    "sps",
+    "power_levels_db",
+    "max_slots",
+    "controller",
+    "heartbeat_ms",
+    "default_action",
+    "tx_duty_max_per_100",
+    "start_at_unix_ms",
 })
 
 SERIAL_RE = re.compile(r"[A-Za-z0-9]{1,64}")
@@ -417,19 +468,155 @@ def _check_channel_band(
         raise ValueError(rx_limits.format_band_error("rx", a, b, detail="rx_lo ± sample_rate/2"))
 
 
+@dataclass(frozen=True)
+class AdapterOptions:
+    tx_duty_max_per_100: int = DEFAULT_TX_DUTY_MAX_PER_100
+    closed_loop_peers: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = ()
+    closed_loop_heartbeat_max_ms: int = DEFAULT_CLOSED_LOOP_HEARTBEAT_MAX_MS
+
+
+def parse_adapter_options(adapter_options) -> AdapterOptions:
+    """Parse and validate operator adapter_options for pluto_fastslot.
+
+    Unknown keys or bad types/ranges fail closed with IntegrationError('invalid_configuration').
+    """
+    if adapter_options is None:
+        return AdapterOptions()
+    if not isinstance(adapter_options, Mapping):
+        raise IntegrationError("invalid_configuration", "adapter_options must be a mapping")
+    if any(type(k) is not str for k in adapter_options):
+        raise IntegrationError("invalid_configuration", "adapter_options keys must be strings")
+    unknown = set(adapter_options) - _ALLOWED_ADAPTER_OPTION_KEYS
+    if unknown:
+        raise IntegrationError(
+            "invalid_configuration",
+            f"unknown adapter_options key(s): {', '.join(sorted(unknown))}",
+        )
+
+    tx_duty = adapter_options.get("tx_duty_max_per_100", DEFAULT_TX_DUTY_MAX_PER_100)
+    if type(tx_duty) is not int or not MIN_TX_DUTY_MAX_PER_100 <= tx_duty <= MAX_TX_DUTY_MAX_PER_100:
+        raise IntegrationError(
+            "invalid_configuration",
+            f"tx_duty_max_per_100 must be an integer between {MIN_TX_DUTY_MAX_PER_100} and {MAX_TX_DUTY_MAX_PER_100}",
+        )
+
+    raw_peers = adapter_options.get("closed_loop_peers", ())
+    if not isinstance(raw_peers, (list, tuple)) or len(raw_peers) > MAX_CLOSED_LOOP_PEERS:
+        raise IntegrationError(
+            "invalid_configuration",
+            f"closed_loop_peers must be a list of at most {MAX_CLOSED_LOOP_PEERS} CIDR strings",
+        )
+    peers: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for item in raw_peers:
+        if type(item) is not str or not item or item.strip() != item or "%" in item:
+            raise IntegrationError("invalid_configuration", "closed_loop_peers entries must be CIDR strings")
+        try:
+            net = ipaddress.ip_network(item, strict=False)
+        except ValueError:
+            raise IntegrationError("invalid_configuration", "invalid CIDR in closed_loop_peers") from None
+        peers.append(net)
+
+    hb_max = adapter_options.get("closed_loop_heartbeat_max_ms", DEFAULT_CLOSED_LOOP_HEARTBEAT_MAX_MS)
+    if type(hb_max) is not int or not MIN_HEARTBEAT_MS <= hb_max <= MAX_HEARTBEAT_MS:
+        raise IntegrationError(
+            "invalid_configuration",
+            f"closed_loop_heartbeat_max_ms must be an integer between {MIN_HEARTBEAT_MS} and {MAX_HEARTBEAT_MS}",
+        )
+
+    return AdapterOptions(
+        tx_duty_max_per_100=tx_duty,
+        closed_loop_peers=tuple(peers),
+        closed_loop_heartbeat_max_ms=hb_max,
+    )
+
+
+def serialize_adapter_options(adapter_options) -> dict:
+    """Convert validated adapter_options into a plain JSON-serializable dict for the worker."""
+    parsed = parse_adapter_options(adapter_options)
+    return {
+        "tx_duty_max_per_100": parsed.tx_duty_max_per_100,
+        "closed_loop_peers": [str(net) for net in parsed.closed_loop_peers],
+        "closed_loop_heartbeat_max_ms": parsed.closed_loop_heartbeat_max_ms,
+    }
+
+
+def check_static_tx_duty(
+    parsed_tokens: list[tuple[str, int | None, str | None]],
+    repeat: int,
+    cap: int,
+) -> None:
+    """Verify no 100-slot window across schedule x repeat exceeds cap potential TX slots.
+
+    LBT tokens expand to [rx(0), potential_tx(1)]. Runs in O(min(total, rep_len + 99)).
+    """
+    per_rep: list[int] = []
+    for kind, _, _ in parsed_tokens:
+        if kind == "t":
+            per_rep.append(1)
+        elif kind == "l":
+            per_rep.append(0)
+            per_rep.append(1)
+        else:
+            per_rep.append(0)
+    rep_len = len(per_rep)
+    if rep_len == 0:
+        return
+    total = rep_len * repeat
+    # For a periodic sequence of period rep_len, every length-100 window starts at
+    # an offset congruent mod rep_len to 0..rep_len-1, so scanning min(total, rep_len + 99)
+    # slots visits every distinct 100-slot window including wrap across repeats.
+    scan_len = min(total, rep_len + DUTY_WINDOW_SLOTS - 1)
+    ring = [0] * DUTY_WINDOW_SLOTS
+    tx_in_win = 0
+    for idx in range(scan_len):
+        flag = per_rep[idx % rep_len]
+        pos = idx % DUTY_WINDOW_SLOTS
+        tx_in_win += flag - ring[pos]
+        ring[pos] = flag
+        if tx_in_win > cap:
+            raise ValueError(
+                f"schedule exceeds tx_duty limit: {tx_in_win} TX slots in {DUTY_WINDOW_SLOTS}-slot window (cap {cap})"
+            )
+
+
+def _decode_controller_key(key_b64) -> bytes:
+    if type(key_b64) is not str:
+        raise ValueError("controller.key_b64 must be a base64 string")
+    try:
+        raw_ascii = key_b64.encode("ascii")
+    except UnicodeEncodeError:
+        raise ValueError("controller.key_b64 must be ASCII base64") from None
+    try:
+        raw = base64.b64decode(raw_ascii, validate=True)
+    except (binascii.Error, ValueError):
+        raise ValueError("controller.key_b64 is not valid base64") from None
+    if len(raw) != CONTROLLER_KEY_BYTES:
+        raise ValueError(f"controller.key_b64 must decode to exactly {CONTROLLER_KEY_BYTES} bytes")
+    return raw
+
+
 def validate_configuration(
     profile: str,
     configuration: dict,
     *,
     device_limits,
     action_timeout_s: float = 30.0,
+    adapter_options=None,
+    wall_clock=time.time,
 ) -> dict:
-    """Validate and normalize a slotted configuration against device_limits."""
-    if profile != PROFILE:
+    """Validate and normalize a slotted or closed_loop configuration against limits and options."""
+    if profile not in VALID_PROFILES:
         raise ValueError(f"unsupported profile: {profile!r}")
+    opts = parse_adapter_options(adapter_options)
+    if profile == CLOSED_LOOP_PROFILE and not opts.closed_loop_peers:
+        raise IntegrationError(
+            "closed_loop_disabled",
+            "closed_loop profile is disabled (no closed_loop_peers configured)",
+        )
     if type(configuration) is not dict:
         raise ValueError("configuration must be an object")
-    unknown = set(configuration) - ALLOWED_CONFIG_KEYS
+    allowed_keys = ALLOWED_CONFIG_KEYS if profile == PROFILE else ALLOWED_CLOSED_LOOP_KEYS
+    unknown = set(configuration) - allowed_keys
     if unknown:
         raise ValueError(f"unknown configuration field(s): {', '.join(sorted(unknown))}")
 
@@ -512,83 +699,199 @@ def validate_configuration(
     if not MIN_RX_GAIN_DB <= rx_gain_db <= MAX_RX_GAIN_DB:
         raise ValueError(f"rx_gain_db must be between {MIN_RX_GAIN_DB:g} and {MAX_RX_GAIN_DB:g} dB")
 
-    raw_waveforms = configuration.get("waveforms", {})
-    if type(raw_waveforms) is not dict:
-        raise ValueError("waveforms must be an object")
-    if len(raw_waveforms) > MAX_WAVEFORMS:
-        raise ValueError(f"at most {MAX_WAVEFORMS} waveforms are allowed")
-    total_b64 = 0
-    for name, b64_str in raw_waveforms.items():
-        if type(name) is not str or not WAVEFORM_NAME_RE.fullmatch(name):
-            raise ValueError(f"invalid waveform name: {name!r}")
-        if type(b64_str) is not str:
-            raise ValueError(f"waveform {name!r} must be a base64 string")
-        total_b64 += len(b64_str)
-        if total_b64 > MAX_WAVEFORMS_B64_BYTES:
-            raise ValueError(f"total waveform base64 exceeds {MAX_WAVEFORMS_B64_BYTES} bytes")
-    norm_waveforms: dict[str, str] = {}
-    for name, b64_str in raw_waveforms.items():
-        decode_waveform(b64_str, max_samples=slot_samples)
-        norm_waveforms[name] = b64_str
+    cfg_duty: int | None = None
+    if "tx_duty_max_per_100" in configuration:
+        cfg_duty = _exact_int(configuration["tx_duty_max_per_100"], "tx_duty_max_per_100")
+        if not MIN_TX_DUTY_MAX_PER_100 <= cfg_duty <= MAX_TX_DUTY_MAX_PER_100:
+            raise ValueError(
+                f"tx_duty_max_per_100 must be between {MIN_TX_DUTY_MAX_PER_100} and {MAX_TX_DUTY_MAX_PER_100}"
+            )
+    effective_duty_cap = min(opts.tx_duty_max_per_100, cfg_duty) if cfg_duty is not None else opts.tx_duty_max_per_100
 
-    if "schedule" not in configuration:
-        raise ValueError("schedule is required")
-    parsed_tokens = parse_schedule(
-        configuration["schedule"],
-        num_channels=len(norm_channels),
-        waveforms=norm_waveforms,
-    )
+    start_at_unix_ms: int | None = None
+    if "start_at_unix_ms" in configuration:
+        start_at_unix_ms = _exact_int(configuration["start_at_unix_ms"], "start_at_unix_ms")
+        now_ms = float(wall_clock()) * 1000.0
+        delta_ms = float(start_at_unix_ms) - now_ms
+        if delta_ms <= 0.0:
+            raise ValueError("start_at_unix_ms has already passed")
+        if delta_ms > MAX_START_AT_LEAD_MS:
+            raise ValueError("start_at_unix_ms must be at most 60 s in the future")
 
-    has_tx = any(kind in ("t", "l") for kind, _, _ in parsed_tokens)
-    if has_tx and not limits.tx_enabled:
-        raise ValueError("TX is disabled on this device (receive-only)")
-    if has_tx and limits.tx_allowed_channels is not None and 0 not in limits.tx_allowed_channels:
-        raise ValueError("TX channel 0 is not allowed on this device")
+    if profile == PROFILE:
+        raw_waveforms = configuration.get("waveforms", {})
+        if type(raw_waveforms) is not dict:
+            raise ValueError("waveforms must be an object")
+        if len(raw_waveforms) > MAX_WAVEFORMS:
+            raise ValueError(f"at most {MAX_WAVEFORMS} waveforms are allowed")
+        total_b64 = 0
+        for name, b64_str in raw_waveforms.items():
+            if type(name) is not str or not WAVEFORM_NAME_RE.fullmatch(name):
+                raise ValueError(f"invalid waveform name: {name!r}")
+            if type(b64_str) is not str:
+                raise ValueError(f"waveform {name!r} must be a base64 string")
+            total_b64 += len(b64_str)
+            if total_b64 > MAX_WAVEFORMS_B64_BYTES:
+                raise ValueError(f"total waveform base64 exceeds {MAX_WAVEFORMS_B64_BYTES} bytes")
+        norm_waveforms: dict[str, str] = {}
+        for name, b64_str in raw_waveforms.items():
+            decode_waveform(b64_str, max_samples=slot_samples)
+            norm_waveforms[name] = b64_str
 
-    repeat = _exact_int(configuration.get("repeat", 1), "repeat")
-    if not MIN_REPEAT <= repeat <= MAX_REPEAT:
-        raise ValueError(f"repeat must be between {MIN_REPEAT} and {MAX_REPEAT}")
-
-    lbt_threshold_db = _finite_number(
-        configuration.get("lbt_threshold_db", DEFAULT_LBT_THRESHOLD_DB),
-        "lbt_threshold_db",
-    )
-    if not MIN_LBT_THRESHOLD_DB <= lbt_threshold_db <= MAX_LBT_THRESHOLD_DB:
-        raise ValueError(
-            f"lbt_threshold_db must be between {MIN_LBT_THRESHOLD_DB:g} and {MAX_LBT_THRESHOLD_DB:g}"
+        if "schedule" not in configuration:
+            raise ValueError("schedule is required")
+        parsed_tokens = parse_schedule(
+            configuration["schedule"],
+            num_channels=len(norm_channels),
+            waveforms=norm_waveforms,
         )
 
-    detect = configuration.get("detect", False)
-    if type(detect) is not bool:
-        raise ValueError("detect must be a bool")
+        has_tx = any(kind in ("t", "l") for kind, _, _ in parsed_tokens)
+        if has_tx and not limits.tx_enabled:
+            raise ValueError("TX is disabled on this device (receive-only)")
+        if has_tx and limits.tx_allowed_channels is not None and 0 not in limits.tx_allowed_channels:
+            raise ValueError("TX channel 0 is not allowed on this device")
 
-    slots_per_repeat = sum(2 if kind == "l" else 1 for kind, _, _ in parsed_tokens)
-    total_slots = slots_per_repeat * repeat
-    if total_slots > MAX_TOTAL_SLOTS:
-        raise ValueError(f"total slots {total_slots} exceeds maximum of {MAX_TOTAL_SLOTS}")
-    if total_slots * slot_period_us > budget_s * 1_000_000.0:
-        raise ValueError(
-            f"planned duration {(total_slots * slot_period_us) / 1e6:.3f} s exceeds "
-            f"action budget of {budget_s:.3f} s"
+        repeat = _exact_int(configuration.get("repeat", 1), "repeat")
+        if not MIN_REPEAT <= repeat <= MAX_REPEAT:
+            raise ValueError(f"repeat must be between {MIN_REPEAT} and {MAX_REPEAT}")
+
+        lbt_threshold_db = _finite_number(
+            configuration.get("lbt_threshold_db", DEFAULT_LBT_THRESHOLD_DB),
+            "lbt_threshold_db",
         )
+        if not MIN_LBT_THRESHOLD_DB <= lbt_threshold_db <= MAX_LBT_THRESHOLD_DB:
+            raise ValueError(
+                f"lbt_threshold_db must be between {MIN_LBT_THRESHOLD_DB:g} and {MAX_LBT_THRESHOLD_DB:g}"
+            )
 
-    norm_schedule = " ".join(
-        "i" if kind == "i" else (f"r{ch}" if kind == "r" else f"{kind}{ch}:{wf}")
-        for kind, ch, wf in parsed_tokens
-    )
-    normalized = {
-        "sample_rate": sr_hz,
-        "slot_samples": slot_samples,
-        "slot_period_us": slot_period_us,
-        "channels": norm_channels,
-        "tx_gain_db": tx_gain_db,
-        "rx_gain_db": rx_gain_db,
-        "waveforms": norm_waveforms,
-        "schedule": norm_schedule,
-        "repeat": repeat,
-        "lbt_threshold_db": lbt_threshold_db,
-        "detect": detect,
-    }
+        detect = configuration.get("detect", False)
+        if type(detect) is not bool:
+            raise ValueError("detect must be a bool")
+
+        slots_per_repeat = sum(2 if kind == "l" else 1 for kind, _, _ in parsed_tokens)
+        total_slots = slots_per_repeat * repeat
+        if total_slots > MAX_TOTAL_SLOTS:
+            raise ValueError(f"total slots {total_slots} exceeds maximum of {MAX_TOTAL_SLOTS}")
+        if total_slots * slot_period_us > budget_s * 1_000_000.0:
+            raise ValueError(
+                f"planned duration {(total_slots * slot_period_us) / 1e6:.3f} s exceeds "
+                f"action budget of {budget_s:.3f} s"
+            )
+
+        check_static_tx_duty(parsed_tokens, repeat, effective_duty_cap)
+
+        norm_schedule = " ".join(
+            "i" if kind == "i" else (f"r{ch}" if kind == "r" else f"{kind}{ch}:{wf}")
+            for kind, ch, wf in parsed_tokens
+        )
+        normalized = {
+            "sample_rate": sr_hz,
+            "slot_samples": slot_samples,
+            "slot_period_us": slot_period_us,
+            "channels": norm_channels,
+            "tx_gain_db": tx_gain_db,
+            "rx_gain_db": rx_gain_db,
+            "waveforms": norm_waveforms,
+            "schedule": norm_schedule,
+            "repeat": repeat,
+            "lbt_threshold_db": lbt_threshold_db,
+            "detect": detect,
+        }
+    else:
+        sps = _exact_int(configuration.get("sps", DEFAULT_SPS), "sps")
+        if not MIN_SPS <= sps <= MAX_SPS:
+            raise ValueError(f"sps must be between {MIN_SPS} and {MAX_SPS}")
+
+        raw_power_levels = configuration.get("power_levels_db", [0.0])
+        if type(raw_power_levels) is not list or not 1 <= len(raw_power_levels) <= MAX_POWER_LEVELS:
+            raise ValueError(
+                f"power_levels_db must be a list of 1..{MAX_POWER_LEVELS} values in [{MIN_POWER_LEVEL_DB:g}, {MAX_POWER_LEVEL_DB:g}] dB"
+            )
+        norm_power_levels: list[float] = []
+        for idx, raw_pwr in enumerate(raw_power_levels):
+            pwr = _finite_number(raw_pwr, f"power_levels_db[{idx}]")
+            if not MIN_POWER_LEVEL_DB <= pwr <= MAX_POWER_LEVEL_DB:
+                raise ValueError(
+                    f"power_levels_db[{idx}] must be between {MIN_POWER_LEVEL_DB:g} and {MAX_POWER_LEVEL_DB:g} dB"
+                )
+            norm_power_levels.append(pwr)
+
+        if "max_slots" not in configuration:
+            raise ValueError("max_slots is required")
+        max_slots = _exact_int(configuration["max_slots"], "max_slots")
+        if not 1 <= max_slots <= MAX_TOTAL_SLOTS:
+            raise ValueError(f"max_slots must be between 1 and {MAX_TOTAL_SLOTS}")
+        if max_slots * slot_period_us > budget_s * 1_000_000.0:
+            raise ValueError(
+                f"planned duration {(max_slots * slot_period_us) / 1e6:.3f} s exceeds "
+                f"action budget of {budget_s:.3f} s"
+            )
+        if slot_period_us > 0xFFFFFFFF:
+            raise ValueError("slot_period_us exceeds protocol u32 limit")
+
+        if "controller" not in configuration:
+            raise ValueError("controller is required")
+        raw_ctrl = configuration["controller"]
+        if type(raw_ctrl) is not dict or set(raw_ctrl) != {"host", "port", "key_b64"}:
+            raise ValueError("controller must be an object with exact host, port, and key_b64 fields")
+        raw_host = raw_ctrl["host"]
+        if type(raw_host) is not str or not raw_host or raw_host.strip() != raw_host or "%" in raw_host:
+            raise ValueError("controller.host must be an IPv4 or IPv6 address literal")
+        try:
+            ctrl_addr = ipaddress.ip_address(raw_host)
+        except ValueError:
+            raise ValueError("controller.host must be an IPv4 or IPv6 address literal (DNS names not allowed)") from None
+        if isinstance(ctrl_addr, ipaddress.IPv6Address) and ctrl_addr.ipv4_mapped is not None:
+            raise ValueError("controller.host must not be an IPv4-mapped IPv6 address")
+        if not any(ctrl_addr.version == net.version and ctrl_addr in net for net in opts.closed_loop_peers):
+            raise IntegrationError(
+                "closed_loop_peer_denied",
+                "controller host is outside configured closed_loop_peers",
+            )
+        ctrl_port = _exact_int(raw_ctrl["port"], "controller.port")
+        if not MIN_CONTROLLER_PORT <= ctrl_port <= MAX_CONTROLLER_PORT:
+            raise ValueError(f"controller.port must be between {MIN_CONTROLLER_PORT} and {MAX_CONTROLLER_PORT}")
+        raw_key = raw_ctrl["key_b64"]
+        _decode_controller_key(raw_key)
+
+        if "heartbeat_ms" in configuration:
+            heartbeat_ms = _exact_int(configuration["heartbeat_ms"], "heartbeat_ms")
+            if not MIN_HEARTBEAT_MS <= heartbeat_ms <= opts.closed_loop_heartbeat_max_ms:
+                raise ValueError(
+                    f"heartbeat_ms must be between {MIN_HEARTBEAT_MS} and {opts.closed_loop_heartbeat_max_ms}"
+                )
+        else:
+            heartbeat_ms = min(DEFAULT_HEARTBEAT_MS, opts.closed_loop_heartbeat_max_ms)
+
+        default_action = configuration.get("default_action", "listen")
+        if type(default_action) is not str or default_action not in DEFAULT_ACTIONS:
+            raise ValueError("default_action must be 'listen' or 'idle'")
+
+        normalized = {
+            "sample_rate": sr_hz,
+            "slot_samples": slot_samples,
+            "slot_period_us": slot_period_us,
+            "channels": norm_channels,
+            "tx_gain_db": tx_gain_db,
+            "rx_gain_db": rx_gain_db,
+            "sps": sps,
+            "power_levels_db": norm_power_levels,
+            "max_slots": max_slots,
+            "controller": {
+                "host": str(ctrl_addr),
+                "port": ctrl_port,
+                "key_b64": raw_key,
+            },
+            "heartbeat_ms": heartbeat_ms,
+            "default_action": default_action,
+        }
+
+    if cfg_duty is not None:
+        normalized["tx_duty_max_per_100"] = cfg_duty
+    if start_at_unix_ms is not None:
+        normalized["start_at_unix_ms"] = start_at_unix_ms
+
     try:
         return object_data(normalized, max_bytes=MAX_REQUEST_BYTES)
     except IntegrationError as exc:

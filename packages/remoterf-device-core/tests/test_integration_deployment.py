@@ -210,3 +210,68 @@ def test_manifest_identifiers_fit_discovery_cursors_and_requests(installed, fiel
     definition, *_ = installed
     raw = {**definition.describe(), 'factory': definition.factory, field: value}
     assert_code('invalid_manifest', lambda: Manifest.from_dict(raw))
+
+
+def test_adapter_options_parsing_bounds_and_undeclared_ids(installed, tmp_path):
+    definition, *_ = installed
+    iid = definition.integration_id
+    assert Configuration().adapter_options == {}
+    assert limits_config(tmp_path, definition, {}).adapter_options == {}
+
+    # Valid entry for declared id; valid entry for undeclared id is silently ignored (no errors).
+    opts = {
+        iid: {'tx_duty_max_per_100': 30, 'closed_loop_peers': ['127.0.0.0/8']},
+        'org.missing.adapter': {'arbitrary': [1, 2, 3]},
+    }
+    config = limits_config(tmp_path, definition, {}, adapter_options=opts)
+    assert config.adapter_options == {iid: {'tx_duty_max_per_100': 30, 'closed_loop_peers': ['127.0.0.0/8']}}
+    assert config.errors == ()
+
+    # Exact 4096-byte compact JSON value passes; 4097 bytes fails closed.
+    # Compact JSON of {"a":"<N x>"} is 8 + N bytes.
+    exact_ok = {'a': 'x' * 4088}
+    assert len(json.dumps(exact_ok, sort_keys=True, separators=(',', ':')).encode('utf-8')) == 4096
+    cfg_4096 = limits_config(tmp_path, definition, {}, adapter_options={iid: exact_ok})
+    assert cfg_4096.adapter_options == {iid: exact_ok}
+
+    too_big = {'a': 'x' * 4089}
+    assert len(json.dumps(too_big, sort_keys=True, separators=(',', ':')).encode('utf-8')) == 4097
+    assert_code('invalid_configuration', lambda: limits_config(tmp_path, definition, {}, adapter_options={iid: too_big}))
+    # Oversized entry for an undeclared integration id STILL fails closed.
+    assert_code(
+        'invalid_configuration',
+        lambda: limits_config(tmp_path, definition, {}, adapter_options={'org.missing.adapter': too_big}),
+    )
+
+    # Exactly 64 entries passes; 65 entries fails closed.
+    sixty_four = {f'org.example.a{i}': {'v': i} for i in range(63)}
+    sixty_four[iid] = {'v': 99}
+    cfg_64 = limits_config(tmp_path, definition, {}, adapter_options=sixty_four)
+    assert cfg_64.adapter_options == {iid: {'v': 99}}
+
+    sixty_five = {f'org.example.a{i}': {} for i in range(65)}
+    assert_code('invalid_configuration', lambda: limits_config(tmp_path, definition, {}, adapter_options=sixty_five))
+
+
+@pytest.mark.parametrize('bad_opts', [
+    [],
+    'not-a-dict',
+    123,
+    {'org.example.adapter': []},
+    {'org.example.adapter': 'bad'},
+    {'org.example.adapter': 42},
+    {'org.example.adapter': None},
+    {'': {}},
+    {'org.missing.adapter': ['not-a-dict']},
+])
+def test_malformed_adapter_options_fail_closed(installed, tmp_path, bad_opts):
+    definition, *_ = installed
+    assert_code('invalid_configuration', lambda: limits_config(tmp_path, definition, {}, adapter_options=bad_opts))
+
+
+def test_reserved_key_in_adapter_options_rejected(installed, tmp_path):
+    definition, *_ = installed
+    assert_code(
+        'invalid_payload',
+        lambda: limits_config(tmp_path, definition, {}, adapter_options={definition.integration_id: {'__remoterf_handle__': 'x'}}),
+    )

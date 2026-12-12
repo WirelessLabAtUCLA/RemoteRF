@@ -184,6 +184,7 @@ class Configuration:
     limits: dict = field(default_factory=dict)
     timeouts: dict = field(default_factory=dict)
     user_code: frozenset = frozenset()
+    adapter_options: dict = field(default_factory=dict)
 
     @classmethod
     def load(cls, path):
@@ -191,7 +192,7 @@ class Configuration:
         if not path.exists():
             return cls()
         raw = read_object(path)
-        if (set(raw) - {'version', 'enabled', 'manifests', 'devices', 'cgroup_root', 'limits', 'user_code'}
+        if (set(raw) - {'version', 'enabled', 'manifests', 'devices', 'cgroup_root', 'limits', 'user_code', 'adapter_options'}
                 or type(raw.get('version')) is not int or raw['version'] != 1
                 or type(raw.get('enabled', False)) is not bool):
             raise IntegrationError('invalid_configuration', 'invalid integration deployment configuration')
@@ -262,9 +263,22 @@ class Configuration:
             raise IntegrationError('invalid_configuration', 'invalid user_code integrations')
         if any(i not in declared for i in user_code):
             errors.append('adapter_metadata_unavailable')
+        raw_adapter_options = raw.get('adapter_options', {})
+        if type(raw_adapter_options) is not dict or len(raw_adapter_options) > 64:
+            raise IntegrationError('invalid_configuration', 'invalid adapter_options')
+        adapter_options = {}
+        for integration_id, row in raw_adapter_options.items():
+            if type(integration_id) is not str or not integration_id or type(row) is not dict:
+                raise IntegrationError('invalid_configuration', 'invalid adapter_options')
+            try:
+                validated_opts = object_data(row, max_bytes=4096)
+            except IntegrationError:
+                raise IntegrationError('invalid_configuration', 'invalid adapter_options') from None
+            if integration_id in declared:
+                adapter_options[integration_id] = validated_opts
         return cls(Registry(manifests, enabled=enabled), raw.get('enabled', False), devices,
                    Path(cgroup) if cgroup else None, tuple(errors), limits, timeouts,
-                   frozenset(i for i in user_code if i in declared))
+                   frozenset(i for i in user_code if i in declared), adapter_options)
 
     def physical_mapping(self, records, *, unresolved=()):
         if not self.enabled and not unresolved:

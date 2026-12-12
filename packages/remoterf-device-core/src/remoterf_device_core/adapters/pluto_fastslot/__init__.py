@@ -18,7 +18,10 @@ from remoterf_device_core.integrations.payload import IntegrationError, object_d
 
 from .validator import (
     ACTION_MARGIN_S,
+    CLOSED_LOOP_PROFILE,
     PROFILE,
+    parse_adapter_options,
+    serialize_adapter_options,
     serialize_device_limits,
     validate_configuration,
     validate_selector,
@@ -54,12 +57,13 @@ def _write_stop_file(work_dir: Path) -> None:
     if not work_dir.is_absolute() or not work_dir.is_dir():
         return
     stop_path = work_dir / "stop"
+    if stop_path.exists():
+        return
     tmp = work_dir / f".stop.{os.getpid()}.{get_ident()}.tmp"
     try:
         with tmp.open("wb") as fh:
             fh.write(b"stop\n")
             fh.flush()
-            os.fsync(fh.fileno())
         os.replace(tmp, stop_path)
     except OSError:
         try:
@@ -82,8 +86,10 @@ def _parse_marker(stdout_bytes: bytes) -> dict | None:
     return None
 
 
-def _extract_run_summary(result: dict, artifact_name: str) -> dict:
-    int_fields = ("slots", "overruns", "tx_slots", "rx_slots", "lbt_deferrals")
+_CLOSED_LOOP_END_REASONS = frozenset({"completed", "controller_unreachable", "controller_lost"})
+
+
+def _extract_run_summary(result: dict, artifact_name: str, *, profile: str = PROFILE) -> dict:
     float_fields = (
         "duration_s",
         "slot_period_us_p50",
@@ -93,6 +99,31 @@ def _extract_run_summary(result: dict, artifact_name: str) -> dict:
         "retune_us_p99",
     )
     summary: dict = {"ok": True}
+    if profile == CLOSED_LOOP_PROFILE:
+        int_fields = (
+            "slots",
+            "tx",
+            "listen",
+            "idle",
+            "decision_missed",
+            "duty_blocked",
+            "invalid_decisions",
+            "rx_ok",
+            "bad_datagrams",
+            "overruns",
+        )
+        end_reason = result.get("end_reason")
+        if type(end_reason) is not str or end_reason not in _CLOSED_LOOP_END_REASONS:
+            raise ValueError("invalid worker summary field end_reason")
+        summary["end_reason"] = end_reason
+    else:
+        int_fields = ("slots", "overruns", "tx_slots", "rx_slots", "lbt_deferrals")
+        if "duty_blocked" in result:
+            db_val = result["duty_blocked"]
+            if type(db_val) is not int or db_val < 0:
+                raise ValueError("invalid worker summary field duty_blocked")
+            summary["duty_blocked"] = db_val
+
     for key in int_fields:
         val = result.get(key)
         if type(val) is not int or val < 0:
@@ -103,6 +134,13 @@ def _extract_run_summary(result: dict, artifact_name: str) -> dict:
         if type(val) not in (int, float) or not math.isfinite(val) or val < 0:
             raise ValueError(f"invalid worker summary field {key}")
         summary[key] = float(val)
+    if "start_error_us" in result:
+        se_val = result["start_error_us"]
+        if se_val is not None and (type(se_val) not in (int, float) or not math.isfinite(se_val)):
+            raise ValueError("invalid worker summary field start_error_us")
+        summary["start_error_us"] = None if se_val is None else float(se_val)
+    elif profile == CLOSED_LOOP_PROFILE:
+        summary["start_error_us"] = None
     fastlock = result.get("fastlock")
     if type(fastlock) is not bool:
         raise ValueError("invalid worker summary field fastlock")
@@ -117,6 +155,7 @@ class PlutoFastslot:
         self._profile: str | None = None
         self._config: dict | None = None
         self._limits: dict | None = None
+        self._adapter_options: dict | None = None
         self._selector: dict[str, str] | None = None
         self._fastlock: bool | None = None
         self._worker_id: str | None = None
@@ -180,12 +219,14 @@ class PlutoFastslot:
             configuration,
             device_limits=getattr(self._context, "device_limits", None),
             action_timeout_s=getattr(self._context, "action_timeout_s", 30.0),
+            adapter_options=getattr(self._context, "adapter_options", None),
         )
 
     def start(self, profile: str, configuration: dict) -> None:
         normalized = self.validate(profile, configuration)
         selector = validate_selector(self._context.selector)
         serialized_limits = serialize_device_limits(getattr(self._context, "device_limits", None))
+        serialized_options = serialize_adapter_options(getattr(self._context, "adapter_options", None))
         processes = self._context.processes
         work_dir = Path(self._context.work_dir)
         if processes is None or not work_dir.is_absolute():
@@ -203,6 +244,7 @@ class PlutoFastslot:
             "mode": "worker",
             "selector": selector,
             "device_limits": serialized_limits,
+            "adapter_options": serialized_options,
             "profile": profile,
             "configuration": normalized,
             "action_timeout_s": float(getattr(self._context, "action_timeout_s", 30.0)),
@@ -255,18 +297,19 @@ class PlutoFastslot:
             if row is None or row["returncode"] is not None:
                 now = time.monotonic()
                 if row is not None and not row.get("logs_drained", True) and now < deadline:
-                    time.sleep(min(POLL_INTERVAL_S, max(0.0, deadline - now)))
+                    self._context.cancelled.wait(min(POLL_INTERVAL_S, max(0.0, deadline - now)))
                     continue
                 raise RuntimeError(self._worker_exit_reason(row))
             now = time.monotonic()
             if now >= deadline:
                 _write_stop_file(work_dir)
                 raise RuntimeError("pluto_fastslot worker did not reach readiness within start deadline")
-            time.sleep(min(POLL_INTERVAL_S, max(0.0, deadline - now)))
+            self._context.cancelled.wait(min(POLL_INTERVAL_S, max(0.0, deadline - now)))
 
         self._profile = profile
         self._config = normalized
         self._limits = serialized_limits
+        self._adapter_options = serialized_options
         self._selector = selector
         self._fastlock = ready["fastlock"]
         self._ready = True
@@ -320,21 +363,29 @@ class PlutoFastslot:
                 return {"ok": False, "error": "another run is already in progress"}
             if self._stopped or not self._ready or self._config is None or self._limits is None:
                 return {"ok": False, "error": "adapter is not running"}
-            extra = set(parameters) - {"repeat"}
+            allowed_params = (
+                {"max_slots", "start_at_unix_ms"}
+                if self._profile == CLOSED_LOOP_PROFILE
+                else {"repeat", "start_at_unix_ms"}
+            )
+            extra = set(parameters) - allowed_params
             if extra:
-                return {"ok": False, "error": "run accepts optional repeat only"}
+                allowed_desc = ", ".join(sorted(allowed_params))
+                return {"ok": False, "error": f"run accepts optional {allowed_desc} only"}
 
             run_cfg = dict(self._config)
-            if "repeat" in parameters:
-                run_cfg["repeat"] = parameters["repeat"]
+            for key in allowed_params:
+                if key in parameters:
+                    run_cfg[key] = parameters[key]
             try:
                 validated_cfg = validate_configuration(
                     self._profile,
                     run_cfg,
                     device_limits=self._limits,
                     action_timeout_s=action_timeout_s,
+                    adapter_options=self._adapter_options,
                 )
-            except ValueError as exc:
+            except (ValueError, IntegrationError) as exc:
                 return {"ok": False, "error": sanitize_error(str(exc))}
 
             processes = self._context.processes
@@ -361,6 +412,7 @@ class PlutoFastslot:
                 "job_id": run_stem,
                 "selector": self._selector,
                 "device_limits": self._limits,
+                "adapter_options": self._adapter_options,
                 "profile": self._profile,
                 "configuration": validated_cfg,
                 "action_timeout_s": action_timeout_s,
@@ -396,7 +448,7 @@ class PlutoFastslot:
                         break
                     now = time.monotonic()
                     if row is not None and not row.get("logs_drained", True) and now < deadline:
-                        time.sleep(min(POLL_INTERVAL_S, max(0.0, deadline - now)))
+                        self._context.cancelled.wait(min(POLL_INTERVAL_S, max(0.0, deadline - now)))
                         continue
                     try:
                         job_path.unlink(missing_ok=True)
@@ -407,7 +459,7 @@ class PlutoFastslot:
                 if now >= deadline:
                     self._abort_timed_out_worker(work_dir)
                     raise RuntimeError("run worker timed out")
-                time.sleep(min(POLL_INTERVAL_S, max(0.0, deadline - now)))
+                self._context.cancelled.wait(min(POLL_INTERVAL_S, max(0.0, deadline - now)))
 
             if (
                 result_payload is None
@@ -426,7 +478,7 @@ class PlutoFastslot:
                 return {"ok": False, "error": "run artifact was not published"}
 
             try:
-                return _extract_run_summary(result_payload, artifact_name)
+                return _extract_run_summary(result_payload, artifact_name, profile=self._profile)
             except (ValueError, IntegrationError) as exc:
                 return {"ok": False, "error": sanitize_error(str(exc))}
         finally:
@@ -464,9 +516,11 @@ def create_adapter(context) -> PlutoFastslot:
 
 
 __all__ = [
+    "CLOSED_LOOP_PROFILE",
     "PlutoFastslot",
     "PROFILE",
     "create_adapter",
+    "parse_adapter_options",
     "validate_configuration",
     "validate_selector",
 ]
