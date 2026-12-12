@@ -35,6 +35,7 @@ class EditUserGroupCliTests(unittest.TestCase):
             "",        # days ahead unchanged
             "",        # LAN only unchanged
             "",        # blacklisted tags unchanged
+            "",        # whitelisted tags unchanged
             "n",       # do not persist the edit
         ])
         output = io.StringIO()
@@ -44,7 +45,7 @@ class EditUserGroupCliTests(unittest.TestCase):
         self.assertIn("devices_whitelist       : 0,1", output.getvalue())
 
     def test_enter_leaves_the_whitelist_unchanged(self) -> None:
-        session = _Session(["1", "renamed", "", "", "", "", "", "", "", "n"])
+        session = _Session(["1", "renamed", "", "", "", "", "", "", "", "", "n"])
         output = io.StringIO()
         with redirect_stdout(output):
             edit_user_group_local(session)
@@ -362,7 +363,7 @@ class FunctionTagBlacklistGroupTests(unittest.TestCase):
                 mock.patch("remoteRF_server.server.federation.cluster.shared_with", return_value=[]), \
                 redirect_stdout(out):
             create_session = _Session([
-                "class-a", "y", "0,1", "900", "2", "0", "7", "TX, FOO", "y", "n", "y",
+                "class-a", "y", "0,1", "900", "2", "0", "7", "TX, FOO", "", "y", "n", "y",
             ])
             user_group_cli.make_user_group_local(create_session)
             (created,) = [g for g in self.h.get_all_user_groups(include_users=False) if g["group_name"] == "class-a"]
@@ -376,7 +377,7 @@ class FunctionTagBlacklistGroupTests(unittest.TestCase):
             self.assertIsNotNone(csv_path)
 
             edit_session = _Session([
-                str(created["group_id"]), "", "", "", "", "", "", "", "none", "y",
+                str(created["group_id"]), "", "", "", "", "", "", "", "none", "", "y",
             ])
             user_group_cli.edit_user_group_local(edit_session)
 
@@ -487,6 +488,306 @@ class FunctionTagBlacklistGroupTests(unittest.TestCase):
         self.assertEqual(self.h.get_users_blocked_tags(uid=60, device_id=1), (True, ["TX", "Cal"]))
         self._enroll(60, admin_row["group_id"], "C_ADMIN")
         self.assertEqual(self.h.get_users_blocked_tags(uid=60, device_id=1), (True, []))
+
+
+class FunctionTagWhitelistGroupTests(unittest.TestCase):
+    """Per-group whitelisted_tags parsing, migration, CLI, JSON output, and multi-group union."""
+
+    def setUp(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        from remoteRF_server.server import user_group_handler as m
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.db_dir = Path(tmp.name)
+        root = mock.patch.object(m, "get_db_dir", return_value=self.db_dir)
+        root.start()
+        self.addCleanup(root.stop)
+        self.m = m
+        self.h = m.UserGroupHandler()
+
+    def _enroll(self, uid: int, group_id: int, code: str) -> None:
+        self.h.create_enrollment_codes(code_names=[code], group_id=group_id, uses=5, duration_sec=0)
+        self.assertTrue(self.h.enroll_user_with_code(uid=uid, code_name=code))
+
+    def test_parse_whitelisted_tags_normalizes_and_fails_closed_on_malformed(self) -> None:
+        from remoteRF_server.server.user_group_handler import _parse_whitelisted_tags
+
+        self.assertEqual(_parse_whitelisted_tags(None), [])
+        self.assertEqual(_parse_whitelisted_tags(""), [])
+        self.assertEqual(_parse_whitelisted_tags("   "), [])
+        self.assertEqual(_parse_whitelisted_tags("[]"), [])
+        self.assertEqual(_parse_whitelisted_tags('["+SIDECAR", "sidecar", "Debug"]'), ["SIDECAR", "Debug"])
+        self.assertEqual(_parse_whitelisted_tags(["SIDECAR", "+sidecar", "+Cal"]), ["SIDECAR", "Cal"])
+
+        for malformed in (
+            '["SIDECAR"',
+            "SIDECAR,DEBUG",
+            "{bad",
+            "{}",
+            "123",
+            '"SIDECAR"',
+            "true",
+            "null",
+            "[null]",
+            '[""]',
+            '["+"]',
+            '["++SIDECAR"]',
+            '["SIDECAR", null]',
+            [None],
+            [""],
+            ["+"],
+            ["++SIDECAR"],
+            [42],
+            123,
+            {"SIDECAR": True},
+        ):
+            self.assertEqual(_parse_whitelisted_tags(malformed), [], repr(malformed))
+
+    def test_storage_validation_interactive_cli_list_json_and_csv(self) -> None:
+        import csv
+        import json
+        from unittest import mock
+
+        from remoteRF_server.server import user_group_cli
+
+        gid = int(self.h.create_user_group(
+            group_name="sidecar-lab",
+            devices_whitelist=[1, 2],
+            max_reservation_time_sec=600,
+            max_reservations=1,
+            lifetime_sec=0,
+            whitelisted_tags=["+SIDECAR", "sidecar", "Debug"],
+        ))
+        (row,) = [g for g in self.h.get_all_user_groups(include_users=False) if g["group_id"] == gid]
+        self.assertEqual(row["whitelisted_tags"], ["SIDECAR", "Debug"])
+
+        # Invalid inputs rejected on create and edit.
+        for bad in ("SIDECAR", ["+"], ["++A"], [""], [123]):
+            self.assertIsNone(self.h.create_user_group(
+                group_name="bad-wl", devices_whitelist=[1], max_reservation_time_sec=600,
+                max_reservations=1, lifetime_sec=0, whitelisted_tags=bad,  # type: ignore[arg-type]
+            ))
+            self.assertFalse(self.h.edit_user_group(group_id=gid, whitelisted_tags=bad))  # type: ignore[arg-type]
+
+        # Edit and clear.
+        self.assertTrue(self.h.edit_user_group(group_id=gid, whitelisted_tags=["+FOO"]))
+        (row,) = [g for g in self.h.get_all_user_groups(include_users=False) if g["group_id"] == gid]
+        self.assertEqual(row["whitelisted_tags"], ["FOO"])
+        self.assertTrue(self.h.edit_user_group(group_id=gid, whitelisted_tags=[]))
+        (row,) = [g for g in self.h.get_all_user_groups(include_users=False) if g["group_id"] == gid]
+        self.assertEqual(row["whitelisted_tags"], [])
+
+        # Interactive create, edit, list (text + JSON), and CSV export.
+        out = io.StringIO()
+        json_out = io.StringIO()
+        with mock.patch.object(user_group_cli, "user_group_handler", self.h), \
+                mock.patch.object(user_group_cli, "_clusters_here", return_value=[]), \
+                mock.patch.object(user_group_cli, "_print_device_choices"), \
+                mock.patch.object(user_group_cli, "_resolve_download_dir", return_value=self.db_dir), \
+                mock.patch("remoteRF_server.server.federation.cluster.shared_with", return_value=[]):
+            with redirect_stdout(out):
+                create_session = _Session([
+                    "class-sc", "y", "0,1", "900", "2", "0", "7", "TX", "+SIDECAR, DEBUG", "y", "n", "y",
+                ])
+                user_group_cli.make_user_group_local(create_session)
+                (created,) = [g for g in self.h.get_all_user_groups(include_users=False) if g["group_name"] == "class-sc"]
+                self.assertEqual(created["blacklisted_tags"], ["TX"])
+                self.assertEqual(created["whitelisted_tags"], ["SIDECAR", "DEBUG"])
+
+                user_group_cli.list_user_groups_local(_Session([]))
+                self.assertIn("whitelisted_tags", out.getvalue())
+                self.assertIn("SIDECAR, DEBUG", out.getvalue())
+
+                csv_path = user_group_cli.export_user_groups_csv_local()
+                self.assertIsNotNone(csv_path)
+
+            with redirect_stdout(json_out):
+                user_group_cli.list_user_groups_local(_Session([]), json_output=True)
+            listed = json.loads(json_out.getvalue())
+            by_name_json = {g["group_name"]: g for g in listed}
+            self.assertEqual(by_name_json["class-sc"]["whitelisted_tags"], ["SIDECAR", "DEBUG"])
+            self.assertEqual(by_name_json["class-sc"]["blacklisted_tags"], ["TX"])
+
+            with redirect_stdout(io.StringIO()):
+                edit_session = _Session([
+                    str(created["group_id"]), "", "", "", "", "", "", "", "", "none", "y",
+                ])
+                user_group_cli.edit_user_group_local(edit_session)
+
+        (after_clear,) = [g for g in self.h.get_all_user_groups(include_users=False) if g["group_name"] == "class-sc"]
+        self.assertEqual(after_clear["whitelisted_tags"], [])
+        self.assertEqual(after_clear["blacklisted_tags"], ["TX"])
+
+        with csv_path.open("r", encoding="utf-8", newline="") as handle:
+            rows = list(csv.DictReader(handle))
+        by_name = {r["group_name"]: r for r in rows}
+        self.assertEqual(by_name["class-sc"]["whitelisted_tags"], '["SIDECAR","DEBUG"]')
+
+    def test_migration_adds_whitelisted_tags_to_old_database(self) -> None:
+        import sqlite3
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        from remoteRF_server.server.federation.migrations import migrate_gate_f_usergroups_schema
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        db_dir = Path(tmp.name)
+        db_path = db_dir / "usergroups.db"
+        with sqlite3.connect(db_path) as conn:
+            conn.executescript(
+                """
+                CREATE TABLE UserGroups (
+                    group_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    group_name TEXT NOT NULL UNIQUE,
+                    devices_whitelist TEXT NOT NULL DEFAULT '[]',
+                    max_reservation_time_sec INTEGER NOT NULL,
+                    max_reservations INTEGER NOT NULL,
+                    lifetime_sec INTEGER NOT NULL,
+                    lan_only INTEGER NOT NULL DEFAULT 0,
+                    max_horizon_sec INTEGER NOT NULL DEFAULT 604800,
+                    blacklisted_tags TEXT NOT NULL DEFAULT '[]',
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE TABLE UsersLookup (
+                    user_id INTEGER NOT NULL,
+                    group_id INTEGER NOT NULL,
+                    PRIMARY KEY(user_id, group_id)
+                );
+                CREATE TABLE EnrollmentCodes (
+                    code_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    code_name TEXT NOT NULL UNIQUE,
+                    group_id INTEGER NOT NULL,
+                    uses INTEGER NOT NULL,
+                    duration_sec INTEGER NOT NULL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+                INSERT INTO UserGroups (group_name, devices_whitelist, max_reservation_time_sec, max_reservations, lifetime_sec, blacklisted_tags)
+                VALUES ('legacy-bl', '[0]', 600, 1, 0, '["TX"]');
+                INSERT INTO UsersLookup (user_id, group_id) VALUES (99, 1);
+                """
+            )
+            # Even before migration, an unmigrated table treats whitelisted_tags as empty.
+            unmigrated = self.m.UserGroupHandler.__new__(self.m.UserGroupHandler)
+            unmigrated.filepath = db_path
+            unmigrated.lock = __import__("threading").RLock()
+            self.assertEqual(unmigrated.get_users_whitelisted_tags(uid=99, device_id=0), (True, False, []))
+
+            migrate_gate_f_usergroups_schema(conn)
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(UserGroups)")}
+            self.assertIn("whitelisted_tags", cols)
+
+        with mock.patch.object(self.m, "get_db_dir", return_value=db_dir):
+            migrated = self.m.UserGroupHandler()
+            (legacy,) = [g for g in migrated.get_all_user_groups(include_users=False) if g["group_name"] == "legacy-bl"]
+            self.assertEqual(legacy["blacklisted_tags"], ["TX"])
+            self.assertEqual(legacy["whitelisted_tags"], [])
+            self.assertTrue(migrated.edit_user_group(group_id=legacy["group_id"], whitelisted_tags=["+SIDECAR"]))
+            (updated,) = [g for g in migrated.get_all_user_groups(include_users=False) if g["group_name"] == "legacy-bl"]
+            self.assertEqual(updated["whitelisted_tags"], ["SIDECAR"])
+
+    def test_cli_whitelist_flags_and_groups_list_json(self) -> None:
+        import contextlib
+        import json
+        from unittest import mock
+
+        from remoteRF_server import serverrf_cli
+        from remoteRF_server.server import commands, user_group_cli
+
+        def run_cmd(fn, argv):
+            out = io.StringIO()
+            with mock.patch.object(user_group_cli, "user_group_handler", self.h), \
+                    mock.patch("remoteRF_server.server.federation.cluster.shared_with", return_value=[]), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                rc = fn(argv)
+            return rc, out.getvalue()
+
+        rc, output = run_cmd(serverrf_cli.cmd_groups_create, [
+            "sc-group", "--devices", "3", "--whitelist-tags", "+SIDECAR,DEBUG,sidecar", "--yes", "--json",
+        ])
+        self.assertEqual(rc, 0, output)
+        created = json.loads(output)
+        self.assertEqual(created["whitelisted_tags"], ["SIDECAR", "DEBUG"])
+
+        rc, output = run_cmd(serverrf_cli.cmd_groups_list, ["--json"])
+        self.assertIsNone(rc)
+        listed = {g["group_name"]: g for g in json.loads(output)}
+        self.assertEqual(listed["sc-group"]["whitelisted_tags"], ["SIDECAR", "DEBUG"])
+
+        with mock.patch("remoteRF_server.common.utils.ansi_codes.printf", side_effect=lambda *args, **kw: print("".join(str(a) for a in args[::2]))):
+            rc, output = run_cmd(serverrf_cli.cmd_groups_list, [])
+        self.assertIsNone(rc)
+        self.assertIn("whitelisted_tags", output)
+        self.assertIn("SIDECAR, DEBUG", output)
+
+        rc, output = run_cmd(serverrf_cli.cmd_groups_edit, [
+            "sc-group", "--whitelist-tags", "ONLY", "--yes", "--json",
+        ])
+        self.assertEqual(rc, 0, output)
+        self.assertEqual(json.loads(output)["whitelisted_tags"], ["ONLY"])
+
+        rc, output = run_cmd(serverrf_cli.cmd_groups_edit, [
+            "sc-group", "--clear-whitelist-tags", "--yes", "--json",
+        ])
+        self.assertEqual(rc, 0, output)
+        self.assertEqual(json.loads(output)["whitelisted_tags"], [])
+
+        rc, output = run_cmd(serverrf_cli.cmd_groups_edit, [
+            "sc-group", "--whitelist-tags", "SIDECAR", "--clear-whitelist-tags", "--yes",
+        ])
+        self.assertEqual(rc, 1)
+        self.assertIn("mutually exclusive", output)
+
+        for bad in (",,,", "+", "++SIDECAR"):
+            rc, _ = run_cmd(serverrf_cli.cmd_groups_create, [
+                "bad-sc", "--devices", "3", "--whitelist-tags", bad, "--yes",
+            ])
+            self.assertEqual(rc, 1, bad)
+
+        groups_help = "\n".join(commands.help_text(in_daemon=False, section="Groups"))
+        self.assertIn("--whitelist-tags", groups_help)
+        self.assertIn("--clear-whitelist-tags", groups_help)
+
+    def test_get_users_whitelisted_tags_multi_group_union_and_admin(self) -> None:
+        g_none = int(self.h.create_user_group(
+            group_name="g-none", devices_whitelist=[1], max_reservation_time_sec=600,
+            max_reservations=1, lifetime_sec=0, whitelisted_tags=[],
+        ))
+        g_other_dev = int(self.h.create_user_group(
+            group_name="g-other", devices_whitelist=[2], max_reservation_time_sec=600,
+            max_reservations=1, lifetime_sec=0, whitelisted_tags=["+SIDECAR"],
+        ))
+        g_sc = int(self.h.create_user_group(
+            group_name="g-sc", devices_whitelist=[1], max_reservation_time_sec=600,
+            max_reservations=1, lifetime_sec=0, whitelisted_tags=["+SIDECAR"],
+        ))
+        g_dbg = int(self.h.create_user_group(
+            group_name="g-dbg", devices_whitelist=[1, 2], max_reservation_time_sec=600,
+            max_reservations=1, lifetime_sec=0, whitelisted_tags=["sidecar", "DEBUG"],
+        ))
+
+        self.assertEqual(self.h.get_users_whitelisted_tags(uid=50, device_id=1), (False, False, []))
+
+        self._enroll(50, g_none, "W_NONE")
+        self._enroll(50, g_other_dev, "W_OTHER")
+        # Group for device 2 does not grant SIDECAR on device 1.
+        self.assertEqual(self.h.get_users_whitelisted_tags(uid=50, device_id=1), (True, False, []))
+        self.assertEqual(self.h.get_users_whitelisted_tags(uid=50, device_id=2), (True, False, ["SIDECAR"]))
+
+        # Union across granting groups, deduplicated case-insensitively.
+        self._enroll(50, g_sc, "W_SC")
+        self._enroll(50, g_dbg, "W_DBG")
+        self.assertEqual(self.h.get_users_whitelisted_tags(uid=50, device_id=1), (True, False, ["SIDECAR", "DEBUG"]))
+
+        # Built-in admin group sets is_admin_group=True.
+        (admin_row,) = [g for g in self.h.get_all_user_groups(include_users=False) if g["group_name"] == "admin"]
+        self._enroll(60, admin_row["group_id"], "W_ADMIN")
+        self.assertEqual(self.h.get_users_whitelisted_tags(uid=60, device_id=1), (True, True, []))
 
 
 if __name__ == "__main__":

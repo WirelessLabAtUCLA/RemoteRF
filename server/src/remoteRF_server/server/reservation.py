@@ -31,7 +31,11 @@ from uuid import UUID, uuid4, uuid5
 
 from ..common.utils import *
 from ..common.utils.api_token import hash_password, verify_password
-from remoterf_device_core.idl.tags import BLOCK_ALL_TAG
+from remoterf_device_core.idl.tags import (
+    BLOCK_ALL_TAG,
+    INVERTED_TAG_PREFIX,
+    inverted_tags_of,
+)
 from remoterf_federation_core import (
     canonical_uuid,
     federated_identity,
@@ -42,6 +46,7 @@ from .device_manager import (
     device_inventory_snapshot,
     diag_blocks,
     get_all_devices,
+    get_device_schema,
     is_passthrough_token,
     reservation_bridge_token,
     resolve_device_handle,
@@ -2136,40 +2141,134 @@ class ReservationHandler:
     ) -> tuple[str, ...]:
         """Effective blocked function tags for ``username`` on ``device_id``.
 
-        Admins, Power Users, and members of the built-in ``admin`` group are
-        never blocked. For Normal Users, non-LAN-only groups granting access to
+        Members of the built-in ``admin`` group are never blocked. Admin and
+        Power User roles bypass normal blacklists, but do NOT bypass inverted
+        (``+``-prefixed) tags declared on the device's schema; those remain
+        blocked unless granted by the ``admin`` group or a granting group's
+        ``whitelisted_tags``. Non-LAN-only groups granting access to
         ``device_id`` are evaluated first so a LAN-only group never lifts a
-        remote group's blacklist. Only when no non-LAN-only group grants the
-        device and ``relayed_only`` is False (not a federated reservation) are
-        LAN-only groups consulted. Fails closed (blocking every tagged function)
-        on lookup errors or when no eligible group grants the device.
+        remote group's blacklist or grants an inverted tag when a non-LAN group
+        grants the device. Only when no non-LAN-only group grants the device
+        and ``relayed_only`` is False (not a federated reservation) are
+        LAN-only groups consulted. Fails closed (blocking every tagged
+        function) if the device schema cannot be read, on lookup errors, or
+        when no eligible group grants the device to a Normal User.
         """
         try:
+            did = int(device_id)
             role_rows = perms.get_perms(username) or ()
-            if any(row and row[0] in ("Admin", "Power User") for row in role_rows):
-                return ()
+            is_privileged = any(
+                row and row[0] in ("Admin", "Power User") for row in role_rows
+            )
+
+            schema = get_device_schema(did)
+            if schema is None:
+                logger.error(
+                    "Failed reading schema for device_id=%r (user=%r); failing closed",
+                    did,
+                    username,
+                )
+                return (BLOCK_ALL_TAG,)
+            inverted_tags = inverted_tags_of(schema)
+
+            if is_privileged:
+                if not inverted_tags:
+                    return ()
+                if uid is None:
+                    uid = self.get_uid(username)
+                if uid < 0:
+                    return inverted_tags
+                relayed = RELAYED.set(True)
+                try:
+                    allowed, is_admin_group, whitelisted = (
+                        user_group_handler.get_users_whitelisted_tags(
+                            uid=uid, device_id=did
+                        )
+                    )
+                finally:
+                    RELAYED.reset(relayed)
+                if not allowed and not relayed_only:
+                    relayed = RELAYED.set(False)
+                    try:
+                        allowed, is_admin_group, whitelisted = (
+                            user_group_handler.get_users_whitelisted_tags(
+                                uid=uid, device_id=did
+                            )
+                        )
+                    finally:
+                        RELAYED.reset(relayed)
+                if is_admin_group:
+                    return ()
+                whitelisted_folded = (
+                    {tag.casefold() for tag in whitelisted} if allowed else set()
+                )
+                return tuple(
+                    tag
+                    for tag in inverted_tags
+                    if tag[len(INVERTED_TAG_PREFIX):].casefold()
+                    not in whitelisted_folded
+                )
+
             if uid is None:
                 uid = self.get_uid(username)
             if uid < 0:
                 return (BLOCK_ALL_TAG,)
+
             relayed = RELAYED.set(True)
             try:
                 allowed, blocked = user_group_handler.get_users_blocked_tags(
-                    uid=uid, device_id=int(device_id)
+                    uid=uid, device_id=did
                 )
+                if allowed and inverted_tags:
+                    wl_allowed, is_admin_group, whitelisted = (
+                        user_group_handler.get_users_whitelisted_tags(
+                            uid=uid, device_id=did
+                        )
+                    )
+                else:
+                    wl_allowed, is_admin_group, whitelisted = False, False, []
             finally:
                 RELAYED.reset(relayed)
+
             if not allowed and not relayed_only:
                 relayed = RELAYED.set(False)
                 try:
                     allowed, blocked = user_group_handler.get_users_blocked_tags(
-                        uid=uid, device_id=int(device_id)
+                        uid=uid, device_id=did
                     )
+                    if allowed and inverted_tags:
+                        wl_allowed, is_admin_group, whitelisted = (
+                            user_group_handler.get_users_whitelisted_tags(
+                                uid=uid, device_id=did
+                            )
+                        )
+                    else:
+                        wl_allowed, is_admin_group, whitelisted = False, False, []
                 finally:
                     RELAYED.reset(relayed)
+
             if not allowed:
                 return (BLOCK_ALL_TAG,)
-            return tuple(blocked)
+            if not inverted_tags:
+                return tuple(blocked)
+            if not wl_allowed:
+                return (BLOCK_ALL_TAG,)
+            if is_admin_group:
+                return ()
+            if BLOCK_ALL_TAG in blocked:
+                return (BLOCK_ALL_TAG,)
+
+            whitelisted_folded = {tag.casefold() for tag in whitelisted}
+            seen = {tag.casefold() for tag in blocked}
+            out = list(blocked)
+            for tag in inverted_tags:
+                if tag[len(INVERTED_TAG_PREFIX):].casefold() in whitelisted_folded:
+                    continue
+                folded = tag.casefold()
+                if folded not in seen:
+                    seen.add(folded)
+                    out.append(tag)
+            return tuple(out)
         except Exception:
             logger.exception(
                 "Failed computing blocked function tags for user=%r device_id=%r; failing closed",
