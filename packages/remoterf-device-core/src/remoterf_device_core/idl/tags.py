@@ -104,67 +104,6 @@ def normalize_whitelisted_tags(tag: Any) -> tuple[str, ...]:
     return tuple(out)
 
 
-def _is_v2_schema_mapping(schema: Any) -> bool:
-    from .v2 import _TaggedSchema
-
-    if isinstance(schema, _TaggedSchema):
-        return True
-    if not isinstance(schema, Mapping):
-        return False
-    return schema.get("schema_version") == "2.0" and "methods" in schema
-
-
-def inverted_tags_of(schema: Any) -> tuple[str, ...]:
-    """Return all inverted tags (with leading '+') declared on a v1 or v2 schema.
-
-    Accepts a v2 schema dict (``_TaggedSchema`` or a v2 schema mapping), a v1
-    ``DeviceSchema`` instance (which may also expose ``get_idl_v2()``), or a v2
-    inventory wrapper exposing ``get_idl_v2()``. Raises ``TypeError`` if
-    ``schema`` is not a readable schema object.
-    """
-    from .v2 import get_schema_tags
-
-    collected: list[str] = []
-    recognized = False
-
-    if _is_v2_schema_mapping(schema):
-        recognized = True
-        for tags in get_schema_tags(schema).values():
-            collected.extend(tags)
-    else:
-        exposed = getattr(schema, "_exposed", None)
-        if isinstance(exposed, Mapping):
-            recognized = True
-            for entry in exposed.values():
-                entry_tags = getattr(entry, "policy_tags", None)
-                if entry_tags is None:
-                    entry_tags = getattr(entry, "tags", ())
-                collected.extend(entry_tags)
-        get_v2 = getattr(schema, "get_idl_v2", None)
-        if callable(get_v2):
-            v2_schema = get_v2()
-            if not _is_v2_schema_mapping(v2_schema):
-                raise TypeError("get_idl_v2() did not return a readable v2 schema")
-            recognized = True
-            for tags in get_schema_tags(v2_schema).values():
-                collected.extend(tags)
-
-    if not recognized:
-        raise TypeError(f"unreadable device schema: {type(schema).__name__}")
-
-    seen: set[str] = set()
-    out: list[str] = []
-    for item in collected:
-        if not is_inverted_tag(item):
-            continue
-        cleaned = item.strip()
-        folded = cleaned.casefold()
-        if folded not in seen:
-            seen.add(folded)
-            out.append(cleaned)
-    return tuple(out)
-
-
 def clean_blocked_tags(blocked_tags: Any) -> tuple[str, ...]:
     """Normalize a blocked-tag collection, failing closed to (BLOCK_ALL_TAG,) if malformed."""
     if blocked_tags is None:
