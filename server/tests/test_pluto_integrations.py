@@ -280,7 +280,7 @@ def test_pluto_restore_power_off_failure_leaves_owner_unresolved(tmp_path, monke
             snap = runtime.status(binding, op)
             assert snap["released"] is False
             assert snap["error"] == "recovery_required"
-            assert rig.events == ["power_down"]  # never rebuilt native schema
+            assert rig.events and set(rig.events) == {"power_down"}  # only power-off retries, never rebuilt native schema
             assert f"adalm_pluto:serial:{SERIAL}" in rig.journal.records()
         finally:
             runtime.shutdown()
