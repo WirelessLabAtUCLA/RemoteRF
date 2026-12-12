@@ -1,9 +1,9 @@
 [
  {
   "device_type": "adalm_pluto",
-  "driver_version": "0.0.6",
-  "v1": "sha256:37cba0240f486e7035e7d13a0fd3964f8e9167c45b0e1d09b7c62d8c92687283",
-  "v2": "sha256:19890a97e524f61fbc84e662bf96caff518aa8482c06c2c42e247903c6370c34"
+  "driver_version": "0.0.5",
+  "v1": "sha256:93097fbb33d6680473ccb681d1854d031702b216ebd9f35dfd03d58eea797ad5",
+  "v2": "sha256:52f1fb90c0bf9b9d93a96c8f1e2f93571329cc6f8a5e8813b47a354998632daa"
  },
  {
   "device_type": "adalm_pluto_mimo",

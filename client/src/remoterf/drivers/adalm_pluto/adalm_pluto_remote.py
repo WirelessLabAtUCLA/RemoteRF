@@ -14,10 +14,10 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 # Auto-generated from IDL schema — do not edit by hand.
-# device_type: adalm_pluto  driver_version: 0.0.6  schema_hash: sha256:37cba0240f486e7035e7d13a0fd3964f8e9167c45b0e1d09b7c62d8c92687283
+# device_type: adalm_pluto  driver_version: 0.0.5  schema_hash: sha256:93097fbb33d6680473ccb681d1854d031702b216ebd9f35dfd03d58eea797ad5
 
 _PREFIX = "Adalm_pluto"
-_SCHEMA_HASH = "sha256:37cba0240f486e7035e7d13a0fd3964f8e9167c45b0e1d09b7c62d8c92687283"
+_SCHEMA_HASH = "sha256:93097fbb33d6680473ccb681d1854d031702b216ebd9f35dfd03d58eea797ad5"
 _CLIENT_MODULES = {}
 _CLIENT_OBJECTS = {}
 

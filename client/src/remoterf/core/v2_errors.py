@@ -101,7 +101,9 @@ def raise_for_envelope(envelope) -> None:
         return
     try:
         details = json.loads(envelope.details_json or "{}")
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
+        details = {"raw_details": envelope.details_json}
+    if not isinstance(details, dict):
         details = {"raw_details": envelope.details_json}
     cls = _ERRORS.get(envelope.code, RemoteRFError)
     raise cls(

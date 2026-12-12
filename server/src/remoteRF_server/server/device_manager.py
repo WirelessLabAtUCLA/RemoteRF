@@ -46,7 +46,7 @@ from ..host import host_tunnel_server as hts
 logger = logging.getLogger(__name__)
 
 from remoterf_device_core.hardware_access import AccessTable
-from remoterf_device_core.idl.tags import clean_blocked_tags
+from remoterf_device_core.idl.tags import GRANT_ALL_TAG, clean_blocked_tags, clean_granted_tags
 hardware_access = AccessTable()
 
 _state_lock = threading.RLock()
@@ -65,6 +65,7 @@ class VirtualDevice:
     kind: str = ""
     reservation_tag: str = ""
     blocked_tags: Tuple[str, ...] = ()
+    granted_tags: Tuple[str, ...] = ()
     is_master: bool = False
 
     def __repr__(self) -> str:
@@ -78,12 +79,30 @@ def resync_host_reservations(host_id: str) -> None:
     """Restore holder state on a new tunnel without preparing the radios again."""
     with _host_reservation_lock:
         with _state_lock:
-            held = [(st.dev, reservation_tag(st.salt, st.hsh), st.lockout_bypass, st.blocked_tags)
-                    for st in _devices.values() if st.origin == "host"
-                    and isinstance(st.dev, VirtualDevice) and st.dev.host_id == host_id
-                    and st.salt and st.hsh]
-        for device, tag, bypass, blocked_tags in held:
-            _start_host_reservation(device, bypass=bypass, blocked_tags=blocked_tags, tag=tag, resync=True)
+            held = [
+                (
+                    st.dev,
+                    reservation_tag(st.salt, st.hsh),
+                    st.lockout_bypass,
+                    st.blocked_tags,
+                    st.granted_tags,
+                )
+                for st in _devices.values()
+                if st.origin == "host"
+                and isinstance(st.dev, VirtualDevice)
+                and st.dev.host_id == host_id
+                and st.salt
+                and st.hsh
+            ]
+        for device, tag, bypass, blocked_tags, granted_tags in held:
+            _start_host_reservation(
+                device,
+                bypass=bypass,
+                blocked_tags=blocked_tags,
+                granted_tags=granted_tags,
+                tag=tag,
+                resync=True,
+            )
 
 
 def is_virtual(dev: object) -> bool:
@@ -104,6 +123,7 @@ class _DeviceState:
     reset_pending: bool = False
     lockout_bypass: bool = False
     blocked_tags: Tuple[str, ...] = ()
+    granted_tags: Tuple[str, ...] = ()
     # _name_handle(name); _handle_owners() decides who keeps a duplicate.
     handle: str = ""
 
@@ -221,6 +241,7 @@ def _sync_host_devices(*, force: bool = False) -> None:
                 io_lock=lock,
                 lockout_bypass=prev.lockout_bypass if prev else False,
                 blocked_tags=prev.blocked_tags if prev else (),
+                granted_tags=prev.granted_tags if prev else (),
                 handle=_name_handle(name),
             )
 
@@ -1117,12 +1138,30 @@ def _clean_blocked_tags(blocked_tags) -> Tuple[str, ...]:
     return clean_blocked_tags(blocked_tags)
 
 
-def set_device(device_id: int, salt: str, hash: str, bypass: bool = False, blocked_tags=()):
+def _clean_granted_tags(granted_tags) -> Tuple[str, ...]:
+    return clean_granted_tags(granted_tags)
+
+
+def set_device(
+    device_id: int,
+    salt: str,
+    hash: str,
+    bypass: bool = False,
+    blocked_tags=(),
+    granted_tags=None,
+):
     with _host_reservation_lock:
-        _set_device(device_id, salt, hash, bypass, blocked_tags)
+        _set_device(device_id, salt, hash, bypass, blocked_tags, granted_tags)
 
 
-def _set_device(device_id: int, salt: str, hash: str, bypass: bool, blocked_tags=()):
+def _set_device(
+    device_id: int,
+    salt: str,
+    hash: str,
+    bypass: bool,
+    blocked_tags=(),
+    granted_tags=None,
+):
     # ensure host devices are upserted so reservations can apply to them too
     _sync_host_devices()
 
@@ -1139,6 +1178,10 @@ def _set_device(device_id: int, salt: str, hash: str, bypass: bool, blocked_tags
     notify_end = False
     host_start = None
     clean_tags = _clean_blocked_tags(blocked_tags)
+    if granted_tags is None:
+        clean_granted = (GRANT_ALL_TAG,) if bypass else ()
+    else:
+        clean_granted = _clean_granted_tags(granted_tags)
     with _state_lock:
         st = _devices.get(int(device_id))
         if not st:
@@ -1149,6 +1192,7 @@ def _set_device(device_id: int, salt: str, hash: str, bypass: bool, blocked_tags
         held = (st.salt, st.hsh)
         st.lockout_bypass = bool(bypass and all(held))
         st.blocked_tags = clean_tags if all(held) else ()
+        st.granted_tags = clean_granted if all(held) else ()
         if st.origin == "local" and hasattr(st.dev, "__dict__"):
             if previous != held or not st.lockout_bypass:
                 st.dev.lockout_bypass = False
@@ -1170,6 +1214,7 @@ def _set_device(device_id: int, salt: str, hash: str, bypass: bool, blocked_tags
             for token in [t for t, bound in _bridge_tokens.items() if bound[0] == int(device_id)]:
                 del _bridge_tokens[token]
         host_blocked_tags = st.blocked_tags
+        host_granted_tags = st.granted_tags
 
     if notify_end:
         for callback in tuple(_reservation_end_callbacks):
@@ -1182,7 +1227,11 @@ def _set_device(device_id: int, salt: str, hash: str, bypass: bool, blocked_tags
         threading.Thread(target=_reset_if_pending, args=(int(device_id),), daemon=True).start()
     if host_start is not None:
         _start_host_reservation(
-            host_start, bypass=bool(bypass), blocked_tags=host_blocked_tags, tag=reservation_tag(*held)
+            host_start,
+            bypass=bool(bypass),
+            blocked_tags=host_blocked_tags,
+            granted_tags=host_granted_tags,
+            tag=reservation_tag(*held),
         )
     if prepare:
         threading.Thread(target=_prepare_for_holder, args=(int(device_id), held), daemon=True).start()
@@ -1193,12 +1242,14 @@ def _start_host_reservation(
     bypass: bool = False,
     *,
     blocked_tags: Tuple[str, ...] = (),
+    granted_tags: Tuple[str, ...] = (),
     tag: str = "",
     resync: bool = False,
 ) -> None:
     try:
         registry = hts.get_tunnel_registry(create=False)
         clean_tags = _clean_blocked_tags(blocked_tags)
+        clean_granted = _clean_granted_tags(granted_tags)
         payload = {
             "at": time.time(),
             "lockout_bypass": bool(bypass),
@@ -1207,6 +1258,8 @@ def _start_host_reservation(
         }
         if clean_tags:
             payload["blocked_tags"] = list(clean_tags)
+        if clean_granted:
+            payload["granted_tags"] = list(clean_granted)
         if registry is None or not registry.send_control(
             device.host_id, kind="reservation_start", device_id=device.device_id,
             payload=payload, drop_on_failure=True,
@@ -1219,6 +1272,7 @@ def _start_host_reservation(
 def _prepare_for_holder(device_id: int, held: Tuple[str, str]) -> None:
     """Prepare only after verified previous release and for the current holder."""
     from remoterf_device_core.integrations import IntegrationError
+    from .dynamic_v2 import session_manager
     with _state_lock:
         st = _devices.get(int(device_id))
     if st is None:
@@ -1231,9 +1285,13 @@ def _prepare_for_holder(device_id: int, held: Tuple[str, str]) -> None:
         if _native_cleanup_pending(device_id):
             _after_native_cleanup(device_id, "prepare", retry)
             return
+        if session_manager.busy(device_id):
+            return
         try:
             with hardware_access.native(device_id):
                 _reset_locked(st)
+                if session_manager.busy(device_id):
+                    return
                 failed = True
                 try:
                     st.dev.prepare_for_holder()
@@ -1386,6 +1444,21 @@ def get_device_blocked_tags(
         return st.blocked_tags if st is not None else ()
 
 
+def get_device_granted_tags(
+    device_id: int,
+    *,
+    expected_reservation: Tuple[str, str] | None = None,
+) -> Tuple[str, ...]:
+    """Return the current reservation holder's granted inverted-tag names for ``device_id``."""
+    with _state_lock:
+        st = _devices.get(int(device_id))
+        if expected_reservation is not None:
+            if st is None or (st.salt, st.hsh) != tuple(expected_reservation):
+                raise ReservationChangedError()
+            return st.granted_tags
+        return st.granted_tags if st is not None else ()
+
+
 def is_master_token(api_token: str) -> bool:
     """Return True when ``api_token`` is a server admin master token."""
     if not api_token:
@@ -1411,6 +1484,7 @@ def get_local_device_context(device_id: int) -> dict[str, Any] | None:
             "reserved": bool(st.salt or st.hsh),
             "reservation": (st.salt, st.hsh),
             "blocked_tags": st.blocked_tags,
+            "granted_tags": st.granted_tags,
             "io_lock": st.io_lock,
             "lockout_bypass": bool(st.lockout_bypass),
             "prepare": lambda: _reset_if_pending(int(device_id)),
@@ -1516,7 +1590,7 @@ def get_device_schema(device_id: int):
         if st.origin == "local" and st.dev is not None:
             return st.dev
 
-        if st.origin == "host" and st.dtype:
+        if st.dtype:
             try:
                 return get_driver_class(st.dtype)()
             except KeyError:
@@ -1809,11 +1883,13 @@ def _acquire_device_locked(
             st = cur
             dev = st.dev
             effective_blocked = () if is_master else st.blocked_tags
+            effective_granted = (GRANT_ALL_TAG,) if is_master else st.granted_tags
             if isinstance(dev, VirtualDevice):
                 dev = replace(
                     dev,
                     reservation_tag=reservation_tag(*reservation),
                     blocked_tags=effective_blocked,
+                    granted_tags=effective_granted,
                     is_master=is_master,
                 )
             if st.origin == "local" and hasattr(dev, "__dict__"):
@@ -1831,7 +1907,7 @@ def _acquire_device_locked(
                 if st.origin == "local" and hasattr(dev, "__dict__"):
                     dev.lockout_bypass = st.lockout_bypass
             if include_policy:
-                yield did, dev, effective_blocked, reservation
+                yield did, dev, effective_blocked, effective_granted, reservation
             else:
                 yield did, dev
     finally:
@@ -2024,7 +2100,10 @@ def _reload_devices_unfenced(on_device=None) -> None:
     _sync_host_devices()  # ensure host entries exist before snapshot
 
     with _state_lock:
-        prev_auth = {gid: (st.salt, st.hsh, st.lockout_bypass, st.blocked_tags) for gid, st in _devices.items()}
+        prev_auth = {
+            gid: (st.salt, st.hsh, st.lockout_bypass, st.blocked_tags, st.granted_tags)
+            for gid, st in _devices.items()
+        }
         prev_host = {gid: st for gid, st in _devices.items() if st.origin == "host"}
         prev_local = [st for st in _devices.values() if st.origin == "local" and st.dev is not None]
 
@@ -2060,7 +2139,7 @@ def _reload_devices_unfenced(on_device=None) -> None:
         if ident:
             tmp_ser[int(gid)] = ident
 
-        salt, hsh, bypass, blocked_tags = prev_auth.get(int(gid), ("", "", False, ()))
+        salt, hsh, bypass, blocked_tags, granted_tags = prev_auth.get(int(gid), ("", "", False, (), ()))
         tmp_local[int(gid)] = _DeviceState(
             dev=dev,
             origin="local",
@@ -2069,6 +2148,7 @@ def _reload_devices_unfenced(on_device=None) -> None:
             hsh=hsh,
             lockout_bypass=bypass,
             blocked_tags=blocked_tags,
+            granted_tags=granted_tags,
             name=name,
             ident=ident2,
             dtype=dtype2,

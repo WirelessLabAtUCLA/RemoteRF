@@ -36,6 +36,7 @@ from .v2_errors import (
 )
 
 SCHEMA_VERSION = "2.0"
+INTEGRATIONS_SCHEMA_OPT_IN = "2.0+integrations"
 CONTROL_PROTOCOL_VERSION = "2.0"
 STREAMING_PROTOCOL_VERSION = "1.0"
 SC16_DTYPE = np.dtype([("re", "<i2"), ("im", "<i2")])
@@ -275,18 +276,19 @@ class DynamicV2Transport:
             )
         return response
 
-    def get_schema(self, token: str) -> dict:
+    def get_schema(self, token: str, *, include_integrations: bool = False) -> dict:
         self._to_owner(token)
         self.negotiate()
+        versions = [SCHEMA_VERSION, INTEGRATIONS_SCHEMA_OPT_IN] if include_integrations else [SCHEMA_VERSION]
         response = self._call(
             self.control.GetSchema,
             grpc_pb2.GetSchemaRequest(
                 token=self._inner_token(token),
-                schema_versions=[SCHEMA_VERSION],
+                schema_versions=versions,
             ),
         )
         if self._checked(response, token):
-            return self.get_schema(token)
+            return self.get_schema(token, include_integrations=include_integrations)
         try:
             schema = json.loads(response.schema_json)
         except (TypeError, json.JSONDecodeError) as exc:

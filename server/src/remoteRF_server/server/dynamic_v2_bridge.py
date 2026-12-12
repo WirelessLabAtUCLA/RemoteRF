@@ -72,11 +72,19 @@ def _token(gid: int, expect=None) -> str:
         raise RemoteRFReservationError(str(exc)) from None
 
 
-def _assert_session_gid(session_id: str, gid: int) -> None:
+def _assert_session_gid(
+    session_id: str,
+    gid: int,
+    *,
+    allow_during_diag: bool = False,
+) -> None:
     if host_session_proxy.is_remote_session(session_id):
         owner = host_session_proxy.session_gid(session_id)
     else:
-        owner = session_manager.get(session_id).gid
+        owner = session_manager.get(
+            session_id,
+            allow_during_diag=allow_during_diag,
+        ).gid
     if owner != int(gid):
         raise RemoteRFProtocolError("Dynamic v2 session does not belong to this device")
 
@@ -224,15 +232,19 @@ def _dispatch(operation: str, wire: bytes, gid: int, expect=None):
         _fit_sample_payload(response)
     elif operation == "Invoke":
         request = grpc_pb2.InvokeRequest.FromString(wire)
-        _assert_session_gid(request.session_id, gid)
+        _assert_session_gid(
+            request.session_id,
+            gid,
+            allow_during_diag=(request.method == "integration_stop"),
+        )
         response = _CONTROL.Invoke(request, None)
     elif operation == "CloseHandle":
         request = grpc_pb2.CloseHandleRequest.FromString(wire)
-        _assert_session_gid(request.session_id, gid)
+        _assert_session_gid(request.session_id, gid, allow_during_diag=True)
         response = _CONTROL.CloseHandle(request, None)
     elif operation == "CloseSession":
         request = grpc_pb2.CloseSessionRequest.FromString(wire)
-        _assert_session_gid(request.session_id, gid)
+        _assert_session_gid(request.session_id, gid, allow_during_diag=True)
         _SAMPLE_BRIDGE.close_session(request.session_id)
         response = _CONTROL.CloseSession(request, None)
     elif operation == "SampleFrame":

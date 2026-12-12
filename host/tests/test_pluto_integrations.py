@@ -191,7 +191,7 @@ class FakePlutoInventory:
         live.configure_lockouts.side_effect = configure
         live.build_session_metadata_v2.return_value = {
             "device_type": "adalm_pluto",
-            "driver_version": "0.0.6",
+            "driver_version": "0.0.5",
             "hardware_profile": "adalm_pluto",
         }
         live.clear_active_frequencies.side_effect = lambda: None
@@ -217,6 +217,7 @@ def _make_host_pluto_rig(
     schema_v2=None,
     with_controller=False,
     adapter_factory=None,
+    granted_tags=("SIDECAR",),
 ):
     init = {
         "serial": SERIAL,
@@ -250,6 +251,7 @@ def _make_host_pluto_rig(
         "epoch": 1,
         "reservation_tag": "holder-a",
         "blocked_tags": (),
+        "granted_tags": tuple(granted_tags),
     }
     monkeypatch.setattr(v2, "get_local_device_context", lambda _gid: dict(ctx_state))
 
@@ -581,7 +583,7 @@ def test_host_invoke_gating_refuses_non_configured_and_unsupported_devices(
     live.device = FakePoePluto() if init.get("poe") else SimpleNamespace(uri="usb:1.2.3")
     live._inventory = dict(init)
     live._lockouts = None
-    live.build_session_metadata_v2.return_value = {"device_type": dtype, "driver_version": "0.0.6"}
+    live.build_session_metadata_v2.return_value = {"device_type": dtype, "driver_version": "0.0.5"}
     live.close_native_device.side_effect = lambda: None
     inv = Mock()
     inv.device = None
@@ -598,10 +600,20 @@ def test_host_invoke_gating_refuses_non_configured_and_unsupported_devices(
     monkeypatch.setattr(v2, "hardware_access", access)
     monkeypatch.setattr(v2, "resolve_gid_for_token", lambda token: gid)
     monkeypatch.setattr(v2, "token_matches_device", lambda *args: True)
-    monkeypatch.setattr(v2, "get_local_device_context", lambda _gid: {"schema": inv, "dtype": dtype})
+    monkeypatch.setattr(
+        v2,
+        "get_local_device_context",
+        lambda _gid: {"schema": inv, "dtype": dtype, "granted_tags": ("*",)},
+    )
 
-    session = manager.open(dm.make_host_bridge_token(gid))
     try:
+        if dtype == "adalm_pluto":
+            with pytest.raises(v2.RemoteRFProtocolError, match="does not publish schema v2"):
+                manager.open(dm.make_host_bridge_token(gid))
+            inv.create_session_schema.assert_not_called()
+            return
+
+        session = manager.open(dm.make_host_bridge_token(gid))
         assert session.capabilities["application_integrations"] == {
             "contract_version": "0.1",
             "enabled": False,
@@ -641,8 +653,9 @@ def test_host_blocked_sidecar_tag_refused_before_dispatch(tmp_path, monkeypatch)
     monkeypatch.setattr(rig.controller, "dispatch", dispatch_spy)
 
     try:
-        # Enforce via session blocked_tags (set from reservation_start on the host).
-        rig.session.blocked_tags = ("+SIDECAR",)
+        # Default-deny: ungranted +SIDECAR refuses before dispatch even with empty blocked_tags.
+        rig.session.blocked_tags = ()
+        rig.session.granted_tags = ()
         req = _request_for(rig.session, "integration_list", {})
         resp = grpc_pb2.InvokeResponse.FromString(unmap_arg(bridge.run_bridge(
             operation="Invoke",
@@ -653,7 +666,7 @@ def test_host_blocked_sidecar_tag_refused_before_dispatch(tmp_path, monkeypatch)
         assert "+SIDECAR" in resp.error.message
         dispatch_spy.assert_not_called()
 
-        # Master bypass overrides the tag block.
+        # Master bypass overrides default-deny.
         resp_bypass = grpc_pb2.InvokeResponse.FromString(unmap_arg(bridge.run_bridge(
             operation="Invoke",
             gid=rig.gid,
@@ -663,20 +676,21 @@ def test_host_blocked_sidecar_tag_refused_before_dispatch(tmp_path, monkeypatch)
         assert not resp_bypass.error.code
         assert dispatch_spy.call_count == 1
 
-        # Grant-level blocked_tags (passed via bridge) also refuse before dispatch.
-        rig.session.blocked_tags = ()
+        # Grant-level empty granted_tags (passed via bridge) refuses even if session had grant.
+        rig.session.granted_tags = ("SIDECAR",)
         dispatch_spy.reset_mock()
         resp_grant = grpc_pb2.InvokeResponse.FromString(unmap_arg(bridge.run_bridge(
             operation="Invoke",
             gid=rig.gid,
             args={"wire": map_arg(req.SerializeToString())},
-            blocked_tags=("+SIDECAR",),
+            granted_tags=(),
         )["wire"]))
         assert resp_grant.error.code == "RemoteRFPolicyError"
         dispatch_spy.assert_not_called()
 
-        # Stock TX tag blocks integration_start while still allowing integration_list.
+        # Stock TX tag blocks integration_start while still allowing integration_list when SIDECAR is granted.
         rig.session.blocked_tags = ("TX",)
+        rig.session.granted_tags = ("SIDECAR",)
         resp_list = grpc_pb2.InvokeResponse.FromString(unmap_arg(bridge.run_bridge(
             operation="Invoke",
             gid=rig.gid,
@@ -762,6 +776,7 @@ def test_host_reservation_end_and_holder_change_stop_sidecar(tmp_path, monkeypat
         init=init,
         epoch=1,
         reservation_tag="holder-a",
+        granted_tags=("SIDECAR",),
     )
     monkeypatch.setitem(dm._devices, gid, st)
     cb = lambda ended_gid: manager.close_gid(ended_gid, wait=False)

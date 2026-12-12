@@ -21,7 +21,9 @@ import json
 import numpy as np
 
 from remoterf_device_core.idl.tags import (
+    GRANT_ALL_TAG,
     blocked_tag_message,
+    clean_granted_tags,
     find_blocked_tag,
     v1_function_label,
     v1_method_name,
@@ -31,7 +33,7 @@ from ..common.utils import map_arg, unmap_arg
 from .device_manager import find_device_id_by_name, get_device, get_device_schema
 
 _ADMITTED_RESERVATION: contextvars.ContextVar[
-    tuple[int, int, object, str | None, tuple[str, ...]] | None
+    tuple[int, int, object, str | None, tuple[str, ...], tuple[str, ...]] | None
 ] = contextvars.ContextVar("remoterf_host_admitted_reservation", default=None)
 
 
@@ -96,6 +98,7 @@ class RpcManager:
         args = dict(args)
         tag_arg = args.pop("__rrf_reservation_tag", None)
         blocked_arg = args.pop("__rrf_blocked_tags", None)
+        granted_arg = args.pop("__rrf_granted_tags", None)
         master_arg = args.pop("__rrf_master_bypass", None)
         try:
             tag = None if tag_arg is None else unmap_arg(tag_arg)
@@ -119,19 +122,39 @@ class RpcManager:
                 grant_policy_tags = tuple(item.strip() for item in parsed_blocked)
             except Exception:
                 return {"Error": map_arg("Invalid blocked tags metadata.")}
+        grant_granted_tags: tuple[str, ...] | None = None
+        if granted_arg is not None:
+            try:
+                raw_granted = unmap_arg(granted_arg)
+                parsed_granted = json.loads(raw_granted) if isinstance(raw_granted, str) else raw_granted
+                if isinstance(parsed_granted, list) and all(
+                    isinstance(item, str) and item.strip() for item in parsed_granted
+                ):
+                    grant_granted_tags = clean_granted_tags(parsed_granted)
+                else:
+                    grant_granted_tags = ()
+            except Exception:
+                grant_granted_tags = ()
 
         def _call_admitted(admitted_state=None) -> dict:
             snapshot_blocked = admitted_state[4] if admitted_state is not None else ()
+            snapshot_granted = admitted_state[5] if admitted_state is not None else ()
             combined_policy_tags = tuple(snapshot_blocked) + tuple(grant_policy_tags)
             ctx_token = _ADMITTED_RESERVATION.set(admitted_state)
             try:
-                if combined_policy_tags or master_bypass:
-                    return self._run_admitted(
-                        function_name=function_name,
-                        args=args,
-                        policy_tags=combined_policy_tags,
-                        master_bypass=master_bypass,
-                    )
+                if combined_policy_tags or master_bypass or grant_granted_tags is not None or snapshot_granted:
+                    call_kwargs: dict = {
+                        "function_name": function_name,
+                        "args": args,
+                    }
+                    if combined_policy_tags or master_bypass:
+                        call_kwargs["policy_tags"] = combined_policy_tags
+                        call_kwargs["master_bypass"] = master_bypass
+                    if grant_granted_tags is not None:
+                        call_kwargs["granted_tags"] = grant_granted_tags
+                    elif snapshot_granted:
+                        call_kwargs["granted_tags"] = snapshot_granted
+                    return self._run_admitted(**call_kwargs)
                 return self._run_admitted(function_name=function_name, args=args)
             finally:
                 _ADMITTED_RESERVATION.reset(ctx_token)
@@ -150,14 +173,22 @@ class RpcManager:
             with access, context.get("io_lock", nullcontext()):
                 if "epoch" in context:
                     admitted_epoch = context["epoch"] if expected_epoch is None else expected_epoch
-                    snapshot_blocked = reset_before_rpc(
+                    snapshot_blocked, snapshot_granted = reset_before_rpc(
                         gid,
                         admitted_epoch,
                         context["schema"],
                         tag,
                         reset=not dynamic_v2,
+                        include_granted=True,
                     )
-                    admitted_state = (gid, admitted_epoch, context["schema"], tag, snapshot_blocked)
+                    admitted_state = (
+                        gid,
+                        admitted_epoch,
+                        context["schema"],
+                        tag,
+                        snapshot_blocked,
+                        snapshot_granted,
+                    )
                 if not run_after:
                     return _call_admitted(admitted_state)
             return _call_admitted(admitted_state)
@@ -170,6 +201,7 @@ class RpcManager:
         function_name,
         args,
         policy_tags: tuple[str, ...] = (),
+        granted_tags: tuple[str, ...] | None = None,
         master_bypass: bool = False,
     ) -> dict:
         if function_name == "echo":
@@ -182,19 +214,31 @@ class RpcManager:
             try:
                 from .dynamic_v2_bridge import run_bridge
 
-                if policy_tags or master_bypass:
-                    return run_bridge(
-                        operation=function_name.split(":", 1)[1],
-                        args=args,
-                        gid=gid,
-                        blocked_tags=policy_tags,
-                        master_bypass=master_bypass,
+                admitted = _ADMITTED_RESERVATION.get()
+                bridge_granted = (
+                    (GRANT_ALL_TAG,)
+                    if master_bypass
+                    else (
+                        granted_tags
+                        if granted_tags is not None
+                        else (
+                            admitted[5]
+                            if admitted is not None and admitted[0] == gid
+                            else None
+                        )
                     )
-                return run_bridge(
-                    operation=function_name.split(":", 1)[1],
-                    args=args,
-                    gid=gid,
                 )
+                bridge_kwargs: dict = {
+                    "operation": function_name.split(":", 1)[1],
+                    "args": args,
+                    "gid": gid,
+                }
+                if policy_tags or master_bypass:
+                    bridge_kwargs["blocked_tags"] = policy_tags
+                    bridge_kwargs["master_bypass"] = master_bypass
+                if bridge_granted is not None:
+                    bridge_kwargs["granted_tags"] = bridge_granted
+                return run_bridge(**bridge_kwargs)
             except Exception as exc:
                 return {"Error": map_arg(str(exc))}
 
@@ -234,6 +278,11 @@ class RpcManager:
         if not master_bypass:
             if admitted is not None and admitted[0] == gid:
                 effective_blocked = tuple(admitted[4]) + tuple(policy_tags or ())
+                effective_granted = (
+                    tuple(granted_tags)
+                    if granted_tags is not None
+                    else tuple(admitted[5])
+                )
             else:
                 from .device_manager import get_local_device_context
 
@@ -243,32 +292,41 @@ class RpcManager:
                     + tuple(context.get("blocked_tags", ()) or ())
                     + tuple(policy_tags or ())
                 )
-            if effective_blocked:
-                method_name = v1_method_name(prop, verb)
-                get_tags = getattr(schema, "get_method_tags", None)
-                if method_name is not None and callable(get_tags):
-                    matched = find_blocked_tag(get_tags(method_name), effective_blocked)
-                    if matched is not None:
-                        return {
-                            prop: map_arg("None"),
-                            "Error": map_arg(blocked_tag_message(v1_function_label(prop, verb), matched)),
-                        }
+                effective_granted = (
+                    tuple(granted_tags)
+                    if granted_tags is not None
+                    else tuple(context.get("granted_tags", ()) or ())
+                )
+            method_name = v1_method_name(prop, verb)
+            get_tags = getattr(schema, "get_method_tags", None)
+            if method_name is not None and callable(get_tags):
+                matched = find_blocked_tag(
+                    get_tags(method_name),
+                    effective_blocked,
+                    effective_granted,
+                )
+                if matched is not None:
+                    return {
+                        prop: map_arg("None"),
+                        "Error": map_arg(blocked_tag_message(v1_function_label(prop, verb), matched)),
+                    }
 
-        if getattr(schema, "device", None) is None and (
+        if (
             getattr(schema, "session_scoped", False)
             or callable(getattr(schema, "open_native_device", None))
         ):
-            # The legacy path is about to open the hardware lazily; a Dynamic
-            # v2 session left behind by an earlier run must not block it.
             from .dynamic_v2 import session_manager
 
-            session_manager.close_gid(gid)
-            if session_manager.cleanup_pending(gid):
-                raise RuntimeError("previous native cleanup is still in progress")
-            if admitted is not None and admitted[0] == gid:
-                from .device_manager import verify_device_reservation
+            if getattr(schema, "device", None) is None or session_manager.busy(gid):
+                # The legacy path is about to use the hardware; a Dynamic
+                # v2 session left behind by an earlier run must not block it.
+                session_manager.close_gid(gid)
+                if session_manager.cleanup_pending(gid):
+                    raise RuntimeError("previous native cleanup is still in progress")
+                if admitted is not None and admitted[0] == gid:
+                    from .device_manager import verify_device_reservation
 
-                verify_device_reservation(gid, admitted[1], schema, admitted[3])
+                    verify_device_reservation(gid, admitted[1], schema, admitted[3])
 
         try:
             if verb == "GET":
@@ -296,7 +354,7 @@ class RpcManager:
             if verb == "CALLN":
                 reserved = {
                     "a", "g", "token", "device_id", "device_name", "wire",
-                    "__rrf_reservation_tag", "__rrf_blocked_tags", "__rrf_master_bypass",
+                    "__rrf_reservation_tag", "__rrf_blocked_tags", "__rrf_granted_tags", "__rrf_master_bypass",
                 }
                 call_args = {
                     str(key): unmap_arg(value)

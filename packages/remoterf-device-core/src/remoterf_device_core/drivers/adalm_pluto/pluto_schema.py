@@ -36,7 +36,10 @@ from collections.abc import Mapping
 from contextlib import nullcontext
 from numbers import Real, Integral
 
-import adi
+try:
+    import adi
+except Exception:
+    adi = None
 import numpy as np
 
 from remoterf_device_core.freq_ranges import FREQ_RANGE_KEYS, parse_freq_limits
@@ -82,7 +85,7 @@ _PLUTO_V2_CAPABILITY_FIELDS = (
 )
 
 
-def build_pluto_schema_v2(driver_version: str = "0.0.6") -> dict:
+def build_pluto_schema_v2(driver_version: str = "0.0.5") -> dict:
     """Minimal Dynamic IDL v2 manifest exposing application integrations on adi.Pluto."""
     methods = []
     coverage = {}
@@ -129,15 +132,25 @@ def build_pluto_schema_v2(driver_version: str = "0.0.6") -> dict:
 
 
 class _PlutoOnlyMethod:
-    """Descriptor exposing a method only on adalm_pluto, never MIMO/Phaser subclasses."""
+    """Descriptor exposing v2/session methods only on eligible adalm_pluto schemas."""
 
-    def __init__(self, fn):
+    def __init__(self, fn=None, *, require_poe: bool = False):
         self._fn = fn
+        self._require_poe = require_poe
+
+    def __call__(self, fn):
+        return _PlutoOnlyMethod(fn, require_poe=self._require_poe)
 
     def __get__(self, obj, owner=None):
         cls = type(obj) if obj is not None else owner
         if getattr(cls, "device_type", None) != "adalm_pluto":
             raise AttributeError(self._fn.__name__)
+        if obj is not None:
+            if self._require_poe:
+                if not obj._is_poe_pluto():
+                    raise AttributeError(self._fn.__name__)
+            elif obj._is_bound_non_poe():
+                raise AttributeError(self._fn.__name__)
         return self._fn if obj is None else self._fn.__get__(obj, cls)
 
 
@@ -334,13 +347,21 @@ def _normalize_channels(value):
 
 # == PLUTO Connection Logic ==
 
+def _require_adi():
+    global adi
+    if adi is None:
+        import adi as _adi
+        adi = _adi
+    return adi
+
+
 def connect_pluto(*, serial: str, ip: str = ""):
     serial = (serial or "").strip()
     ip = (ip or "").strip()
     if ip:
         # An always-powered Pluto on the network (its static ipaddr_eth).
         try:
-            dev = adi.Pluto(f"ip:{ip}")
+            dev = _require_adi().Pluto(f"ip:{ip}")
             found = str(dev._ctx.attrs.get("hw_serial", "")).strip()
             if serial and found.lower() != serial.lower():
                 print(f"ip:{ip} is Pluto {found}, expected {serial}")
@@ -375,7 +396,7 @@ def connect_pluto(*, serial: str, ip: str = ""):
             print(f"No device found with serial {serial}")
             return None
 
-        dev = adi.Pluto(f"usb:{usb}")
+        dev = _require_adi().Pluto(f"usb:{usb}")
         from remoterf_device_core.utils.ansi_codes import Sty, printf
 
         printf(f"Connected to Pluto serial={serial} via usb:{usb}", Sty.GRAY)
@@ -392,11 +413,11 @@ class PlutoSchema(DeviceSchema):
 
     device_type = "adalm_pluto"
     client_class = "Pluto"
-    driver_version = "0.0.6"
+    driver_version = "0.0.5"
     _EXTRA_LOCKOUT_RX_METHODS: frozenset[str] = frozenset()
     _EXTRA_LOCKOUT_TX_METHODS: frozenset[str] = frozenset()
     _inventory = None
-    _handoff_powered = False
+    _borrowed_poe_device = False
     _fir_rate = None  # the rate whose pyadi FIR this schema last loaded
     _freq_state = None
     _freq_power_epoch = None
@@ -541,15 +562,31 @@ class PlutoSchema(DeviceSchema):
         dev = self.device
         self.device = None
         self.clear_active_frequencies()
-        if dev is not None:
-            close = getattr(dev, "close", None)
-            if callable(close):
-                close()
+        if dev is None:
+            return
+        if self._borrowed_poe_device and isinstance(dev, PoePluto):
+            release_ctx = getattr(dev, "release_context", None)
+            if callable(release_ctx):
+                release_ctx()
+            return
+        close = getattr(dev, "close", None)
+        if callable(close):
+            close()
 
     close_native_device = close
 
     def bind_inventory(self, init_kwargs) -> None:
         self._inventory = dict(init_kwargs or {})
+
+    def _is_poe_pluto(self) -> bool:
+        if isinstance(self.device, PoePluto):
+            return True
+        return isinstance(self._inventory, Mapping) and is_poe(self._inventory)
+
+    def _is_bound_non_poe(self) -> bool:
+        if self._is_poe_pluto():
+            return False
+        return self.device is not None or self._inventory is not None
 
     def _poe_init_kwargs(self) -> dict | None:
         if isinstance(self._inventory, Mapping) and is_poe(self._inventory):
@@ -573,50 +610,87 @@ class PlutoSchema(DeviceSchema):
             return make_poe_pluto(init)
         return self.make_device(**(self._inventory or {}))
 
+    def _quiet_pluto_tx_for_handoff(self, radio) -> None:
+        radio.disable_dds()
+        if hasattr(radio, "dds_scales"):
+            radio.dds_scales = [0] * len(radio.dds_scales)
+        if hasattr(radio, "dds_enabled"):
+            dds_en = radio.dds_enabled
+            if hasattr(dds_en, "__len__"):
+                radio.dds_enabled = [False] * len(dds_en)
+        radio.tx_destroy_buffer()
+        if hasattr(radio, "tx_cyclic_buffer"):
+            radio.tx_cyclic_buffer = False
+        radio.loopback = 0
+        for attr in ("tx_hardwaregain_chan0", "tx_hardwaregain_chan1"):
+            if attr == "tx_hardwaregain_chan1" and not hasattr(radio, attr):
+                continue
+            setattr(radio, attr, -89.75)
+        if hasattr(radio, "rx_dec8_filter_en"):
+            radio.rx_dec8_filter_en = False
+        if hasattr(radio, "tx_int8_filter_en"):
+            radio.tx_int8_filter_en = False
+
     def release_native_context(self) -> None:
-        """Drop the lab's libiio context without cutting PoE power."""
+        """Drop the lab's libiio context without cutting PoE power or detaching PoePluto."""
+        dev = self.device
+        if not isinstance(dev, PoePluto):
+            raise RuntimeError("release_native_context requires a PoE ADALM-Pluto")
         self._fir_rate = None
         self._custom_filter_loaded = False
         self._initial_rx_channels = None
         self._initial_tx_channels = None
-        dev = self.device
-        if isinstance(dev, PoePluto):
-            self._handoff_powered = dev.power_state == "on"
+        with self._lockout_lock():
+            radio = vars(dev).get("_pluto")
+            if radio is not None:
+                try:
+                    self._quiet_pluto_tx_for_handoff(radio)
+                except Exception as exc:
+                    _log.warning(
+                        "Pluto TX teardown failed during context release; cutting PoE power",
+                        exc_info=True,
+                    )
+                    dev.power_down()
+                    self._tx_flag = self._rf_loopback = False
+                    self.clear_active_frequencies()
+                    if vars(dev).get("_power_off_failed"):
+                        raise RuntimeError("Pluto TX teardown and PoE power-off failed") from exc
+                    return
             dev.release_context()
-            self.device = None
+            self._tx_flag = self._rf_loopback = False
             self.clear_active_frequencies()
-            return
-        self.close()
 
     @_PlutoOnlyMethod
     def get_idl_v2(self):
         return build_pluto_schema_v2(self.driver_version)
 
-    @_PlutoOnlyMethod
+    @_PlutoOnlyMethod(require_poe=True)
     def create_session_schema(self):
-        """Create a standby session schema with lockouts configured."""
+        """Create a session schema borrowing the single PoePluto wrapper with lockouts configured."""
         clone = type(self)()
         init = dict(self._inventory or {})
         if not init:
             inferred = self._poe_init_kwargs()
             if inferred is not None:
                 init = inferred
+        if not (isinstance(self.device, PoePluto) or is_poe(init)):
+            raise RuntimeError("create_session_schema requires a PoE ADALM-Pluto")
         clone.bind_inventory(init)
-        handoff_powered = bool(self._handoff_powered)
-        self._handoff_powered = False
-        if is_poe(init):
+        if isinstance(self.device, PoePluto):
+            dev = self.device
+        else:
             dev = make_poe_pluto(init)
-            if handoff_powered:
-                vars(dev)["_powered"] = True
-            clone.bind(dev)
-        elif self.device is not None:
-            clone.bind(self.device)
+            self.bind(dev)
+        clone.bind(dev)
+        clone._borrowed_poe_device = True
         lockouts = dict(self._lockouts) if self._lockouts is not None else parse_lockouts(init)
-        clone.configure_lockouts(lockouts)
+        clone._lockouts = dict(lockouts) if lockouts is not None else None
+        clone._tx_flag = clone._rf_loopback = False
+        clone._broken = bool(self._broken)
         clone.lockout_bypass = bool(self.lockout_bypass)
         return clone
 
-    @_PlutoOnlyMethod
+    @_PlutoOnlyMethod(require_poe=True)
     def build_session_metadata_v2(self):
         return {
             "device_type": self.device_type,

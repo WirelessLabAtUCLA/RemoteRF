@@ -1237,6 +1237,7 @@ class HostTunnelRegistry:
             rpc_req.request.args.pop("__rrf_reservation_tag", None)
         if HOST_FUNCTION_TAGS_CAPABILITY not in sess.capabilities:
             rpc_req.request.args.pop("__rrf_master_bypass", None)
+            rpc_req.request.args.pop("__rrf_granted_tags", None)
 
         frame = host_tunnel_pb2.HostFrame(rpc_request=rpc_req)
 

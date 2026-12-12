@@ -32,7 +32,7 @@ from ..common.utils import get_devices_config_path, get_drivers_dir, get_host_co
 from ..common.utils.host_logging import error, info, warn
 
 from remoterf_device_core.hardware_access import AccessTable
-from remoterf_device_core.idl.tags import clean_blocked_tags
+from remoterf_device_core.idl.tags import clean_blocked_tags, clean_granted_tags
 hardware_access = AccessTable()
 
 _state_lock = threading.RLock()
@@ -55,6 +55,7 @@ class _DeviceState:
     reservation_tag: str = ""
     lockout_bypass: bool = False
     blocked_tags: tuple[str, ...] = ()
+    granted_tags: tuple[str, ...] = ()
 
 
 _devices: Dict[int, _DeviceState] = {}
@@ -497,6 +498,7 @@ def _reload_devices_unfenced(*, force: bool) -> bool:
                 st.reservation_tag = previous.reservation_tag
                 st.lockout_bypass = previous.lockout_bypass
                 st.blocked_tags = previous.blocked_tags
+                st.granted_tags = previous.granted_tags
         _devices.clear()
         _devices.update(tmp_devices)
 
@@ -715,6 +717,8 @@ def get_local_device_context(device_id: int) -> dict[str, Any] | None:
             "reservation_tag": st.reservation_tag,
             "lockout_bypass": bool(st.lockout_bypass),
             "blocked_tags": st.blocked_tags,
+            "granted_tags": st.granted_tags,
+            "prepare": lambda: _reset_if_pending(did),
         }
 
 
@@ -756,7 +760,11 @@ def _run_hook(gid: int, name: str, failed: str) -> Optional[Future]:
                         if _devices.get(gid) is not st:
                             return
                     _reset_locked(st)
-                    if name == "prepare_for_holder" and st.epoch == epoch:
+                    if (
+                        name == "prepare_for_holder"
+                        and st.epoch == epoch
+                        and not session_manager.busy(gid)
+                    ):
                         _invoke_hook(st, "prepare")
         except BaseException as exc:
             warn(f"{failed} gid={gid} failed: {exc}", component="hostrf.device_manager")
@@ -790,18 +798,25 @@ def _clean_blocked_tags(blocked_tags) -> tuple[str, ...]:
     return clean_blocked_tags(blocked_tags)
 
 
+def _clean_granted_tags(granted_tags) -> tuple[str, ...]:
+    return clean_granted_tags(granted_tags)
+
+
 def set_lockout_bypass(
     device_id: int | str,
     bypass: bool = False,
     tag: str = "",
     blocked_tags=(),
+    granted_tags=(),
 ) -> None:
     clean_tags = _clean_blocked_tags(blocked_tags)
+    clean_granted = _clean_granted_tags(granted_tags)
     with _state_lock:
         st = _devices.get(int(device_id))
         if st is not None:
             st.lockout_bypass = bool(bypass)
             st.blocked_tags = clean_tags
+            st.granted_tags = clean_granted
             if st.schema is not None:
                 # Only admission under io_lock may elevate an RPC's bypass.
                 st.schema.lockout_bypass = False
@@ -849,6 +864,19 @@ def _reset_locked(st: _DeviceState) -> None:
                 )
 
 
+def _reset_if_pending(device_id: int) -> None:
+    did = int(device_id)
+    with _state_lock:
+        st = _devices.get(did)
+    if st is None:
+        return
+    with st.io_lock, hardware_access.native(did):
+        with _state_lock:
+            if _devices.get(did) is not st:
+                return
+        _reset_locked(st)
+
+
 def verify_device_reservation(
     gid: int,
     epoch: int,
@@ -868,13 +896,16 @@ def reset_before_rpc(
     schema: object,
     tag: str | None = None,
     reset: bool = True,
-) -> tuple[str, ...]:
-    """Under io_lock: reject a queued call from an earlier holder, quiet TX (v2 leaves the reset to the queued hook), and return snapshotted blocked tags."""
+    *,
+    include_granted: bool = False,
+):
+    """Under io_lock: reject a queued call from an earlier holder, quiet TX (v2 leaves the reset to the queued hook), and return snapshotted tags."""
     with _state_lock:
         st = _devices.get(gid)
         if st is None or st.epoch != epoch or st.schema is not schema or (tag is not None and tag != st.reservation_tag):
             raise RuntimeError("The reservation on this device changed; call again.")
         blocked_tags = st.blocked_tags
+        granted_tags = st.granted_tags
         schema.lockout_bypass = st.lockout_bypass
     if reset:
         _reset_locked(st)
@@ -883,6 +914,8 @@ def reset_before_rpc(
             if cur is not st or cur.epoch != epoch or cur.schema is not schema or (tag is not None and tag != cur.reservation_tag):
                 raise RuntimeError("The reservation on this device changed; call again.")
             schema.lockout_bypass = cur.lockout_bypass
+    if include_granted:
+        return blocked_tags, granted_tags
     return blocked_tags
 
 
@@ -892,13 +925,20 @@ def prepare_reservation(
     tag: str = "",
     resync: bool = False,
     blocked_tags=(),
+    granted_tags=(),
 ) -> Optional[Future]:
     """The lab started a reservation on this device: ready it (a switched Pluto boots) for the holder."""
     gid = int(device_id)
     with _state_lock:
         previous_st = _devices.get(gid)
         previous_tag = previous_st.reservation_tag if previous_st is not None else ""
-        set_lockout_bypass(gid, bypass, tag, blocked_tags=blocked_tags)
+        set_lockout_bypass(
+            gid,
+            bypass,
+            tag,
+            blocked_tags=blocked_tags,
+            granted_tags=granted_tags,
+        )
         tag_changed = bool(previous_tag) and previous_tag != tag
         if resync and not tag_changed:
             return None
@@ -933,6 +973,7 @@ def end_reservation(device_id: int | str) -> Optional[Future]:
                     clear(st.schema)
             st.lockout_bypass = False
             st.blocked_tags = ()
+            st.granted_tags = ()
             st.reservation_tag = ""
             st.reset_pending = True
             st.epoch += 1

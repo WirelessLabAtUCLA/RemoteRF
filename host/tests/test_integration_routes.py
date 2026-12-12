@@ -80,7 +80,7 @@ def test_host_pluto_root_refuses_integrations_with_unsupported_host(monkeypatch,
     schema_v2 = build_pluto_schema_v2()
     live = Mock()
     live.device = Mock()
-    live.build_session_metadata_v2.return_value = {'device_type': 'adalm_pluto', 'driver_version': '0.0.6'}
+    live.build_session_metadata_v2.return_value = {'device_type': 'adalm_pluto', 'driver_version': '0.0.5'}
     live.close_native_device.side_effect = lambda: None
     inv = Mock()
     inv.device = None
@@ -92,36 +92,74 @@ def test_host_pluto_root_refuses_integrations_with_unsupported_host(monkeypatch,
     monkeypatch.setattr(v2, 'get_local_device_context', lambda gid: {'schema': inv, 'dtype': 'adalm_pluto'})
     monkeypatch.setattr(v2, 'session_manager', manager)
 
-    session = manager.open('pluto-host-token')
+    # Unconfigured host Pluto is refused at open before touching hardware (D1).
+    with pytest.raises(v2.RemoteRFProtocolError, match='does not publish schema v2'):
+        manager.open('pluto-host-token')
+    inv.create_session_schema.assert_not_called()
+
+    # Even if a synthetic unconfigured session existed with wildcard grants, invoke fails closed.
+    from remoteRF_host.server.dynamic_v2 import DeviceSession, HandleEntry
+    session = DeviceSession(
+        session_id='synth-pluto',
+        token='pluto-host-token',
+        gid=101,
+        schema=live,
+        schema_v2=schema_v2,
+        root_handle='h1',
+        capabilities={},
+        handles={'h1': HandleEntry('h1', 'adi.Pluto', live.device, None, 1)},
+        granted_tags=('*',),
+    )
+    manager._sessions[session.session_id] = session
     try:
-        assert session.handles[session.root_handle].type_id == 'adi.Pluto'
         response = send(request_for(session, method), route='local', gid=session.gid)
         assert response.error.code == 'RemoteRFProtocolError'
         assert json.loads(response.error.details_json)['integration_code'] == 'unsupported_host'
     finally:
-        manager.close_all()
+        manager._sessions.pop(session.session_id, None)
 
 
 @pytest.mark.parametrize('route', ['local', 'bridge'])
 @pytest.mark.parametrize('method', INTEGRATION_METHODS)
-def test_host_pluto_root_enforces_sidecar_blocked_tag_except_stop(monkeypatch, route, method):
+def test_host_pluto_root_enforces_sidecar_blocked_tag_except_stop(tmp_path, monkeypatch, route, method):
+    from remoterf_device_core.hardware_access import AccessTable
+    from remoterf_device_core.integrations.controller import Controller
+    from remoterf_device_core.integrations.deployment import Configuration
+    from remoterf_device_core.integrations.ownership import Journal
     from remoterf_device_core.manifest import stub_missing_libraries
 
     stub_missing_libraries()
     from remoterf_device_core.drivers.adalm_pluto.pluto_schema import build_pluto_schema_v2
 
+    serial = '104473b80a160019efff2c005a01be9b75'
+    init = {'serial': serial, 'poe': True, 'ip': '192.168.4.114', 'poe_port': 'ether2'}
+    access = AccessTable()
+    journal = Journal(tmp_path / 'journal')
+    access.configure({101: f'adalm_pluto:serial:{serial}'}, journal)
+
     manager = v2.SessionManager()
+    manager.integrations = Controller(
+        Configuration(
+            enabled=True,
+            devices={101: {'device_type': 'adalm_pluto', 'serial': serial, 'physical_id': f'adalm_pluto:serial:{serial}'}},
+        ),
+        state_dir=tmp_path / 'state',
+        journal=journal,
+    )
     schema_v2 = build_pluto_schema_v2()
     live = Mock()
     live.device = Mock()
-    live.build_session_metadata_v2.return_value = {'device_type': 'adalm_pluto', 'driver_version': '0.0.6'}
+    live._inventory = dict(init)
+    live.build_session_metadata_v2.return_value = {'device_type': 'adalm_pluto', 'driver_version': '0.0.5'}
     live.close_native_device.side_effect = lambda: None
     inv = Mock()
     inv.device = None
+    inv._inventory = dict(init)
     inv._freq_limits = None
     inv.get_idl_v2.return_value = schema_v2
     inv.create_session_schema.return_value = live
-    context = {'schema': inv, 'dtype': 'adalm_pluto', 'blocked_tags': ('+SIDECAR',)}
+    context = {'schema': inv, 'dtype': 'adalm_pluto', 'blocked_tags': (), 'granted_tags': ()}
+    monkeypatch.setattr(v2, 'hardware_access', access)
     monkeypatch.setattr(v2, 'resolve_gid_for_token', lambda token: 101)
     monkeypatch.setattr(v2, 'token_matches_device', lambda *args: True)
     monkeypatch.setattr(v2, 'get_local_device_context', lambda gid: context)
@@ -134,7 +172,7 @@ def test_host_pluto_root_enforces_sidecar_blocked_tag_except_stop(monkeypatch, r
         response = send(request_for(session, method), route=route, gid=session.gid)
         if method == 'integration_stop':
             assert response.error.code == 'RemoteRFProtocolError'
-            assert json.loads(response.error.details_json)['integration_code'] == 'unsupported_host'
+            assert json.loads(response.error.details_json)['integration_code'] == 'invalid_request'
         else:
             assert response.error.code == 'RemoteRFPolicyError'
             assert response.error.message == (
@@ -142,3 +180,4 @@ def test_host_pluto_root_enforces_sidecar_blocked_tag_except_stop(monkeypatch, r
             )
     finally:
         manager.close_all()
+        journal.close()
