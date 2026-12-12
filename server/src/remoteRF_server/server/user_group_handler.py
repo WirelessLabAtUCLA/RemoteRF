@@ -500,6 +500,7 @@ class UserGroupHandler:
                 or devices_whitelist
                 or (lifetime_sec is not None and int(lifetime_sec) != 0)
                 or bool(blacklisted_tags)
+                or bool(lan_only)
             ):
                 return False
 
@@ -1192,9 +1193,10 @@ class UserGroupHandler:
                 for r in self.cursor.execute("PRAGMA table_info(UserGroups)").fetchall() or []
             }
             wl_col = "whitelisted_tags" if "whitelisted_tags" in cols else "'[]'"
+            lan_col = "lan_only" if "lan_only" in cols else "0"
             placeholders = ",".join(["?"] * len(group_ids))
             self.cursor.execute(
-                f"SELECT group_name, devices_whitelist, {wl_col} FROM UserGroups WHERE group_id IN ({placeholders})",
+                f"SELECT group_name, devices_whitelist, {wl_col}, {lan_col} FROM UserGroups WHERE group_id IN ({placeholders})",
                 tuple(group_ids),
             )
             rows = self.cursor.fetchall()
@@ -1205,13 +1207,15 @@ class UserGroupHandler:
             seen: set[str] = set()
             whitelisted: list[str] = []
 
-            for group_name, wl_str, tags_raw in rows:
+            for group_name, wl_str, tags_raw, is_lan_only in rows:
                 if group_name == ADMIN_GROUP:
                     return (True, True, [])
                 whitelist = _parse_devices_whitelist(wl_str)
                 if not whitelist_allows(whitelist, device_id):
                     continue
                 allowed = True
+                if is_lan_only:
+                    continue
                 for tag in _parse_whitelisted_tags(tags_raw):
                     folded = tag.casefold()
                     if folded not in seen:

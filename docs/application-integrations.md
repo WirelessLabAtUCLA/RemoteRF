@@ -511,7 +511,9 @@ fits cleanly inside both the 100 MiB lab↔host gRPC tunnel frame limit and the
 Reservation authority and function-tag policy remain lab-governed:
 
 - The host checks `_check_blocked_tags` before integration dispatch, enforcing
-  lab-sent blocked tags (such as `+SIDECAR` or `TX`) for non-bypass holders.
+  both lab-sent blocked tags (such as `TX`) and granted inverted tags (such as
+  `+SIDECAR`, which are default-deny unless explicitly granted via `granted_tags`
+  or master bypass).
 - Sidecars stop automatically when the reservation ends (`reservation_end`),
   when a new holder starts (`reservation_start`), or when the host tunnel
   disconnects; the host binding cuts PoE power (`power_down()`) before
@@ -520,11 +522,19 @@ Reservation authority and function-tag policy remain lab-governed:
 - On host startup, `initialize_integrations` runs before opening local devices,
   cuts PoE power for any unresolved `adalm_pluto:serial:<hex>` owner, leaves
   fenced radios offline during inventory reload, and fails closed if power-off
-  fails. Offline recovery uses the same operator CLI pointed at the host paths:
+  fails. Offline recovery inspects unresolved leases first and then recovers
+  each owner with the host paths and delegated cgroup root:
 
 ```bash
+python -m remoterf_device_core.integrations.operator inspect \
+  --state-dir ~/.config/remoterf/host/db/integrations \
+  --cgroup-root <cgroup_root>
+
 python -m remoterf_device_core.integrations.operator recover \
   --state-dir ~/.config/remoterf/host/db/integrations \
+  --cgroup-root <cgroup_root> \
+  --physical-id adalm_pluto:serial:<hex_serial> \
+  --lease <lease_id> \
   --config-root ~/.config/remoterf/host
 ```
 
@@ -603,6 +613,32 @@ subsequent scope-close jobs, then
 refuses completion if ownership/cleanup remains unresolved. No timeout is a
 release assertion. Roll back code only after resources and journals are resolved.
 
+## Bundled Pluto fast-slot adapter (`org.remoterf.pluto_fastslot`)
+
+`remoterf-device-core` ships the PoE ADALM-Pluto millisecond-slot sidecar
+adapter (`remoterf_device_core.adapters.pluto_fastslot`):
+
+- **Integration ID:** `org.remoterf.pluto_fastslot` (`version: 0.1.0`,
+  `contract_version: 0.1`)
+- **Factory:** `remoterf_device_core.adapters.pluto_fastslot:create_adapter`
+- **Device type:** `adalm_pluto` (configured PoE Plutos only; USB, static-IP,
+  unconfigured, MIMO, and Phaser Plutos are refused)
+- **Profile:** `slotted`
+- **Actions:** `health`, `run`
+
+To locate the installed `integration.json` manifest path in the server or host
+Python environment for `integrations.json`'s `"manifests"` array:
+
+```bash
+python -c "import pathlib, remoterf_device_core.adapters.pluto_fastslot as m; print(pathlib.Path(m.__file__).with_name('integration.json'))"
+```
+
+List that absolute path (or a copy under the config directory) in `"manifests"`,
+and add `"org.remoterf.pluto_fastslot"` to the PoE Pluto entry's `"integrations"`
+list under `"devices"`. Any Pluto lockout keys configured in `devices.yml` are
+passed to the adapter as frozen `device_limits` (invalid lockout configurations
+fail closed with `invalid_configuration`).
+
 ## Wire and resource bounds
 
 The integration boundary validates raw JSON **before** the existing UHD
@@ -639,33 +675,37 @@ bounds, not measured production capacity, latency or isolation guarantees.
 
 ## Version and schema migration gate
 
-Release versions are core `0.1.8`, server `1.7.24`, host `1.3.10` and client
-`2.13.14`; server/host pin that core. The stock schemas and hashes are unchanged
-from core `0.1.7`. The four stock hashes below were approved on
-production Global on 2026-11-12 before release. USRP driver `0.0.9` and Phaser driver `0.1.2` include
-the generic root methods, including `integration_fetch`, in v2; no new protobuf method or OAI class is required.
-Both **v1 and v2 stock hashes change**, including the v1 version metadata:
+Current package versions are core `0.1.25`, server `1.7.53`, host `1.3.29`, and
+client `2.13.31`; server and host pin `remoterf-device-core==0.1.25`.
+
+The `usrp` (`0.0.9`) and `usrp_phaser` (`0.1.2`) v1/v2 stock hashes below were
+approved on production Global on 2026-11-12 (superseding `0.0.8`/`0.1.1`,
+`7276bf3a…`/`61ba38ea…` v2) and are unchanged here. `adalm_pluto` remains at
+driver version `0.0.5` with its **unchanged** v1 schema and hash (`93097fbb…`)
+so existing v1 Pluto clients continue working without re-approval or driver
+updates; only the new opt-in `adalm_pluto` v2 integration schema hash
+(`52f1fb90…`) is added and must be approved on Global before any rollout using
+it. `DynamicControlV2.GetSchema` returns non-UHD (`family != "uhd-python"`) v2
+schemas only when the request advertises `"2.0+integrations"`. All other stock
+driver hashes (`adalm_pluto_mimo`, `pluto_phaser`, etc.) are unchanged.
 
 | Driver | v1 | v2 |
 |---|---|---|
-| `adalm_pluto` (`0.0.6`) | `sha256:37cba0240f486e7035e7d13a0fd3964f8e9167c45b0e1d09b7c62d8c92687283` | `sha256:19890a97e524f61fbc84e662bf96caff518aa8482c06c2c42e247903c6370c34` |
+| `adalm_pluto` (`0.0.5`) | `sha256:93097fbb33d6680473ccb681d1854d031702b216ebd9f35dfd03d58eea797ad5` | `sha256:52f1fb90c0bf9b9d93a96c8f1e2f93571329cc6f8a5e8813b47a354998632daa` |
 | `usrp` (`0.0.9`) | `sha256:f147c4398ef70624a877ddb0621ec9403c1f96418c56e275113cccbf76ab8b08` | `sha256:be1ffefaf1a6141aba81e396e76eb30226f50f46fea9f0ebd9f06eb2c32f4500` |
 | `usrp_phaser` (`0.1.2`) | `sha256:466fd13e04a6d69723b21f3bce16937b55c174ef290a1af4bf05c2943bf79499` | `sha256:be5641a96dc99c3b8eb874fb6ee67ad6ac9549d19e2beab46899ed80eee8e895` |
 
-The `adalm_pluto` `0.0.6` hashes supersede `0.0.5` (`93097fbb…` v1, no v2) and
-must be approved on Global before any rollout using them. `adalm_pluto_mimo`,
-`pluto_phaser`, `usrp`, `usrp_phaser` and all other stock driver hashes are
-unchanged. The USRP hashes above supersede `0.0.8`/`0.1.1`
-(`7276bf3a…`/`61ba38ea…` v2).
-
 Pluto sidecars are opt-in via the `+SIDECAR` function tag on every `adi.Pluto`
 integration method except `integration_stop` (`integration_start` and
-`integration_call` also retain `TX`). By default, only the built-in `admin`
-group (or the lab master token) can invoke Pluto sidecars; a group granting the
-device can opt in with `--whitelist-tags SIDECAR`, and `integration_stop`
-remains untagged so an active sidecar can always be stopped. Because v2 policy
-tags are server/host-only metadata excluded from `schema_digest`, adding
-`+SIDECAR` leaves the `adalm_pluto` `0.0.6` v1 and v2 hashes above unchanged.
+`integration_call` also retain `TX`). Inverted (`+`) tags are default-deny at
+every enforcement point (server v1/v2, host v1/v2, and direct path): by default
+only the built-in `admin` group (or the lab master token) can invoke Pluto
+sidecars; a non-LAN-only group granting the device can opt in with
+`--whitelist-tags SIDECAR` (`lan_only` groups never grant inverted tags, and
+`groups edit admin --lan-only` is refused), while `integration_stop` remains
+untagged and exempt from diagnostics holds so an active sidecar can always be
+stopped. Because v2 policy tags are server/host-only metadata excluded from
+`schema_digest`, adding `+SIDECAR` does not affect schema hashes.
 
 Review regenerated `schemas.json`, client snapshot/stub and schema hashes
 against the exact release build. Obtain required Global hash approvals **before

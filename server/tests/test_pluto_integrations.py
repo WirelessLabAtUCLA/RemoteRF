@@ -110,7 +110,7 @@ class FakePlutoInventory:
         live.configure_lockouts.side_effect = configure
         live.build_session_metadata_v2.return_value = {
             "device_type": "adalm_pluto",
-            "driver_version": "0.0.6",
+            "driver_version": "0.0.5",
             "hardware_profile": "adalm_pluto",
         }
         live.clear_active_frequencies.side_effect = lambda: None
@@ -125,7 +125,15 @@ class FakePlutoInventory:
         return live
 
 
-def _make_pluto_rig(tmp_path, monkeypatch, *, lockouts=None, fail_power_down=None, report_power_off_failed=False):
+def _make_pluto_rig(
+    tmp_path,
+    monkeypatch,
+    *,
+    lockouts=None,
+    fail_power_down=None,
+    report_power_off_failed=False,
+    granted_tags=("SIDECAR",),
+):
     init = {
         "serial": SERIAL,
         "poe": True,
@@ -152,7 +160,11 @@ def _make_pluto_rig(tmp_path, monkeypatch, *, lockouts=None, fail_power_down=Non
     monkeypatch.setattr(v2, "hardware_access", access)
     monkeypatch.setattr(v2, "resolve_gid_for_token", lambda token: 101)
     monkeypatch.setattr(v2, "token_matches_device", lambda *args: True)
-    monkeypatch.setattr(v2, "get_local_device_context", lambda gid: {"schema": inventory, "dtype": "adalm_pluto"})
+    monkeypatch.setattr(
+        v2,
+        "get_local_device_context",
+        lambda gid: {"schema": inventory, "dtype": "adalm_pluto", "granted_tags": tuple(granted_tags)},
+    )
     session = manager.open("pluto-tok")
     return SimpleNamespace(
         manager=manager,
@@ -460,23 +472,24 @@ def test_pluto_sidecar_blocked_tag_refuses_all_except_stop(tmp_path, monkeypatch
             }),
         )
 
-        for blocked_tag in ("+SIDECAR", "+sidecar"):
-            rig.session.blocked_tags = (blocked_tag,)
-            for method_name, req in blocked_calls:
-                with pytest.raises(v2.RemoteRFPolicyError) as caught:
-                    rig.manager.invoke(
-                        rig.session.session_id,
-                        rig.session.root_handle,
-                        method_name,
-                        {"request": req},
-                    )
-                assert str(caught.value) == (
-                    f"{method_name} is blocked for your user groups on this device (tag +SIDECAR)"
+        # Default-deny: removing granted_tags refuses all 6 methods even with empty blocked_tags.
+        rig.session.granted_tags = ()
+        rig.session.blocked_tags = ()
+        for method_name, req in blocked_calls:
+            with pytest.raises(v2.RemoteRFPolicyError) as caught:
+                rig.manager.invoke(
+                    rig.session.session_id,
+                    rig.session.root_handle,
+                    method_name,
+                    {"request": req},
                 )
+            assert str(caught.value) == (
+                f"{method_name} is blocked for your user groups on this device (tag +SIDECAR)"
+            )
         adapter.call.assert_not_called()
 
-        # integration_stop remains callable even when +SIDECAR (and TX) are blocked.
-        rig.session.blocked_tags = ("TX", "+SIDECAR")
+        # integration_stop remains callable even when +SIDECAR is ungranted and TX is blocked.
+        rig.session.blocked_tags = ("TX",)
         stopped = rig.manager.invoke(
             rig.session.session_id,
             rig.session.root_handle,
@@ -486,6 +499,7 @@ def test_pluto_sidecar_blocked_tag_refuses_all_except_stop(tmp_path, monkeypatch
         assert stopped["operation_id"] == op_id
 
         rig.session.blocked_tags = ()
+        rig.session.granted_tags = ("SIDECAR",)
         until(lambda: rig.manager.invoke(
             rig.session.session_id, rig.session.root_handle, "integration_status",
             {"request": {"operation_id": op_id}},
@@ -518,6 +532,7 @@ def test_invoke_and_binding_refuse_usb_mimo_and_phaser_plutos(tmp_path, monkeypa
         schema_v2=schema_v2,
         root_handle="dev-root",
         capabilities={},
+        granted_tags=("*",),
     )
     session.handles["dev-root"] = v2.HandleEntry(
         handle="dev-root",

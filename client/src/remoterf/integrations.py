@@ -74,7 +74,7 @@ def _open_v2_session(token):
     from .drivers.dynamic_v2 import validate_schema_v2
 
     transport = DynamicV2Transport(token=token)
-    schema = validate_schema_v2(transport.get_schema(token))
+    schema = validate_schema_v2(transport.get_schema(token, include_integrations=True))
     opened = transport.open_session(token, schema["schema_hash"])
     return _V2SessionRoot(transport, opened["session_id"], opened["device_handle"])
 

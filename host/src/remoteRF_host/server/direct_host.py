@@ -37,6 +37,8 @@ import time
 from pathlib import Path
 from typing import Callable, Optional
 
+from remoterf_device_core.idl.tags import clean_granted_tags
+
 from ..common.grpc import grpc_pb2
 from ..common.utils.process_arg import map_arg
 
@@ -206,6 +208,16 @@ class DirectHost:
                 claims["_blocked_tags"] = tuple(item.strip() for item in claims["blocked_tags"])
             else:
                 claims["_blocked_tags"] = prev_tags
+            if "granted_tags" in claims:
+                raw_granted = claims["granted_tags"]
+                if isinstance(raw_granted, list) and all(
+                    type(item) is str and item.strip() for item in raw_granted
+                ):
+                    claims["_granted_tags"] = clean_granted_tags(raw_granted)
+                else:
+                    claims["_granted_tags"] = ()
+            else:
+                claims["_granted_tags"] = ()
             if claims["iat"] <= self._ended.get(int(gid), float("-inf")) or claims["jti"] in self._revoked:
                 raise PermissionError("grant is not for this device now")
             self._grants[int(gid)] = claims
@@ -489,6 +501,7 @@ class DirectHost:
                     else:
                         tag = claims.get("_reservation_tag") if claims else None
                         blocked_tags = claims.get("_blocked_tags", ()) if claims else ()
+                        granted_tags = claims.get("_granted_tags", ()) if claims else ()
             if refused is None:
                 try:
                     from ..common.grpc import grpc_pb2
@@ -496,11 +509,13 @@ class DirectHost:
                     tagged.CopyFrom(request)
                     tagged.args.pop("__rrf_reservation_tag", None)
                     tagged.args.pop("__rrf_blocked_tags", None)
+                    tagged.args.pop("__rrf_granted_tags", None)
                     tagged.args.pop("__rrf_master_bypass", None)
                     if tag is not None:
                         tagged.args["__rrf_reservation_tag"].CopyFrom(map_arg(tag))
                     if blocked_tags:
                         tagged.args["__rrf_blocked_tags"].CopyFrom(map_arg(json.dumps(list(blocked_tags))))
+                    tagged.args["__rrf_granted_tags"].CopyFrom(map_arg(json.dumps(list(granted_tags))))
                     call = partial(self.run_call, gid, tagged, expected_epoch=epoch)
                     results = await asyncio.get_running_loop().run_in_executor(None, call)
                 except Exception as exc:  # device exceptions are normal RPC results

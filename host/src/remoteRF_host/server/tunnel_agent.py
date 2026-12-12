@@ -55,7 +55,11 @@ from pathlib import Path
 from dataclasses import dataclass
 from typing import Dict, Any, Optional, Iterable, List, Tuple, NoReturn
 
-from remoterf_device_core.idl.tags import BLOCK_ALL_TAG, HOST_FUNCTION_TAGS_CAPABILITY
+from remoterf_device_core.idl.tags import (
+    BLOCK_ALL_TAG,
+    HOST_FUNCTION_TAGS_CAPABILITY,
+    clean_granted_tags,
+)
 
 from ..common.utils import device_name_key, get_devices_config_path, get_host_config_dir
 from ..common.utils.host_logging import error, exception, info, status, warn
@@ -806,7 +810,14 @@ class HostTunnelAgent:
                     _set_kv(f"device.{gid}.schema_hash", schema_hash)
                 if callable(getattr(schema, "get_idl_v2", None)):
                     try:
-                        _set_kv(f"device.{gid}.schema_hash_v2", str(schema.get_idl_v2()["schema_hash"]))
+                        publish_v2 = True
+                        if schema_type == "adalm_pluto":
+                            from .dynamic_v2 import session_manager
+                            publish_v2 = session_manager._is_pluto_integration_eligible(
+                                gid, schema, {"schema": schema, "dtype": "adalm_pluto"}
+                            )
+                        if publish_v2:
+                            _set_kv(f"device.{gid}.schema_hash_v2", str(schema.get_idl_v2()["schema_hash"]))
                     except Exception:
                         exception(f"Failed computing schema v2 hash for gid={gid}", component="hostrf.tunnel_agent")
                 info(
@@ -1030,9 +1041,10 @@ class HostTunnelAgent:
                 resync = payload.get("resync", False) is True
             except Exception as exc:
                 warn(f"Invalid {kind} payload: {exc}", component="hostrf.tunnel_agent")
-                bypass, tag, resync, blocked_tags = False, "", False, (BLOCK_ALL_TAG,)
+                bypass, tag, resync, blocked_tags, granted_tags = False, "", False, (BLOCK_ALL_TAG,), ()
             else:
                 blocked_tags = ()
+                granted_tags = ()
                 if "blocked_tags" in payload:
                     raw_tags = payload["blocked_tags"]
                     if isinstance(raw_tags, list) and all(
@@ -1045,8 +1057,25 @@ class HostTunnelAgent:
                             component="hostrf.tunnel_agent",
                         )
                         blocked_tags = (BLOCK_ALL_TAG,)
-            if blocked_tags:
-                prepare_reservation(gid, bypass=bypass, tag=tag, resync=resync, blocked_tags=blocked_tags)
+                if "granted_tags" in payload:
+                    raw_granted = payload["granted_tags"]
+                    if isinstance(raw_granted, list) and all(
+                        isinstance(item, str) and item.strip() for item in raw_granted
+                    ):
+                        granted_tags = clean_granted_tags(raw_granted)
+                    else:
+                        warn(
+                            f"Invalid {kind} granted_tags: {raw_granted!r}",
+                            component="hostrf.tunnel_agent",
+                        )
+                        granted_tags = ()
+            if blocked_tags or granted_tags:
+                prep_kwargs: Dict[str, Any] = {"bypass": bypass, "tag": tag, "resync": resync}
+                if blocked_tags:
+                    prep_kwargs["blocked_tags"] = blocked_tags
+                if granted_tags:
+                    prep_kwargs["granted_tags"] = granted_tags
+                prepare_reservation(gid, **prep_kwargs)
             else:
                 prepare_reservation(gid, bypass=bypass, tag=tag, resync=resync)  # queued: the boot runs off this loop
             info(f"Reservation started on device {gid}: preparing device.", component="hostrf")
@@ -1196,6 +1225,7 @@ class HostTunnelAgent:
 
             try:
                 args_map.pop("__rrf_blocked_tags", None)
+                args_map.pop("__rrf_granted_tags", None)
             except Exception:
                 pass
             try:

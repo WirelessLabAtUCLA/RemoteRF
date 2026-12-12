@@ -196,12 +196,13 @@ def test_app_works_on_v1_pluto_root_via_dynamic_v2_session(monkeypatch):
             self.token = token
             self.closed = []
 
-        def get_schema(self, token):
+        def get_schema(self, token, *, include_integrations=False):
+            assert include_integrations is True
             body = {
                 "schema_version": "2.0",
                 "device_type": "adalm_pluto",
                 "client_class": "Pluto",
-                "driver_version": "0.0.6",
+                "driver_version": "0.0.5",
                 "native_api": {"family": "pyadi-iio"},
                 "objects": [{"python_path": "adi.Pluto", "kind": "remote_handle"}],
                 "methods": [],
