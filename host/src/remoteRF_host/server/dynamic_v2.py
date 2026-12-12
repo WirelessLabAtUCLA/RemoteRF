@@ -125,6 +125,18 @@ def _is_poe_pluto_device(live_schema: Any, gid: int, context: Mapping[str, Any] 
     return gate.journal is not None and gate.physical_id.startswith("adalm_pluto:serial:")
 
 
+def _pluto_session_lost_grant(
+    schema_v2: Mapping[str, Any] | None,
+    blocked_tags: tuple[str, ...],
+    granted_tags: tuple[str, ...],
+) -> bool:
+    if not isinstance(schema_v2, Mapping) or schema_v2.get("device_type") != "adalm_pluto":
+        return False
+    root_type = _root_type_id(schema_v2)
+    tags = get_method_tags(schema_v2, root_type, "integration_start") or ("TX", "+SIDECAR")
+    return find_blocked_tag(tags, blocked_tags, granted_tags) is not None
+
+
 def _pluto_binding_metadata(
     session: "DeviceSession",
     inventory: Mapping[str, Any],
@@ -708,6 +720,7 @@ class DeviceSession:
     retired_handles: list = field(default_factory=list)
     created_monotonic: float = field(default_factory=time.monotonic)
     rx_stop_generation: int = 0
+    bypass_tag_blacklist: bool = False
     blocked_tags: tuple[str, ...] = ()
     granted_tags: tuple[str, ...] = ()
     epoch: int | None = None
@@ -1163,6 +1176,7 @@ class SessionManager:
             schema_v2=schema_v2,
             root_handle=root_handle,
             capabilities=capabilities,
+            bypass_tag_blacklist=bool(GRANT_MASTER_BYPASS.get()),
             blocked_tags=session_blocked_tags,
             granted_tags=session_granted_tags,
             epoch=session_epoch,
@@ -1713,6 +1727,54 @@ class SessionManager:
             session_id = self._session_by_gid.get(gid)
         if session_id:
             self.close(session_id, wait=wait)
+
+    def sync_device_policy(
+        self,
+        gid: int,
+        *,
+        blocked_tags: tuple[str, ...] = (),
+        granted_tags: tuple[str, ...] = (),
+        epoch: int | None = None,
+        reservation_tag: str | None = None,
+    ) -> bool:
+        """Re-apply tag policy to an active non-master v2 session and close a
+        Pluto v2 session whose holder no longer has the sidecar grant."""
+        gid = int(gid)
+        clean_blocked = tuple(blocked_tags or ())
+        clean_granted = tuple(granted_tags or ())
+        close_session_id: str | None = None
+        with self._lock:
+            if gid in self._opening_gids:
+                self._epochs[gid] = self._epochs.get(gid, 0) + 1
+            session_id = self._session_by_gid.get(gid)
+            session = self._sessions.get(session_id) if session_id else None
+            if session is not None and not session.bypass_tag_blacklist:
+                with session.lifecycle_lock:
+                    session.blocked_tags = clean_blocked
+                    session.granted_tags = clean_granted
+                if _pluto_session_lost_grant(session.schema_v2, clean_blocked, clean_granted):
+                    self._epochs[gid] = self._epochs.get(gid, 0) + 1
+                    close_session_id = session.session_id
+                elif (
+                    epoch is not None
+                    and session.epoch is not None
+                    and (reservation_tag is None or session.reservation_tag == reservation_tag)
+                ):
+                    with session.lifecycle_lock:
+                        session.epoch = epoch
+            elif (
+                session is not None
+                and session.bypass_tag_blacklist
+                and epoch is not None
+                and session.epoch is not None
+                and (reservation_tag is None or session.reservation_tag == reservation_tag)
+            ):
+                with session.lifecycle_lock:
+                    session.epoch = epoch
+        if close_session_id is not None:
+            self.close(close_session_id, wait=False)
+            return True
+        return False
 
     def resume_admission(self):
         """Allow an in-process service restart only after old native work drains."""

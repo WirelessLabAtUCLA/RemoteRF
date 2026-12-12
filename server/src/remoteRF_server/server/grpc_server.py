@@ -256,8 +256,8 @@ class ServerRuntime:
             if direct_path is not None:
                 cleanup("direct paths", direct_path.shutdown)
             cleanup("host sessions", host_session_proxy.close_all)
-            cleanup("inventory devices", close_local_devices)
             cleanup("application runtime", session_manager.integrations.close)
+            cleanup("inventory devices", close_local_devices)
             if self.cert_server is not None:
                 cleanup("certificate provider", lambda: stop_cert_provider(self.cert_server))
             if (
@@ -510,8 +510,8 @@ def start_server_runtime(
             cleanup("direct paths", direct_path.shutdown)
         cleanup("native sessions", lambda: session_manager.close_all(stop_admission=True))
         cleanup("host sessions", host_session_proxy.close_all)
-        cleanup("inventory devices", close_local_devices)
         cleanup("application runtime", session_manager.integrations.close)
+        cleanup("inventory devices", close_local_devices)
         if cert_server is not None:
             cleanup("certificate provider", lambda: stop_cert_provider(cert_server))
         close_permissions = getattr(home_federation_permissions, "close", None)

@@ -16,6 +16,7 @@
 import logging
 import math
 import os
+from pathlib import Path
 import sqlite3
 from contextlib import closing
 from datetime import datetime
@@ -45,6 +46,7 @@ from .device_manager import (
     is_passthrough_token,
     reservation_bridge_token,
     resolve_device_handle,
+    get_device_policy,
     get_registered_devices,
     set_device,
     get_all_devices_str,
@@ -89,6 +91,55 @@ from .federation.migrations import (
 
 logger = logging.getLogger(__name__)
 allow_connections = True
+
+def _usergroups_policy_signature(groups_handler) -> tuple | None:
+    """Cheap fingerprint of usergroups.db so update_devices() notices out-of-process
+    or direct-SQL group/membership edits without querying SQLite on unchanged ticks."""
+    path = getattr(groups_handler, "filepath", None)
+    if not isinstance(path, (str, Path)):
+        return None
+    in_proc = getattr(groups_handler, "_policy_version", 0)
+    if not isinstance(in_proc, int):
+        in_proc = 0
+    try:
+        db_path = Path(path)
+        st = db_path.stat()
+        change_counter = None
+        with db_path.open("rb") as fh:
+            header = fh.read(28)
+            if len(header) >= 28 and header[:16] == b"SQLite format 3\x00":
+                change_counter = int.from_bytes(header[24:28], "big")
+        wal_path = Path(f"{db_path}-wal")
+        try:
+            wst = wal_path.stat()
+            with wal_path.open("rb") as wfh:
+                wal_hdr = wfh.read(32)
+            wal_sig = (wst.st_mtime_ns, wst.st_size, wal_hdr)
+        except OSError:
+            wal_sig = None
+        shm_path = Path(f"{db_path}-shm")
+        try:
+            with shm_path.open("rb") as sfh:
+                shm_hdr = sfh.read(48)
+        except OSError:
+            shm_hdr = None
+        return (str(db_path), st.st_mtime_ns, st.st_size, change_counter, wal_sig, shm_hdr, in_proc)
+    except OSError:
+        return None
+
+
+def _build_set_device_kwargs(
+    bypass: bool,
+    blocked_tags: tuple[str, ...],
+    granted_tags: tuple[str, ...],
+) -> dict:
+    kwargs: dict = {"bypass": bypass}
+    if blocked_tags:
+        kwargs["blocked_tags"] = blocked_tags
+    if granted_tags:
+        kwargs["granted_tags"] = granted_tags
+    return kwargs
+
 
 def _parse_reservation_datetime(value) -> datetime:
     """Parse SQLite timestamps with or without fractional seconds."""
@@ -2229,8 +2280,102 @@ class ReservationHandler:
             )
             return ()
 
+    def _compute_holder_policy_locked(
+        self,
+        reservation,
+        dev_id: str,
+        *,
+        is_federated: bool,
+    ) -> tuple[bool, tuple[str, ...], tuple[str, ...]]:
+        uid = self.get_uid(reservation[1])
+        relayed = RELAYED.set(True)
+        try:
+            bypass = ADMIN_GROUP in user_group_handler.get_groups_user_in(uid=uid)
+        finally:
+            RELAYED.reset(relayed)
+        if bypass:
+            return True, (), (GRANT_ALL_TAG,)
+        fed_check = getattr(self, "_federated_reservation_authorized", None)
+        if not is_federated and callable(fed_check):
+            try:
+                is_federated = bool(fed_check(int(reservation[0])))
+            except sqlite3.OperationalError:
+                is_federated = False
+        blocked_tags = ReservationHandler._blocked_tags_for_holder_locked(
+            self,
+            reservation[1],
+            int(dev_id),
+            uid=uid,
+            relayed_only=is_federated,
+        )
+        granted_tags = ReservationHandler._granted_tags_for_holder_locked(
+            self,
+            reservation[1],
+            int(dev_id),
+            uid=uid,
+        )
+        return False, blocked_tags, granted_tags
+
+    def reevaluate_active_holders(self) -> int:
+        """Recompute bypass/blocked/granted tags for currently active holders."""
+        with self.lock:
+            if getattr(self, "cursor", None) is not None:
+                return self._reevaluate_active_holders_locked()
+        return self._reevaluate_active_holders_db()
+
+    @db_connection
+    def _reevaluate_active_holders_db(self) -> int:
+        return self._reevaluate_active_holders_locked()
+
+    def _reevaluate_active_holders_locked(self) -> int:
+        cur_policy_sig = _usergroups_policy_signature(user_group_handler)
+        holders = {str(k).strip(): value for k, value in get_registered_devices().items()}
+        try:
+            self.cursor.execute("SELECT * FROM Reservations")
+            reservations = self.cursor.fetchall()
+        except sqlite3.OperationalError:
+            return 0
+        now = datetime.now()
+        updated = 0
+        for reservation in reservations:
+            start = _parse_reservation_datetime(reservation[3])
+            end = _parse_reservation_datetime(reservation[4])
+            if not (start <= now < end):
+                continue
+            security_state = self._account_security_state_locked(reservation[1])
+            if security_state == "incoherent":
+                continue
+            is_federated = security_state == "federated"
+            if is_federated and not self._federated_reservation_authorized(int(reservation[0])):
+                continue
+            dev_id = str(reservation[2]).strip()
+            current = holders.get(dev_id)
+            held = (reservation[5] or "", reservation[6] or "")
+            if current is None or tuple(current[1:]) != held:
+                continue
+            bypass, blocked_tags, granted_tags = ReservationHandler._compute_holder_policy_locked(
+                self,
+                reservation,
+                dev_id,
+                is_federated=is_federated,
+            )
+            current_policy = get_device_policy(dev_id)
+            if current_policy is None or current_policy != (bypass, blocked_tags, granted_tags):
+                set_device(
+                    dev_id,
+                    *held,
+                    **_build_set_device_kwargs(bypass, blocked_tags, granted_tags),
+                )
+                updated += 1
+        self._groups_policy_sig = cur_policy_sig
+        return updated
+
     @db_connection
     def update_devices(self):
+        cur_policy_sig = _usergroups_policy_signature(user_group_handler)
+        prev_policy_sig = getattr(self, "_groups_policy_sig", None)
+        policy_dirty = prev_policy_sig is not None and cur_policy_sig != prev_policy_sig
+
         devices = get_all_devices()  # whatever your local inventory is
         holders = {str(k).strip(): value for k, value in get_registered_devices().items()}
 
@@ -2276,45 +2421,36 @@ class ReservationHandler:
 
                 # Apply reservation token/state for this device_id (local or virtual)
                 held = (reservation[5] or "", reservation[6] or "")
-                if previous is None or tuple(previous[1:]) != held:
-                    uid = self.get_uid(reservation[1])
-                    relayed = RELAYED.set(True)
-                    try:
-                        bypass = ADMIN_GROUP in user_group_handler.get_groups_user_in(
-                            uid=uid
+                holder_changed = previous is None or tuple(previous[1:]) != held
+                if holder_changed or policy_dirty:
+                    bypass, blocked_tags, granted_tags = (
+                        ReservationHandler._compute_holder_policy_locked(
+                            self,
+                            reservation,
+                            dev_id,
+                            is_federated=is_federated,
                         )
-                    finally:
-                        RELAYED.reset(relayed)
-                    if bypass:
-                        print(f"lockout bypass on: {dev_id} (gid {int(dev_id)})")
-                        blocked_tags = ()
-                        granted_tags = (GRANT_ALL_TAG,)
+                    )
+                    if holder_changed:
+                        if bypass:
+                            print(f"lockout bypass on: {dev_id} (gid {int(dev_id)})")
+                        set_device(
+                            dev_id,
+                            *held,
+                            **_build_set_device_kwargs(bypass, blocked_tags, granted_tags),
+                        )
                     else:
-                        fed_check = getattr(self, "_federated_reservation_authorized", None)
-                        if not is_federated and callable(fed_check):
-                            try:
-                                is_federated = bool(fed_check(int(reservation[0])))
-                            except sqlite3.OperationalError:
-                                is_federated = False
-                        blocked_tags = ReservationHandler._blocked_tags_for_holder_locked(
-                            self,
-                            reservation[1],
-                            int(dev_id),
-                            uid=uid,
-                            relayed_only=is_federated,
-                        )
-                        granted_tags = ReservationHandler._granted_tags_for_holder_locked(
-                            self,
-                            reservation[1],
-                            int(dev_id),
-                            uid=uid,
-                        )
-                    set_kwargs = {"bypass": bypass}
-                    if blocked_tags:
-                        set_kwargs["blocked_tags"] = blocked_tags
-                    if granted_tags:
-                        set_kwargs["granted_tags"] = granted_tags
-                    set_device(dev_id, *held, **set_kwargs)
+                        current_policy = get_device_policy(dev_id)
+                        if current_policy is None or current_policy != (
+                            bypass,
+                            blocked_tags,
+                            granted_tags,
+                        ):
+                            set_device(
+                                dev_id,
+                                *held,
+                                **_build_set_device_kwargs(bypass, blocked_tags, granted_tags),
+                            )
 
                 reservations_now += 1
 
@@ -2325,6 +2461,12 @@ class ReservationHandler:
         # Clear tokens for remaining *local* devices that are not currently reserved
         for k in devices.keys():
             set_device(str(k).strip(), "", "")
+
+        self._groups_policy_sig = (
+            _usergroups_policy_signature(user_group_handler)
+            if prev_policy_sig is None
+            else cur_policy_sig
+        )
         
 start_transmitter()
 reservation_handler = ReservationHandler()

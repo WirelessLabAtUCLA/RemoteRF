@@ -554,8 +554,30 @@ def _close_schema(schema) -> bool:
         return False
 
 
-def close_local_devices() -> int:
-    """Request inventory cleanup, returning the number completed within 0.5s."""
+_POE_CLOSE_TIMEOUT_SEC = 10.0
+
+
+def _is_poe_pluto_state(state: _DeviceState, schema) -> bool:
+    native = getattr(schema, "device", None)
+    if native is None:
+        return False
+    from remoterf_device_core.drivers.adalm_pluto.poe import PoePluto
+
+    if isinstance(native, PoePluto):
+        return True
+    if str(getattr(state, "dtype", "") or "").strip().lower() == "adalm_pluto":
+        return callable(getattr(native, "power_down", None)) and callable(
+            getattr(native, "release_context", None)
+        )
+    return False
+
+
+def close_local_devices(*, poe_timeout: float | None = None) -> int:
+    """Request inventory cleanup, returning the number completed within the shutdown budget.
+
+    PoE Plutos are always powered down within a bounded grace even when their
+    gate is still owned (without releasing the gate/journal owner).
+    """
     from remoterf_device_core.integrations import IntegrationError
     from remoterf_device_core.native_lifetime import submit_cleanup
     from .dynamic_v2 import session_manager
@@ -567,7 +589,15 @@ def close_local_devices() -> int:
             if state.schema is not None
         ]
     completed = []
+    completed_lock = threading.Lock()
     jobs = []
+    poe_threads = []
+    poe_budget = _POE_CLOSE_TIMEOUT_SEC if poe_timeout is None else max(0.0, float(poe_timeout))
+    poe_deadline = time.monotonic() + poe_budget
+
+    def record(ok: bool) -> None:
+        with completed_lock:
+            completed.append(bool(ok))
 
     def close(gid, state):
         try:
@@ -575,12 +605,46 @@ def close_local_devices() -> int:
                 if session_manager.cleanup_pending(gid):
                     return
                 with hardware_access.gate(gid).maintenance():
-                    completed.append(_close_schema(state.schema))
+                    record(_close_schema(state.schema))
         except IntegrationError:
             pass
 
+    def close_poe(gid, state):
+        gate = hardware_access.gate(gid)
+        while time.monotonic() < poe_deadline:
+            snap = gate.snapshot()
+            if snap["owner"] is not None:
+                break
+            if (
+                not session_manager.cleanup_pending(gid)
+                and not snap["active_native"]
+                and not snap["blocked"]
+            ):
+                break
+            time.sleep(0.01)
+        with state.io_lock:
+            if gate.snapshot()["owner"] is not None:
+                record(_close_schema(state.schema))
+                return
+            try:
+                with gate.maintenance():
+                    record(_close_schema(state.schema))
+            except IntegrationError:
+                if gate.snapshot()["owner"] is not None:
+                    record(_close_schema(state.schema))
+
     for gid, state in states:
         if getattr(state.schema, "device", None) is None:
+            continue
+        if _is_poe_pluto_state(state, state.schema):
+            th = threading.Thread(
+                target=close_poe,
+                args=(gid, state),
+                name=f"hostrf-poe-shutdown-{gid}",
+                daemon=True,
+            )
+            th.start()
+            poe_threads.append(th)
             continue
         try:
             jobs.append(
@@ -596,6 +660,8 @@ def close_local_devices() -> int:
     deadline = time.monotonic() + 0.5
     for job in jobs:
         job.done.wait(max(0.0, deadline - time.monotonic()))
+    for th in poe_threads:
+        th.join(max(0.0, poe_deadline - time.monotonic()))
     return sum(completed)
 
 
@@ -932,6 +998,8 @@ def prepare_reservation(
     with _state_lock:
         previous_st = _devices.get(gid)
         previous_tag = previous_st.reservation_tag if previous_st is not None else ""
+        previous_blocked = previous_st.blocked_tags if previous_st is not None else ()
+        previous_granted = previous_st.granted_tags if previous_st is not None else ()
         set_lockout_bypass(
             gid,
             bypass,
@@ -939,10 +1007,14 @@ def prepare_reservation(
             blocked_tags=blocked_tags,
             granted_tags=granted_tags,
         )
-        tag_changed = bool(previous_tag) and previous_tag != tag
-        if resync and not tag_changed:
-            return None
+        tag_changed = previous_tag != tag
         st = _devices.get(gid)
+        new_blocked = st.blocked_tags if st is not None else ()
+        new_granted = st.granted_tags if st is not None else ()
+        new_epoch = st.epoch if st is not None else None
+        policy_changed = (previous_blocked != new_blocked) or (previous_granted != new_granted)
+        if resync and not tag_changed and not policy_changed:
+            return None
         if not resync and st is not None and st.schema is not None:
             clear = getattr(type(st.schema), "clear_active_frequencies", None)
             if callable(clear):
@@ -950,7 +1022,16 @@ def prepare_reservation(
     sm = getattr(sys.modules.get("remoteRF_host.server.dynamic_v2"), "session_manager", None)
     if sm is not None:
         try:
-            sm.close_gid(gid, wait=False)
+            if resync and not tag_changed:
+                sm.sync_device_policy(
+                    gid,
+                    blocked_tags=new_blocked,
+                    granted_tags=new_granted,
+                    epoch=new_epoch,
+                    reservation_tag=tag,
+                )
+            else:
+                sm.close_gid(gid, wait=False)
         except Exception as exc:
             warn(f"session cleanup on reservation start failed for gid={gid}: {exc}", component="hostrf.device_manager")
     if resync:

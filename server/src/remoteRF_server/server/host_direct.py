@@ -48,7 +48,7 @@ _REFRESH_SECONDS = 45
 _LAB_INFO_MAX_AGE_SECONDS = 15 * 24 * 60 * 60
 _OFFER_COOLDOWN_SECONDS = 60
 _OFFER_TIMEOUT_SECONDS = 8
-_refreshers: dict[tuple[str, int], tuple[object, object, threading.Timer]] = {}
+_refreshers: dict[tuple[str, int], tuple[object, object, threading.Timer, str]] = {}
 _refresh_lock = threading.Lock()
 _offer_inflight: dict[str, int] = {}
 _offer_cooldowns: dict[str, float] = {}
@@ -188,7 +188,7 @@ def _start_refresher(
                 return
             timer = threading.Timer(_REFRESH_SECONDS, refresh)
             timer.daemon = True
-            _refreshers[key] = (marker, session, timer)
+            _refreshers[key] = (marker, session, timer, str(rid))
             timer.start()
 
     def stop() -> None:
@@ -265,8 +265,32 @@ def _start_refresher(
     timer = threading.Timer(_REFRESH_SECONDS, refresh)
     timer.daemon = True
     with _refresh_lock:
-        _refreshers[key] = (marker, session, timer)
+        _refreshers[key] = (marker, session, timer, str(rid))
     timer.start()
+
+
+def revoke_device(host_id: str, gid: int) -> bool:
+    """Cancel any direct-path grant refresher for ``(host_id, gid)`` and revoke
+    its active grant on the host so policy changes take effect immediately."""
+    key = (str(host_id), int(gid))
+    with _refresh_lock:
+        entry = _refreshers.pop(key, None)
+    if entry is None:
+        return False
+    entry[2].cancel()
+    rid = entry[3] if len(entry) > 3 else ""
+    registry = hts.get_tunnel_registry(create=False)
+    if registry is not None and rid:
+        try:
+            registry.send_control(
+                str(host_id),
+                kind="revoke",
+                device_id=str(int(gid)),
+                payload={"rid": str(rid), "at": time.time()},
+            )
+        except Exception as exc:
+            logger.warning("host direct policy revoke unavailable for %s: %s", host_id, exc)
+    return True
 
 
 def _start_offer(host_id: str) -> bool:

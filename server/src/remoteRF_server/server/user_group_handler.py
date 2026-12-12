@@ -216,6 +216,23 @@ class UserGroupHandler:
         self.db.commit()
         self.db.close()
         self.lock = threading.RLock()
+        self._policy_version = 0
+
+    def _bump_policy_version(self) -> None:
+        self._policy_version = int(getattr(self, "_policy_version", 0)) + 1
+
+    def _notify_policy_change(self) -> None:
+        try:
+            from . import reservation as _res
+
+            if getattr(_res, "user_group_handler", None) is not self:
+                return
+            handler = getattr(_res, "reservation_handler", None)
+            reeval = getattr(handler, "reevaluate_active_holders", None)
+            if callable(reeval):
+                reeval()
+        except Exception:
+            logger.warning("Failed re-evaluating active holders after group edit", exc_info=True)
 
     @db_connection
     def create_user_group(
@@ -421,13 +438,15 @@ class UserGroupHandler:
         login here that no other group holds goes with it."""
         members = self._group_members(group_id)
         deleted = self._delete_user_group(group_id=group_id)
-        if deleted and members:
-            try:
-                from .reservation import reservation_handler
+        if deleted:
+            if members:
+                try:
+                    from .reservation import reservation_handler
 
-                reservation_handler.drop_orphans(members)
-            except Exception:  # noqa: BLE001 - the group is gone either way
-                pass
+                    reservation_handler.drop_orphans(members)
+                except Exception:  # noqa: BLE001 - the group is gone either way
+                    pass
+            self._notify_policy_change()
         return deleted
 
     @db_connection
@@ -463,13 +482,47 @@ class UserGroupHandler:
             self.cursor.execute("DELETE FROM EnrollmentCodes WHERE group_id = ?", (group_id,))
             self.cursor.execute("DELETE FROM UsersLookup WHERE group_id = ?", (group_id,))
             self.cursor.execute("DELETE FROM UserGroups WHERE group_id = ?", (group_id,))
+            self._bump_policy_version()
 
             return True
         except Exception:
             return False
 
-    @db_connection
     def edit_user_group(
+        self,
+        *,
+        group_id: int,
+        group_name: str = None,
+        devices_whitelist: list[int] = None,
+        max_reservation_time_sec: int = None,
+        max_reservations: int = None,
+        lifetime_sec: int = None,
+        lan_only: bool = None,
+        max_horizon_sec: int = None,
+        blacklisted_tags: list[str] = None,
+        whitelisted_tags: list[str] = None,
+    ) -> bool:
+        updated = self._edit_user_group(
+            group_id=group_id,
+            group_name=group_name,
+            devices_whitelist=devices_whitelist,
+            max_reservation_time_sec=max_reservation_time_sec,
+            max_reservations=max_reservations,
+            lifetime_sec=lifetime_sec,
+            lan_only=lan_only,
+            max_horizon_sec=max_horizon_sec,
+            blacklisted_tags=blacklisted_tags,
+            whitelisted_tags=whitelisted_tags,
+        )
+        if updated and any(
+            field is not None
+            for field in (whitelisted_tags, blacklisted_tags, lan_only, devices_whitelist)
+        ):
+            self._notify_policy_change()
+        return updated
+
+    @db_connection
+    def _edit_user_group(
         self,
         *,
         group_id: int,
@@ -594,6 +647,7 @@ class UserGroupHandler:
             params.append(group_id)
             sql = f"UPDATE UserGroups SET {', '.join(sets)} WHERE group_id = ?"
             self.cursor.execute(sql, tuple(params))
+            self._bump_policy_version()
             return True
         except Exception:
             return False
@@ -968,17 +1022,24 @@ class UserGroupHandler:
                 "DELETE FROM EnrollmentCodes WHERE code_name = ? AND uses <= 0",
                 (code_name,),
             )
+            if group_id >= 0:
+                self._bump_policy_version()
 
             return True
         except Exception:
             return False
 
-    @db_connection
     def forget_user(self, *, uid: int | None = None) -> None:
         """Drop an account's group memberships, and the principal a proxy
         hangs off; None drops everyone's (a purge)."""
+        self._forget_user(uid=uid)
+        self._notify_policy_change()
+
+    @db_connection
+    def _forget_user(self, *, uid: int | None = None) -> None:
         where, args = ("", ()) if uid is None else (" WHERE {} = ?", (int(uid),))
         self.cursor.execute("DELETE FROM UsersLookup" + where.format("user_id"), args)
+        self._bump_policy_version()
         for table in ("FederatedPrincipals", "GlobalAccountLinks"):
             try:
                 self.cursor.execute(f"DELETE FROM {table}" + where.format("local_account_id"), args)
@@ -1414,8 +1475,14 @@ class UserGroupHandler:
         except Exception:
             return (False, 0, 0, -1)
         
-    @db_connection
     def check_expiration_and_cleanup(self) -> dict:
+        result = self._check_expiration_and_cleanup()
+        if result.get("expired_groups_deleted", 0) > 0:
+            self._notify_policy_change()
+        return result
+
+    @db_connection
+    def _check_expiration_and_cleanup(self) -> dict:
         def _parse_dt(v):
             if v is None:
                 return None
@@ -1516,6 +1583,8 @@ class UserGroupHandler:
                         groups_deleted += 1
                 except Exception:
                     continue
+            if groups_deleted > 0:
+                self._bump_policy_version()
 
             return {
                 "expired_groups_deleted": groups_deleted,

@@ -467,6 +467,8 @@ class HostTunnelAgent:
         self._relay_supervisor = None
         self._relay_public_key = ""
         self._relay_command_runner = relay_command_runner
+        self._rpc_threads_lock = threading.Lock()
+        self._rpc_threads: set[threading.Thread] = set()
 
     def stop(self) -> None:
         info("Stop requested.")
@@ -474,10 +476,34 @@ class HostTunnelAgent:
         relay = getattr(self, "_relay_supervisor", None)
         if relay is not None:
             relay.stop()
+        direct = getattr(self, "_direct_host", None)
+        if direct is not None:
+            try:
+                direct.close_all()
+            except Exception:
+                exception("Direct path shutdown failed.", component="hostrf.tunnel_agent")
         try:
             self._out_q.put_nowait(None)
         except Exception:
             exception("Failed to enqueue stop sentinel.", component="hostrf.tunnel_agent")
+
+    def drain(self, *, grace_sec: float = 1.0) -> None:
+        """Wait up to ``grace_sec`` for in-flight tunneled RPC threads to finish."""
+        lock = getattr(self, "_rpc_threads_lock", None)
+        threads = getattr(self, "_rpc_threads", None)
+        if lock is None or threads is None:
+            return
+        deadline = time.monotonic() + max(0.0, float(grace_sec))
+        current = threading.current_thread()
+        while True:
+            with lock:
+                pending = [t for t in threads if t.is_alive() and t is not current]
+            if not pending:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return
+            pending[0].join(timeout=min(0.05, remaining))
 
     def _enqueue(self, frame: host_pb2.HostFrame, *, timeout: float = 2.0) -> bool:
         try:
@@ -1408,12 +1434,28 @@ class HostTunnelAgent:
                                 epoch = (get_local_device_context(gid) or {}).get("epoch")
                             except ValueError:
                                 epoch = None
-                            threading.Thread(
-                                target=self._handle_rpc_request,
-                                args=(frame.rpc_request, epoch),
+
+                            def _run_rpc(rpc_req=frame.rpc_request, req_epoch=epoch) -> None:
+                                try:
+                                    self._handle_rpc_request(rpc_req, req_epoch)
+                                finally:
+                                    lock = getattr(self, "_rpc_threads_lock", None)
+                                    threads = getattr(self, "_rpc_threads", None)
+                                    if lock is not None and threads is not None:
+                                        with lock:
+                                            threads.discard(threading.current_thread())
+
+                            rpc_thread = threading.Thread(
+                                target=_run_rpc,
                                 daemon=True,
                                 name=f"rpc_{frame.rpc_request.req_id}",
-                            ).start()
+                            )
+                            lock = getattr(self, "_rpc_threads_lock", None)
+                            threads = getattr(self, "_rpc_threads", None)
+                            if lock is not None and threads is not None:
+                                with lock:
+                                    threads.add(rpc_thread)
+                            rpc_thread.start()
                         elif which == "meta_request":
                             threading.Thread(
                                 target=self._handle_meta_request,
@@ -1562,6 +1604,53 @@ class _TerminationRequested(BaseException):
     """Unwind host agent startup/run on SIGTERM without being swallowed."""
 
 
+def _shutdown_host(
+    agent: HostTunnelAgent | None,
+    *,
+    grace_sec: float = 1.0,
+    session_manager=None,
+    device_manager=None,
+) -> None:
+    """Synchronously fence admission, drain in-flight RPCs within a bounded
+    grace, close application integrations, and close inventory devices before
+    the host process exits."""
+    def _cleanup(name: str, action) -> None:
+        try:
+            action()
+        except BaseException:
+            exception(f"Shutdown cleanup failed: {name}", component="hostrf.tunnel_agent")
+
+    if session_manager is None:
+        try:
+            from .dynamic_v2 import session_manager as session_manager
+        except Exception:
+            session_manager = None
+    if device_manager is None:
+        device_manager = _device_manager
+
+    # Fence admission first, matching ServerRuntime.stop(): in-flight native
+    # calls retain their resources until the bounded grace expires.
+    if session_manager is not None:
+        _cleanup("native sessions", lambda: session_manager.close_all(stop_admission=True))
+    if agent is not None:
+        _cleanup("agent", agent.stop)
+        drain = getattr(agent, "drain", None)
+        if callable(drain):
+            _cleanup("in-flight rpcs", lambda: drain(grace_sec=grace_sec))
+    try:
+        from .dynamic_v2_bridge import _SAMPLE_BRIDGE
+    except Exception:
+        _SAMPLE_BRIDGE = None
+    if _SAMPLE_BRIDGE is not None:
+        _cleanup("sample bridge", _SAMPLE_BRIDGE.close_all)
+    # Run application runtime close synchronously BEFORE device close and
+    # process exit so bounded PoE safe-park completes before exiting.
+    if session_manager is not None:
+        _cleanup("application runtime", session_manager.integrations.close)
+    if device_manager is not None:
+        _cleanup("inventory devices", device_manager.close_local_devices)
+
+
 # -------------------------
 # Main
 # -------------------------
@@ -1622,15 +1711,16 @@ def main() -> None:
     )
 
     previous_sigterm = None
+    terminating = False
+    stopping = False
     if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGTERM"):
-        terminating = False
-
         def _handle_sigterm(signum, frame):
             nonlocal terminating
             if terminating:
                 return
             terminating = True
-            raise _TerminationRequested()
+            if not stopping:
+                raise _TerminationRequested()
 
         previous_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
 
@@ -1646,25 +1736,12 @@ def main() -> None:
         exception("Fatal error in main().", component="hostrf.tunnel_agent")
         raise
     finally:
-        def _cleanup(name: str, action) -> None:
-            try:
-                action()
-            except BaseException:
-                exception(f"Shutdown cleanup failed: {name}", component="hostrf.tunnel_agent")
-
-        _cleanup("agent", agent.stop)
+        stopping = True
         try:
-            from .dynamic_v2 import session_manager as _v2_session_manager
-        except Exception:
-            _v2_session_manager = None
-        if _v2_session_manager is not None:
-            _cleanup("native sessions", lambda: _v2_session_manager.close_all(stop_admission=True))
-        if _device_manager is not None:
-            _cleanup("inventory devices", _device_manager.close_local_devices)
-        if _v2_session_manager is not None:
-            _cleanup("application runtime", _v2_session_manager.integrations.close)
-        if previous_sigterm is not None:
-            signal.signal(signal.SIGTERM, previous_sigterm)
+            _shutdown_host(agent)
+        finally:
+            if previous_sigterm is not None:
+                signal.signal(signal.SIGTERM, previous_sigterm)
 
 
 if __name__ == "__main__":

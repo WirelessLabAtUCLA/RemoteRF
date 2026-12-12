@@ -26,6 +26,7 @@ import os
 import re
 import secrets
 import shutil
+import sys
 import hashlib
 import time
 import yaml
@@ -1176,7 +1177,12 @@ def _set_device(
             return
 
     notify_end = False
+    holder_changed = False
+    policy_changed = False
     host_start = None
+    host_policy_dev = None
+    origin = ""
+    dtype = ""
     clean_tags = _clean_blocked_tags(blocked_tags)
     if granted_tags is None:
         clean_granted = (GRANT_ALL_TAG,) if bypass else ()
@@ -1187,32 +1193,50 @@ def _set_device(
         if not st:
             return
         previous = (st.salt, st.hsh)
+        prev_bypass = bool(st.lockout_bypass)
+        prev_blocked = st.blocked_tags
+        prev_granted = st.granted_tags
+        origin = st.origin
+        dtype = st.dtype
         st.salt = str(salt or "")
         st.hsh = str(hash or "")
         held = (st.salt, st.hsh)
         st.lockout_bypass = bool(bypass and all(held))
         st.blocked_tags = clean_tags if all(held) else ()
         st.granted_tags = clean_granted if all(held) else ()
+        holder_changed = previous != held
         if st.origin == "local" and hasattr(st.dev, "__dict__"):
-            if previous != held or not st.lockout_bypass:
+            if holder_changed or not st.lockout_bypass:
                 st.dev.lockout_bypass = False
         prepare = (
-            all(held) and previous != held and st.origin == "local"
+            all(held) and holder_changed and st.origin == "local"
             and callable(getattr(st.dev, "prepare_for_holder", None))
         )
-        if all(held) and previous != held and st.origin == "host" and isinstance(st.dev, VirtualDevice):
+        if all(held) and holder_changed and st.origin == "host" and isinstance(st.dev, VirtualDevice):
             host_start = st.dev
-        if previous != held and st.origin == "local" and st.dev is not None:
+        if holder_changed and st.origin == "local" and st.dev is not None:
             clear = getattr(type(st.dev), "clear_active_frequencies", None)
             if callable(clear):
                 clear(st.dev)
         # The holder changed: the reservation ended, or a back-to-back one
         # replaced it without the device ever being free.
-        notify_end = any(previous) and previous != held
+        notify_end = any(previous) and holder_changed
         if notify_end:
             st.reset_pending = True
             for token in [t for t, bound in _bridge_tokens.items() if bound[0] == int(device_id)]:
                 del _bridge_tokens[token]
+        policy_changed = (
+            all(held)
+            and not holder_changed
+            and (
+                st.lockout_bypass != prev_bypass
+                or st.blocked_tags != prev_blocked
+                or st.granted_tags != prev_granted
+            )
+        )
+        if policy_changed and st.origin == "host" and isinstance(st.dev, VirtualDevice):
+            host_policy_dev = st.dev
+        host_bypass = st.lockout_bypass
         host_blocked_tags = st.blocked_tags
         host_granted_tags = st.granted_tags
 
@@ -1225,6 +1249,63 @@ def _set_device(
         # Now, not at the next call: a transmitter left running must stop
         # even when nobody reserves the device next.
         threading.Thread(target=_reset_if_pending, args=(int(device_id),), daemon=True).start()
+    elif holder_changed:
+        # A reservation started on a previously free device: close any open v2
+        # session (e.g. a master-token sidecar) so the radio is parked before
+        # the new holder gets it.
+        if origin == "local":
+            sm = getattr(sys.modules.get("remoteRF_server.server.dynamic_v2"), "session_manager", None)
+            if sm is not None:
+                try:
+                    sm.close_gid(int(device_id), wait=False)
+                except Exception as exc:
+                    print(f"Warning: session cleanup on reservation start failed for {device_id}: {exc}")
+        elif origin == "host":
+            hsp = getattr(sys.modules.get("remoteRF_server.server.host_dynamic_v2"), "host_session_proxy", None)
+            if hsp is not None:
+                try:
+                    hsp.close_gid_async(int(device_id))
+                except Exception as exc:
+                    print(f"Warning: host session cleanup on reservation start failed for {device_id}: {exc}")
+    elif policy_changed:
+        if origin == "local":
+            sm = getattr(sys.modules.get("remoteRF_server.server.dynamic_v2"), "session_manager", None)
+            if sm is not None:
+                try:
+                    sm.sync_device_policy(
+                        int(device_id),
+                        blocked_tags=host_blocked_tags,
+                        granted_tags=host_granted_tags,
+                    )
+                except Exception as exc:
+                    print(f"Warning: session policy sync failed for {device_id}: {exc}")
+        elif host_policy_dev is not None:
+            hsp = getattr(sys.modules.get("remoteRF_server.server.host_dynamic_v2"), "host_session_proxy", None)
+            if hsp is not None:
+                try:
+                    hsp.sync_device_policy(
+                        int(device_id),
+                        blocked_tags=host_blocked_tags,
+                        granted_tags=host_granted_tags,
+                        dtype=dtype,
+                    )
+                except Exception as exc:
+                    print(f"Warning: host session policy sync failed for {device_id}: {exc}")
+            hd = sys.modules.get("remoteRF_server.server.host_direct")
+            revoke_device = getattr(hd, "revoke_device", None)
+            if callable(revoke_device):
+                try:
+                    revoke_device(host_policy_dev.host_id, int(device_id))
+                except Exception as exc:
+                    print(f"Warning: host direct grant revoke failed for {device_id}: {exc}")
+            _start_host_reservation(
+                host_policy_dev,
+                bypass=bool(host_bypass),
+                blocked_tags=host_blocked_tags,
+                granted_tags=host_granted_tags,
+                tag=reservation_tag(*held),
+                resync=True,
+            )
     if host_start is not None:
         _start_host_reservation(
             host_start,
@@ -1457,6 +1538,21 @@ def get_device_granted_tags(
                 raise ReservationChangedError()
             return st.granted_tags
         return st.granted_tags if st is not None else ()
+
+
+def get_device_policy(
+    device_id: int | str,
+) -> Tuple[bool, Tuple[str, ...], Tuple[str, ...]] | None:
+    """Return ``(lockout_bypass, blocked_tags, granted_tags)`` for ``device_id``, or None."""
+    try:
+        did = int(device_id)
+    except (TypeError, ValueError):
+        return None
+    with _state_lock:
+        st = _devices.get(did)
+        if st is None:
+            return None
+        return (bool(st.lockout_bypass), st.blocked_tags, st.granted_tags)
 
 
 def is_master_token(api_token: str) -> bool:
@@ -2198,14 +2294,35 @@ def _close_schema(schema) -> bool:
         return False
 
 
-def close_local_devices() -> int:
-    """Request inventory cleanup, returning the number completed within 0.5s.
+_POE_CLOSE_TIMEOUT_SEC = 10.0
 
-    A stuck driver must not prevent attempts for other devices or close an
-    inventory handle while a native call/application still owns the hardware.
+
+def _is_poe_pluto_state(state: _DeviceState, schema) -> bool:
+    native = getattr(schema, "device", None)
+    if native is None:
+        return False
+    from remoterf_device_core.drivers.adalm_pluto.poe import PoePluto
+
+    if isinstance(native, PoePluto):
+        return True
+    if str(getattr(state, "dtype", "") or "").strip().lower() == "adalm_pluto":
+        return callable(getattr(native, "power_down", None)) and callable(
+            getattr(native, "release_context", None)
+        )
+    return False
+
+
+def close_local_devices(*, poe_timeout: float | None = None) -> int:
+    """Request inventory cleanup, returning the number completed within the shutdown budget.
+
+    A stuck driver must not prevent attempts for other devices or close a
+    non-PoE inventory handle while a native call/application still owns the
+    hardware. PoE Plutos are always powered down within a bounded grace even
+    when their gate is still owned (without releasing the gate/journal owner).
     """
     from remoterf_device_core.native_lifetime import submit_cleanup
     from remoterf_device_core.integrations import IntegrationError
+    from .dynamic_v2 import session_manager
     with _state_lock:
         states = [
             (gid, state)
@@ -2213,7 +2330,16 @@ def close_local_devices() -> int:
             if state.origin == "local" and state.dev is not None
         ]
     completed = []
+    completed_lock = threading.Lock()
     jobs = []
+    poe_threads = []
+    poe_budget = _POE_CLOSE_TIMEOUT_SEC if poe_timeout is None else max(0.0, float(poe_timeout))
+    poe_deadline = time.monotonic() + poe_budget
+
+    def record(ok: bool) -> None:
+        with completed_lock:
+            completed.append(bool(ok))
+
     def close(gid, state):
         try:
             with state.io_lock:
@@ -2221,14 +2347,53 @@ def close_local_devices() -> int:
                     _after_native_cleanup(gid, "shutdown", lambda: close(gid, state))
                     return
                 with hardware_access.gate(gid).maintenance():
-                    completed.append(_close_schema(state.dev))
+                    record(_close_schema(state.dev))
         except IntegrationError:
             # Admission changed between readiness and execution. Retain
             # this schema and retry only after the new owner has drained.
             _after_native_cleanup(gid, "shutdown", lambda: close(gid, state))
 
+    def close_poe(gid, state):
+        gate = hardware_access.gate(gid)
+        # If no application owns the gate, wait briefly for in-flight native
+        # work or session disposal; if the gate is owned, cut PoE immediately
+        # without releasing the gate/journal owner.
+        while time.monotonic() < poe_deadline:
+            snap = gate.snapshot()
+            if snap["owner"] is not None:
+                break
+            if (
+                not session_manager.cleanup_pending(gid)
+                and not snap["active_native"]
+                and not snap["blocked"]
+            ):
+                break
+            time.sleep(0.01)
+        with state.io_lock:
+            if gate.snapshot()["owner"] is not None:
+                record(_close_schema(state.dev))
+                return
+            try:
+                with gate.maintenance():
+                    record(_close_schema(state.dev))
+            except IntegrationError:
+                if gate.snapshot()["owner"] is not None:
+                    record(_close_schema(state.dev))
+                else:
+                    _after_native_cleanup(gid, "shutdown", lambda: close(gid, state))
+
     for gid, state in states:
         if getattr(state.dev, "device", None) is None:
+            continue
+        if _is_poe_pluto_state(state, state.dev):
+            th = threading.Thread(
+                target=close_poe,
+                args=(gid, state),
+                name=f"remoterf-poe-shutdown-{gid}",
+                daemon=True,
+            )
+            th.start()
+            poe_threads.append(th)
             continue
         def schedule(gid=gid, state=state):
             return submit_cleanup(lambda: not _native_cleanup_pending(gid)
@@ -2241,6 +2406,8 @@ def close_local_devices() -> int:
     deadline = time.monotonic() + 0.5
     for job in jobs:
         job.done.wait(max(0.0, deadline - time.monotonic()))
+    for th in poe_threads:
+        th.join(max(0.0, poe_deadline - time.monotonic()))
     return sum(completed)
 
 def set_pluto(ip: str = "192.168.2.1"):

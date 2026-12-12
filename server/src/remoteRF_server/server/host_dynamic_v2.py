@@ -189,6 +189,7 @@ class HostSessionRoute:
     schema_v2: dict | None = None
     root_handle: str = ""
     handles: dict[str, str] = field(default_factory=dict)
+    closed: bool = False
 
 
 class HostDynamicV2Proxy:
@@ -225,10 +226,10 @@ class HostDynamicV2Proxy:
         with self._lock:
             return str(session_id) in self._sessions
 
-    def _route(self, session_id: str) -> HostSessionRoute:
+    def _route(self, session_id: str, *, allow_closed: bool = False) -> HostSessionRoute:
         with self._lock:
             route = self._sessions.get(str(session_id))
-        if route is None:
+        if route is None or (route.closed and not allow_closed):
             raise RemoteRFSessionExpiredError("unknown or closed Dynamic v2 host session")
         return route
 
@@ -512,7 +513,7 @@ class HostDynamicV2Proxy:
                 route.handles.pop(request.handle, None)
 
     def close_session(self, request):
-        route = self._route(request.session_id)
+        route = self._route(request.session_id, allow_closed=True)
         try:
             return self._forward(
                 route,
@@ -570,6 +571,60 @@ class HostDynamicV2Proxy:
             except Exception:
                 with self._lock:
                     self._sessions.pop(session_id, None)
+
+    def close_gid_async(self, gid: int) -> list[str]:
+        with self._lock:
+            session_ids = []
+            for session_id, route in self._sessions.items():
+                if route.gid == int(gid):
+                    route.closed = True
+                    session_ids.append(session_id)
+        if session_ids:
+            threading.Thread(
+                target=self.close_gid, args=(int(gid), session_ids), daemon=True
+            ).start()
+        return session_ids
+
+    def sync_device_policy(
+        self,
+        gid: int,
+        *,
+        blocked_tags: tuple[str, ...] = (),
+        granted_tags: tuple[str, ...] = (),
+        dtype: str = "",
+    ) -> list[str]:
+        """Update non-master host proxy routes and close Pluto v2 sessions that
+        no longer carry the sidecar grant."""
+        gid = int(gid)
+        clean_blocked = tuple(blocked_tags or ())
+        clean_granted = tuple(granted_tags or ())
+        is_pluto_dtype = str(dtype or "").strip().lower() == "adalm_pluto"
+        to_close: list[str] = []
+        with self._lock:
+            for session_id, route in list(self._sessions.items()):
+                if route.gid != gid or route.is_master:
+                    continue
+                route.blocked_tags = clean_blocked
+                route.granted_tags = clean_granted
+                schema_v2 = route.schema_v2
+                is_pluto = is_pluto_dtype or (
+                    isinstance(schema_v2, dict) and schema_v2.get("device_type") == "adalm_pluto"
+                )
+                if is_pluto:
+                    root_type = _root_type_id(schema_v2)
+                    tags = (
+                        get_method_tags(schema_v2, root_type, "integration_start")
+                        if isinstance(schema_v2, dict)
+                        else ()
+                    ) or ("TX", "+SIDECAR")
+                    if find_blocked_tag(tags, clean_blocked, clean_granted) is not None:
+                        route.closed = True
+                        to_close.append(session_id)
+        if to_close:
+            threading.Thread(
+                target=self.close_gid, args=(gid, to_close), daemon=True
+            ).start()
+        return to_close
 
     def close_all(self) -> int:
         with self._lock:
