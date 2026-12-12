@@ -180,13 +180,17 @@ def test_context_contract_version_selector_and_frozen_device_limits(tmp_path):
         pluto_ctx.device_limits["tx_enabled"] = False
 
 
-def test_pluto_schema_v2_declares_integration_methods_with_tx_tags_only_on_pluto():
+def test_pluto_schema_v2_declares_integration_methods_with_tx_and_sidecar_tags():
+    from remoterf_device_core import manifest
     from remoterf_device_core.manifest import stub_missing_libraries
 
     stub_missing_libraries()
     from remoterf_device_core.drivers.adalm_pluto.pluto_mimo_schema import PlutoMIMOSchema
     from remoterf_device_core.drivers.adalm_pluto.pluto_schema import PlutoSchema
     from remoterf_device_core.drivers.pluto_phaser.pluto_phaser_schema import PlutoPhaserSchema
+    from remoterf_device_core.drivers.usrp.usrp_schema import UsrpSchema
+    from remoterf_device_core.drivers.usrp_phaser.usrp_phaser_schema import UsrpPhaserSchema
+    from remoterf_device_core.idl.tags import find_blocked_tag
 
     pluto = PlutoSchema()
     assert pluto.driver_version == "0.0.6"
@@ -195,11 +199,33 @@ def test_pluto_schema_v2_declares_integration_methods_with_tx_tags_only_on_pluto
     assert schema_v2["client_class"] == "Pluto"
     methods = {(m["owner"], m["name"]): m for m in schema_v2["methods"]}
     assert set(methods) == {("adi.Pluto", name) for name in INTEGRATION_METHODS}
-    assert get_method_tags(schema_v2, "adi.Pluto", "integration_start") == ("TX",)
-    assert get_method_tags(schema_v2, "adi.Pluto", "integration_call") == ("TX",)
-    for non_tx in ("integration_list", "integration_describe", "integration_status",
-                   "integration_stop", "integration_fetch"):
-        assert get_method_tags(schema_v2, "adi.Pluto", non_tx) == ()
+    assert get_method_tags(schema_v2, "adi.Pluto", "integration_start") == ("TX", "+SIDECAR")
+    assert get_method_tags(schema_v2, "adi.Pluto", "integration_call") == ("TX", "+SIDECAR")
+    for sidecar_only in ("integration_list", "integration_describe", "integration_status", "integration_fetch"):
+        assert get_method_tags(schema_v2, "adi.Pluto", sidecar_only) == ("+SIDECAR",), sidecar_only
+    assert get_method_tags(schema_v2, "adi.Pluto", "integration_stop") == ()
+
+    for name in INTEGRATION_METHODS:
+        tags = get_method_tags(schema_v2, "adi.Pluto", name)
+        if name == "integration_stop":
+            assert find_blocked_tag(tags, ("+SIDECAR",)) is None
+            assert find_blocked_tag(tags, ("+sidecar",)) is None
+        else:
+            assert find_blocked_tag(tags, ("+SIDECAR",)) == "+SIDECAR", name
+            assert find_blocked_tag(tags, ("+sidecar",)) == "+SIDECAR", name
+
+    # USRP and USRP Phaser manifests and integration tags stay unchanged (no +SIDECAR).
+    pinned = {row["device_type"]: row for row in manifest.load()}
+    for dtype, cls in (("usrp", UsrpSchema), ("usrp_phaser", UsrpPhaserSchema)):
+        drv = cls()
+        drv_v2 = drv.get_idl_v2()
+        assert drv.get_idl_hash() == pinned[dtype]["v1"]
+        assert drv_v2["schema_hash"] == pinned[dtype]["v2"]
+        assert get_method_tags(drv_v2, "uhd.usrp.MultiUSRP", "integration_start") == ("TX",)
+        assert get_method_tags(drv_v2, "uhd.usrp.MultiUSRP", "integration_call") == ("TX",)
+        for non_tx in ("integration_list", "integration_describe", "integration_status",
+                       "integration_stop", "integration_fetch"):
+            assert get_method_tags(drv_v2, "uhd.usrp.MultiUSRP", non_tx) == (), (dtype, non_tx)
 
     for sub in (PlutoMIMOSchema(), PlutoPhaserSchema()):
         assert getattr(sub, "get_idl_v2", None) is None

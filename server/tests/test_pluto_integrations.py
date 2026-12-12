@@ -381,6 +381,122 @@ def test_pluto_invoke_gating_controller_context_and_tx_tags(tmp_path, monkeypatc
         controller.close()
 
 
+def test_pluto_sidecar_blocked_tag_refuses_all_except_stop(tmp_path, monkeypatch):
+    rig = _make_pluto_rig(tmp_path, monkeypatch)
+    definition = Manifest.from_dict(dict(
+        id="org.example.pluto_app",
+        version="1.0.0",
+        contract_version="0.1",
+        factory="test_pluto_adapter:create",
+        device_types=["adalm_pluto"],
+        profiles=["rx"],
+        actions=["stats"],
+    ))
+    registry = Registry([definition], enabled={"101": [definition.integration_id]})
+    config = Configuration(
+        registry=registry,
+        enabled=True,
+        devices={101: {"device_type": "adalm_pluto", "serial": SERIAL, "physical_id": f"adalm_pluto:serial:{SERIAL}"}},
+    )
+    records = {101: {"TYPE": "adalm_pluto", "INIT": rig.init}}
+    supervisor = Supervisor()
+    controller = control.Controller(
+        config,
+        state_dir=tmp_path,
+        journal=rig.journal,
+        supervisor=supervisor,
+        device_contexts=config.device_contexts(records),
+    )
+    rig.manager.integrations = controller
+    adapter = Mock()
+    adapter.validate.side_effect = lambda p, c: c
+    adapter.status.return_value = {"ready": True}
+    adapter.call.return_value = {"ok": True}
+    monkeypatch.setattr(registry, "create", lambda iid, ctx: adapter)
+
+    try:
+        listing = rig.manager.invoke(
+            rig.session.session_id, rig.session.root_handle, "integration_list", {"request": {}},
+        )[0]
+        started = rig.manager.invoke(
+            rig.session.session_id,
+            rig.session.root_handle,
+            "integration_start",
+            {"request": {
+                "integration_id": definition.integration_id,
+                "profile": "rx",
+                "configuration": {},
+                "request_key": "run-1",
+                "generation": listing["generation"],
+            }},
+        )[0]
+        op_id = started["operation_id"]
+        until(lambda: rig.manager.invoke(
+            rig.session.session_id, rig.session.root_handle, "integration_status",
+            {"request": {"operation_id": op_id}},
+        )[0]["state"] == "RUNNING")
+
+        blocked_calls = (
+            ("integration_list", {}),
+            ("integration_describe", {"integration_id": definition.integration_id}),
+            ("integration_start", {
+                "integration_id": definition.integration_id,
+                "profile": "rx",
+                "configuration": {},
+                "request_key": "blocked-start",
+                "generation": listing["generation"],
+            }),
+            ("integration_status", {"operation_id": op_id}),
+            ("integration_call", {
+                "operation_id": op_id,
+                "action": "stats",
+                "parameters": {},
+                "request_key": "blocked-call",
+            }),
+            ("integration_fetch", {
+                "operation_id": op_id,
+                "artifact": "sample.bin",
+                "offset": 0,
+            }),
+        )
+
+        for blocked_tag in ("+SIDECAR", "+sidecar"):
+            rig.session.blocked_tags = (blocked_tag,)
+            for method_name, req in blocked_calls:
+                with pytest.raises(v2.RemoteRFPolicyError) as caught:
+                    rig.manager.invoke(
+                        rig.session.session_id,
+                        rig.session.root_handle,
+                        method_name,
+                        {"request": req},
+                    )
+                assert str(caught.value) == (
+                    f"{method_name} is blocked for your user groups on this device (tag +SIDECAR)"
+                )
+        adapter.call.assert_not_called()
+
+        # integration_stop remains callable even when +SIDECAR (and TX) are blocked.
+        rig.session.blocked_tags = ("TX", "+SIDECAR")
+        stopped = rig.manager.invoke(
+            rig.session.session_id,
+            rig.session.root_handle,
+            "integration_stop",
+            {"request": {"operation_id": op_id}},
+        )[0]
+        assert stopped["operation_id"] == op_id
+
+        rig.session.blocked_tags = ()
+        until(lambda: rig.manager.invoke(
+            rig.session.session_id, rig.session.root_handle, "integration_status",
+            {"request": {"operation_id": op_id}},
+        )[0]["released"])
+    finally:
+        controller.shutdown()
+        rig.manager.close_all()
+        until(lambda: not rig.manager._closing_sessions)
+        controller.close()
+
+
 @pytest.mark.parametrize("dtype,init", [
     ("adalm_pluto", {"serial": SERIAL}),  # USB (non-PoE) Pluto
     ("adalm_pluto_mimo", {"serial": SERIAL, "poe": True, "ip": IP}),

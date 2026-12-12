@@ -61,6 +61,7 @@ TX_INTEGRATION_METHODS = frozenset({
     "integration_start",
     "integration_call",
 })
+SIDECAR_TAG = "+SIDECAR"
 _PLUTO_V2_ERRORS = (
     "RemoteRFError",
     "RemoteRFPolicyError",
@@ -86,12 +87,17 @@ def build_pluto_schema_v2(driver_version: str = "0.0.6") -> dict:
     methods = []
     coverage = {}
     for name in INTEGRATION_METHODS:
+        tags = []
+        if name in TX_INTEGRATION_METHODS:
+            tags.append("TX")
+        if name != "integration_stop":
+            tags.append(SIDECAR_TAG)
         methods.append(method(
             name,
             "adi.Pluto",
             [overload(INTEGRATION_OVERLOAD, [parameter("request", "dict")], returns="dict")],
             doc="Generic application integration control. Requires operator qualification and enablement; accepts bounded plain JSON.",
-            tag="TX" if name in TX_INTEGRATION_METHODS else None,
+            tag=tuple(tags) or None,
         ))
         coverage[f"adi.Pluto.{name}"] = "implemented_with_documented_remote_difference"
 

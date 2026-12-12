@@ -100,3 +100,45 @@ def test_host_pluto_root_refuses_integrations_with_unsupported_host(monkeypatch,
         assert json.loads(response.error.details_json)['integration_code'] == 'unsupported_host'
     finally:
         manager.close_all()
+
+
+@pytest.mark.parametrize('route', ['local', 'bridge'])
+@pytest.mark.parametrize('method', INTEGRATION_METHODS)
+def test_host_pluto_root_enforces_sidecar_blocked_tag_except_stop(monkeypatch, route, method):
+    from remoterf_device_core.manifest import stub_missing_libraries
+
+    stub_missing_libraries()
+    from remoterf_device_core.drivers.adalm_pluto.pluto_schema import build_pluto_schema_v2
+
+    manager = v2.SessionManager()
+    schema_v2 = build_pluto_schema_v2()
+    live = Mock()
+    live.device = Mock()
+    live.build_session_metadata_v2.return_value = {'device_type': 'adalm_pluto', 'driver_version': '0.0.6'}
+    live.close_native_device.side_effect = lambda: None
+    inv = Mock()
+    inv.device = None
+    inv._freq_limits = None
+    inv.get_idl_v2.return_value = schema_v2
+    inv.create_session_schema.return_value = live
+    context = {'schema': inv, 'dtype': 'adalm_pluto', 'blocked_tags': ('+SIDECAR',)}
+    monkeypatch.setattr(v2, 'resolve_gid_for_token', lambda token: 101)
+    monkeypatch.setattr(v2, 'token_matches_device', lambda *args: True)
+    monkeypatch.setattr(v2, 'get_local_device_context', lambda gid: context)
+    monkeypatch.setattr(v2, 'session_manager', manager)
+    monkeypatch.setattr(bridge, 'session_manager', manager)
+
+    session = manager.open('pluto-host-token')
+    try:
+        assert session.handles[session.root_handle].type_id == 'adi.Pluto'
+        response = send(request_for(session, method), route=route, gid=session.gid)
+        if method == 'integration_stop':
+            assert response.error.code == 'RemoteRFProtocolError'
+            assert json.loads(response.error.details_json)['integration_code'] == 'unsupported_host'
+        else:
+            assert response.error.code == 'RemoteRFPolicyError'
+            assert response.error.message == (
+                f'{method} is blocked for your user groups on this device (tag +SIDECAR)'
+            )
+    finally:
+        manager.close_all()

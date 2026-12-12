@@ -554,6 +554,15 @@ must be approved on Global before any rollout using them. `adalm_pluto_mimo`,
 unchanged. The USRP hashes above supersede `0.0.8`/`0.1.1`
 (`7276bf3a…`/`61ba38ea…` v2).
 
+Pluto sidecars are opt-in via the `+SIDECAR` function tag on every `adi.Pluto`
+integration method except `integration_stop` (`integration_start` and
+`integration_call` also retain `TX`). By default, only the built-in `admin`
+group (or the lab master token) can invoke Pluto sidecars; a group granting the
+device can opt in with `--whitelist-tags SIDECAR`, and `integration_stop`
+remains untagged so an active sidecar can always be stopped. Because v2 policy
+tags are server/host-only metadata excluded from `schema_digest`, adding
+`+SIDECAR` leaves the `adalm_pluto` `0.0.6` v1 and v2 hashes above unchanged.
+
 Review regenerated `schemas.json`, client snapshot/stub and schema hashes
 against the exact release build. Obtain required Global hash approvals **before
 any rollout using these new stock hashes**, including a dev canary. Keep the raw
