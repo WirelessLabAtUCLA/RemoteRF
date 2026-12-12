@@ -6,7 +6,25 @@ pipe and cannot leave an unrecorded application starting outside the cgroup.
 """
 import json
 import os
+import signal
 import sys
+
+_PR_SET_PDEATHSIG = 1
+
+
+def _set_pdeathsig(sig=signal.SIGTERM):
+    """Ensure the worker receives SIGTERM if its parent dies (Linux only)."""
+    if sys.platform != "linux":
+        return
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    prctl = libc.prctl
+    prctl.argtypes = (ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong)
+    prctl.restype = ctypes.c_int
+    if prctl(_PR_SET_PDEATHSIG, sig, 0, 0, 0) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
 
 
 def main():
@@ -20,6 +38,7 @@ def main():
         finally:
             os.close(fd)
         os.close(group_fd)
+        _set_pdeathsig(signal.SIGTERM)
         os.write(ready_fd, b"R")
         os.close(ready_fd)
         allowed = os.read(grant_fd, 1)

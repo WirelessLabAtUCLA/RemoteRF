@@ -4,22 +4,141 @@ No method in this module is a reservation/authorization bypass. Dynamic v2
 validates the live session and root first. Configuration is operator-owned,
 operator enablement is the activation gate, and recovery is local-only.
 """
+from collections.abc import Mapping
 from dataclasses import replace
 from functools import partial
+import json
 import logging
+import math
+import os
 from pathlib import Path
+import re
+import shutil
+import stat
 from threading import RLock
 import time
 
 from remoterf_device_core.integrations import CONTRACT_VERSION, IntegrationError, object_data
 from remoterf_device_core.integrations.payload import MAX_REQUEST_BYTES
 from remoterf_device_core.integrations.artifacts import ARTIFACTS, MAX_FETCH_BYTES
-from remoterf_device_core.integrations.deployment import Configuration, inventory_pluto, scope_id, read_object
+from remoterf_device_core.integrations.deployment import (
+    Configuration,
+    _record_ipv4s,
+    _valid_ipv4,
+    lenient_pluto_poe,
+    read_object,
+    scope_id,
+)
 from remoterf_device_core.integrations.ownership import Journal
 from remoterf_device_core.integrations.runtime import Runtime
+from remoterf_device_core.integrations.supervision import _open_dir
 from remoterf_device_core.native_lifetime import submit_cleanup
 
 _log = logging.getLogger(__name__)
+
+_PLUTO_FASTSLOT_FACTORY = 'remoterf_device_core.adapters.pluto_fastslot:create_adapter'
+_KNOWN_WORK_TOP_FILES = frozenset({'worker.json', 'ready.json', 'stop'})
+_KNOWN_WORK_TOP_TMP = re.compile(r'\.(?:worker\.json|ready\.json|stop)\.[0-9]+\.[0-9]+\.tmp')
+_KNOWN_WORK_SUBDIRS = ('jobs', 'results')
+_KNOWN_WORK_SUB_FILE = re.compile(r'(?:run-[0-9]{4,}\.json|\.run-[0-9]{4,}\.json\.[0-9]+\.[0-9]+\.tmp)')
+_IPV4_RE = re.compile(r'\b(?:\d{1,3}\.){3}\d{1,3}\b')
+_PATH_RE = re.compile(r'(?:(?<=^)|(?<=[\s\'"(=:]))/(?:[\w.\-]+/)*[\w.\-]+')
+
+
+def _sanitize_validation_message(text):
+    cleaned = ' '.join(str(text or 'invalid integration configuration').split())
+    cleaned = _IPV4_RE.sub('<redacted>', cleaned)
+    cleaned = _PATH_RE.sub('<path>', cleaned)
+    cleaned = ''.join(ch for ch in cleaned if 32 <= ord(ch) <= 126).strip()
+    return (cleaned or 'invalid integration configuration')[:200]
+
+
+def _unlink_matching_regular_files(dir_fd, predicate):
+    try:
+        names = os.listdir(dir_fd)
+    except OSError:
+        return
+    for name in names:
+        if not predicate(name):
+            continue
+        try:
+            st = os.lstat(name, dir_fd=dir_fd)
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode):
+            try:
+                os.unlink(name, dir_fd=dir_fd)
+            except OSError:
+                pass
+
+
+def _remove_known_adapter_work_files(work_dir):
+    """Remove known bundled-adapter work files without traversing symlinks."""
+    try:
+        root_fd = _open_dir(work_dir)
+    except OSError:
+        return
+    try:
+        _unlink_matching_regular_files(
+            root_fd,
+            lambda name: name in _KNOWN_WORK_TOP_FILES or _KNOWN_WORK_TOP_TMP.fullmatch(name) is not None,
+        )
+        for subdir in _KNOWN_WORK_SUBDIRS:
+            try:
+                sub_fd = _open_dir(subdir, dir_fd=root_fd)
+            except OSError:
+                continue
+            try:
+                _unlink_matching_regular_files(
+                    sub_fd,
+                    lambda name: _KNOWN_WORK_SUB_FILE.fullmatch(name) is not None,
+                )
+            finally:
+                os.close(sub_fd)
+            try:
+                os.rmdir(subdir, dir_fd=root_fd)
+            except OSError:
+                pass
+        try:
+            os.rmdir(ARTIFACTS, dir_fd=root_fd)
+        except OSError:
+            pass
+    finally:
+        os.close(root_fd)
+
+
+def _sweep_stale_work_dirs(work_root, unresolved, *, supervisor_owners=()):
+    """Remove stale state/work/<owner>/ directories with no journal or scope owner."""
+    if any('resources' not in row for row in unresolved.values()):
+        return
+    active_owners = {
+        row['resources']
+        for row in unresolved.values()
+        if isinstance(row.get('resources'), str)
+    } | set(supervisor_owners)
+    try:
+        st = os.lstat(work_root)
+    except OSError:
+        return
+    if not stat.S_ISDIR(st.st_mode):
+        return
+    try:
+        with os.scandir(work_root) as entries:
+            stale = [
+                Path(entry.path)
+                for entry in entries
+                if entry.name not in active_owners
+                and not entry.is_symlink()
+                and entry.is_dir(follow_symlinks=False)
+            ]
+    except OSError as exc:
+        _log.warning('failed to scan stale work directories in %s: %s', work_root, exc)
+        return
+    for path in stale:
+        try:
+            shutil.rmtree(path)
+        except OSError as exc:
+            _log.warning('failed to sweep stale work directory %s: %s', path, exc)
 
 
 class DeferredScope:
@@ -50,9 +169,11 @@ class DeferredScope:
     def close(self):
         if self.scope is not None:
             self.scope.close()
-        # Runtime discarded artifacts/ before lease release. Never recursively
-        # delete other adapter-written paths: leave them for operator review.
+        # Runtime discarded artifacts/ before lease release. Remove only the
+        # adapter's own known work files before rmdir; leave any unknown paths
+        # for operator review.
         if self.work_dir.exists():
+            _remove_known_adapter_work_files(self.work_dir)
             try:
                 self.work_dir.rmdir()
             except OSError:
@@ -84,13 +205,16 @@ def _text(request, key, limit=128):
 
 class Controller:
     def __init__(self, configuration=None, *, state_dir=None, journal=None, supervisor=None,
-                 unavailable=None, installed_mapping=None, device_contexts=None):
+                 unavailable=None, installed_mapping=None, device_contexts=None,
+                 inventory_records=None, config_root=None):
         self.config = configuration or Configuration()
         self.registry = self.config.registry
         self.state_dir = Path(state_dir) if state_dir else None
         self.journal, self.supervisor = journal, supervisor
         self.installed_mapping = dict(installed_mapping or {})
         self.device_contexts = dict(device_contexts or {})
+        self.inventory_records = dict(inventory_records) if isinstance(inventory_records, Mapping) else None
+        self.config_root = Path(config_root) if config_root else None
         self.unavailable = unavailable
         self._lock = RLock()
         self._runtime = None
@@ -119,7 +243,32 @@ class Controller:
             raise IntegrationError('inventory_changed', 'physical alias mapping changed; drain and restart before reloading')
         if self.device_contexts and self.config.device_contexts(records) != self.device_contexts:
             raise IntegrationError('inventory_changed', 'configured device selector or limits changed; drain and restart before reloading')
+        if isinstance(records, Mapping):
+            with self._lock:
+                self.inventory_records = dict(records)
         return mapping
+
+    def _prevalidate_start(self, integration_id, profile, configuration, *, selector, device_limits):
+        """Validate bundled adapter configuration before claiming or releasing the radio."""
+        definition = self.registry._definition(integration_id)
+        if definition.factory != _PLUTO_FASTSLOT_FACTORY:
+            return
+        from remoterf_device_core.adapters.pluto_fastslot.validator import (
+            validate_configuration,
+            validate_selector,
+        )
+
+        action_timeout_s = self.config.timeouts.get(integration_id, {}).get('action_timeout_s', 30.0)
+        try:
+            validate_selector(selector)
+            validate_configuration(
+                profile,
+                configuration,
+                device_limits=device_limits,
+                action_timeout_s=action_timeout_s,
+            )
+        except ValueError as exc:
+            raise IntegrationError('invalid_configuration', _sanitize_validation_message(str(exc))) from None
 
     def _reap(self):
         with self._lock:
@@ -202,8 +351,10 @@ class Controller:
                     raise IntegrationError('overloaded', 'application starts are draining')
                 if self.unavailable or self.supervisor is None or self.journal is None:
                     raise IntegrationError('supervision_unavailable', 'application process supervision is unavailable')
-                self.registry.validate_start(integration_id, device_id=str(session.gid), device_type=device_type,
-                                             profile=profile, configuration=request['configuration'])
+                validated_config = self.registry.validate_start(
+                    integration_id, device_id=str(session.gid), device_type=device_type,
+                    profile=profile, configuration=request['configuration'],
+                )
                 retry_key = (session.session_id, requested_generation, request_key)
                 binding = self._starts.get(retry_key)
                 binding_key = retry_key
@@ -236,6 +387,13 @@ class Controller:
                         else:
                             selector = {'serial': self.config.devices[session.gid]['serial']}
                             device_limits = None
+                        self._prevalidate_start(
+                            integration_id,
+                            profile,
+                            validated_config,
+                            selector=selector,
+                            device_limits=device_limits,
+                        )
                         binding = replace(binding, selector=selector, device_limits=device_limits,
                                           processes=scope, prepare=scope.prepare, resource_owner=owner,
                                           finalize=scope.stop_if_prepared, resource_failure=scope.resource_failure)
@@ -304,9 +462,35 @@ class Controller:
             if self._runtime is not None:
                 self._runtime.shutdown()
 
-    def close(self):
+    def _resolve_config_root(self):
+        if self.config_root is not None:
+            return self.config_root
+        if self.state_dir is not None:
+            return self.state_dir.parents[1] if self.state_dir.parent.name == 'db' else self.state_dir
+        return None
+
+    def _power_off_owned_plutos_on_close(self, *, timeout):
+        if self.journal is None:
+            return
+        root = self._resolve_config_root()
+        records = self.inventory_records
+        try:
+            unresolved = self.journal.records()
+        except Exception:
+            _power_off_all_poe_plutos(records, root, timeout=timeout)
+            raise IntegrationError('recovery_required', 'ownership journal could not be read during shutdown') from None
+        pluto_ids = [pid for pid in sorted(unresolved) if isinstance(pid, str) and pid.startswith('adalm_pluto:')]
+        if not pluto_ids:
+            return
+        _power_off_unresolved_plutos(unresolved, records, root, timeout=timeout)
+
+    def close(self, *, power_off_timeout=10.0):
         # Service/operator shutdown only. RPC discovery never waits for these
         # jobs, and an uncertain or failed cleanup retains its resource owner.
+        if (type(power_off_timeout) not in (int, float)
+                or not math.isfinite(power_off_timeout)
+                or power_off_timeout < 0):
+            raise ValueError('power_off_timeout must be a non-negative finite number')
         with self._lock:
             self._stopping = True
         deadline = time.monotonic() + 0.5
@@ -327,6 +511,7 @@ class Controller:
                 time.sleep(min(0.01, remaining))
             else:
                 incomplete.done.wait(min(0.01, remaining))
+        self._power_off_owned_plutos_on_close(timeout=power_off_timeout)
         with self._lock:
             if self._bindings or self._pending_closes:
                 raise IntegrationError('recovery_required', 'application resource cleanup has not completed')
@@ -340,33 +525,160 @@ class Controller:
             self.journal.close()
 
 
-def _power_off_unresolved_plutos(unresolved, records, root):
-    """Power off every unresolved PoE Pluto owner before any check can abort startup."""
-    pluto_ids = [pid for pid in sorted(unresolved) if isinstance(pid, str) and pid.startswith('adalm_pluto:serial:')]
-    if not pluto_ids:
-        return
+def _load_devices_yaml_lenient(root):
+    """Best-effort lenient parse of devices.yml/devices.yaml for emergency PoE power-off."""
+    if root is None:
+        return []
+    root = Path(root)
+    path = root / 'devices.yml'
+    if not path.is_file():
+        path = root / 'devices.yaml'
+    if not path.is_file():
+        return []
+    try:
+        text = path.read_text(encoding='utf-8')
+        try:
+            data = json.loads(text) or {}
+        except json.JSONDecodeError:
+            import yaml
+            data = yaml.safe_load(text) or {}
+    except Exception as exc:
+        _log.warning('failed to read %s during recovery safe-park: %s', path, exc)
+        return []
+    if not isinstance(data, Mapping):
+        return []
+    devices = data.get('devices')
+    if isinstance(devices, Mapping):
+        items = list(devices.values())
+    elif isinstance(devices, list):
+        items = devices
+    else:
+        return []
+    raw_records = []
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        dtype = str(item.get('device_type') or item.get('TYPE') or '').strip().lower()
+        init = item.get('init') if 'init' in item else item.get('INIT')
+        if dtype and isinstance(init, Mapping):
+            raw_records.append({'TYPE': dtype, 'INIT': dict(init)})
+    return raw_records
+
+
+def _collect_lenient_pluto_records(records, root):
+    """Collect raw records and deduplicated lenient PoE Pluto entries from records and devices.yml."""
+    raw_records = []
+    if isinstance(records, Mapping):
+        for rec in records.values():
+            if isinstance(rec, Mapping):
+                raw_records.append(dict(rec))
+    raw_records.extend(_load_devices_yaml_lenient(root))
+
+    poe_by_port = {}
+    poe_entries = []
+    for rec in raw_records:
+        entry = lenient_pluto_poe(rec)
+        if entry is None:
+            continue
+        entry['serials'] = {entry['serial']} if entry['serial'] is not None else set()
+        port_key = (entry['poe_switch'], entry['poe_port'])
+        existing = poe_by_port.get(port_key)
+        if existing is None:
+            poe_by_port[port_key] = entry
+            poe_entries.append(entry)
+        else:
+            existing['serials'].update(entry['serials'])
+            existing['ips'] = set(existing['ips']) | set(entry['ips'])
+    return raw_records, poe_entries
+
+
+def _power_off_poe_entries(entries, root, *, timeout=None):
+    """Synchronously power off each deduplicated PoE Pluto entry within an optional total budget."""
+    unique = []
+    seen = set()
+    for entry in entries:
+        port_key = (entry['poe_switch'], entry['poe_port'])
+        if port_key not in seen:
+            seen.add(port_key)
+            unique.append(entry)
+    if not unique:
+        return None
     from remoterf_device_core.drivers.adalm_pluto.poe import power_down_pluto_init
 
+    deadline = (time.monotonic() + timeout) if timeout is not None else None
     first_error = None
-    for physical_id in pluto_ids:
-        matches = []
-        for rec in records.values():
-            info = inventory_pluto(rec)
-            if info is not None and info['physical_id'] == physical_id:
-                matches.append(rec)
-        if len(matches) != 1:
-            if first_error is None:
-                first_error = (
-                    'unresolved Pluto owner is missing from inventory'
-                    if not matches
-                    else 'unresolved Pluto owner is ambiguous in inventory'
-                )
-            continue
+    for idx, entry in enumerate(unique):
+        per_timeout = None
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if first_error is None:
+                    first_error = 'timed out powering off PoE Pluto with unresolved owner'
+                break
+            remaining_count = len(unique) - idx
+            per_timeout = remaining / remaining_count if remaining_count > 1 else remaining
         try:
-            power_down_pluto_init(matches[0].get('INIT') or {}, config_root=root)
+            power_down_pluto_init(entry['init'], config_root=root, timeout=per_timeout)
         except Exception:
             if first_error is None:
                 first_error = 'failed to power off PoE Pluto with unresolved owner'
+    return first_error
+
+
+def _power_off_all_poe_plutos(records, root, *, timeout=None):
+    """Best-effort cut PoE power to every PoE Pluto listed in inventory/devices.yml."""
+    _, poe_entries = _collect_lenient_pluto_records(records, root)
+    return _power_off_poe_entries(poe_entries, root, timeout=timeout)
+
+
+def _power_off_unresolved_plutos(unresolved, records, root, *, timeout=None):
+    """Power off every unresolved PoE Pluto owner before any check can abort startup/shutdown."""
+    pluto_ids = [pid for pid in sorted(unresolved) if isinstance(pid, str) and pid.startswith('adalm_pluto:')]
+    if not pluto_ids:
+        return
+    raw_records, poe_entries = _collect_lenient_pluto_records(records, root)
+
+    serial_to_ips = {}
+    for rec in raw_records:
+        init = rec.get('INIT') if 'INIT' in rec else rec.get('init')
+        if not isinstance(init, Mapping):
+            continue
+        raw_serial = init.get('serial')
+        serial = raw_serial.strip().lower() if type(raw_serial) is str and raw_serial.strip() else None
+        if serial is not None:
+            serial_to_ips.setdefault(serial, set()).update(_record_ipv4s({'INIT': dict(init)}))
+
+    targets = []
+    need_all = False
+    first_error = None
+    for physical_id in pluto_ids:
+        matches = []
+        if physical_id.startswith('adalm_pluto:serial:'):
+            target_serial = physical_id[len('adalm_pluto:serial:'):].strip().lower()
+            target_ips = serial_to_ips.get(target_serial, set())
+            for entry in poe_entries:
+                if (target_serial and target_serial in entry['serials']) or (target_ips and (entry['ips'] & target_ips)):
+                    matches.append(entry)
+        elif physical_id.startswith('adalm_pluto:ip:'):
+            target_ip = _valid_ipv4(physical_id[len('adalm_pluto:ip:'):].strip())
+            if target_ip is not None:
+                for entry in poe_entries:
+                    if target_ip in entry['ips']:
+                        matches.append(entry)
+        if len(matches) == 1:
+            targets.append(matches[0])
+        elif len(matches) > 1:
+            targets.extend(matches)
+            if first_error is None:
+                first_error = 'unresolved Pluto owner is ambiguous in inventory'
+        else:
+            need_all = True
+            if first_error is None:
+                first_error = 'unresolved Pluto owner is missing from inventory'
+
+    poe_err = _power_off_poe_entries(poe_entries if need_all else targets, root, timeout=timeout)
+    if first_error is None:
+        first_error = poe_err
     if first_error is not None:
         raise IntegrationError('recovery_required', first_error)
 
@@ -386,9 +698,20 @@ def initialize(manager, access, records, root):
         _log.warning('failed to load integration configuration %s: %s', config_path, exc)
         configuration = Configuration()
         config_error = 'invalid_configuration'
-    journal = Journal(state / 'ownership')
+    try:
+        journal = Journal(state / 'ownership')
+    except BaseException as exc:
+        if isinstance(exc, IntegrationError) and exc.code == 'journal_busy':
+            raise
+        _power_off_all_poe_plutos(records if isinstance(records, Mapping) else None, root)
+        if isinstance(exc, IntegrationError) and exc.code == 'recovery_required':
+            raise
+        raise IntegrationError('recovery_required', 'ownership journal could not be read safely') from None
     supervisor = None
     try:
+        if not isinstance(records, Mapping):
+            _power_off_all_poe_plutos(None, root)
+            raise IntegrationError('recovery_required', 'inventory could not be read safely')
         unresolved = journal.records()
         # Cut PoE power for every unresolved Pluto owner directly from devices.yml
         # BEFORE physical_mapping, scopes.json, or CgroupSupervisor can abort startup.
@@ -420,9 +743,12 @@ def initialize(manager, access, records, root):
                     # A crash after hardware release can leave a verified-empty
                     # scope. It is safe to finish removing that resource record.
                     orphan.close()
+        supervisor_owners = set(supervisor.describe()['owners']) if supervisor is not None else set()
+        _sweep_stale_work_dirs(state / 'work', unresolved, supervisor_owners=supervisor_owners)
         manager.integrations = Controller(configuration, state_dir=state, journal=journal, supervisor=supervisor,
                                           unavailable=config_error, installed_mapping=mapping,
-                                          device_contexts=configuration.device_contexts(records))
+                                          device_contexts=configuration.device_contexts(records),
+                                          inventory_records=dict(records), config_root=root)
         return manager.integrations
     except BaseException:
         try:
