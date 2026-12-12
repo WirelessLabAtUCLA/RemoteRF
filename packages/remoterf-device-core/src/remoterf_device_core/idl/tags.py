@@ -20,6 +20,7 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 BLOCK_ALL_TAG = "*"
+GRANT_ALL_TAG = "*"  # wire value only (admin group / master token); never accepted from user input
 INVERTED_TAG_PREFIX = "+"
 HOST_FUNCTION_TAGS_CAPABILITY = "function_tags"
 OLD_HOST_TAGS_ERROR = (
@@ -89,7 +90,12 @@ def normalize_whitelisted_tags(tag: Any) -> tuple[str, ...]:
         cleaned = item.strip()
         if cleaned.startswith(INVERTED_TAG_PREFIX):
             cleaned = cleaned[len(INVERTED_TAG_PREFIX):]
-        if not cleaned or cleaned != cleaned.strip() or cleaned.startswith(INVERTED_TAG_PREFIX):
+        if (
+            not cleaned
+            or cleaned != cleaned.strip()
+            or cleaned.startswith(INVERTED_TAG_PREFIX)
+            or cleaned == GRANT_ALL_TAG
+        ):
             raise ValueError(f"invalid whitelisted tag: {item!r}")
         folded = cleaned.casefold()
         if folded not in seen:
@@ -105,7 +111,7 @@ def _is_v2_schema_mapping(schema: Any) -> bool:
         return True
     if not isinstance(schema, Mapping):
         return False
-    return "schema_hash" in schema or ("schema_version" in schema and "methods" in schema)
+    return schema.get("schema_version") == "2.0" and "methods" in schema
 
 
 def inverted_tags_of(schema: Any) -> tuple[str, ...]:
@@ -174,23 +180,51 @@ def clean_blocked_tags(blocked_tags: Any) -> tuple[str, ...]:
         return (BLOCK_ALL_TAG,)
 
 
+def clean_granted_tags(granted_tags: Any) -> tuple[str, ...]:
+    """Normalize granted inverted-tag names (no leading '+'), failing closed to () if malformed.
+
+    ``("*",)`` (GRANT_ALL_TAG) grants every inverted tag; only the lab sends it, for
+    admin-group holders and master tokens.
+    """
+    if granted_tags is None:
+        return ()
+    if isinstance(granted_tags, (str, bytes, Mapping)) or not isinstance(granted_tags, Iterable):
+        return ()
+    try:
+        items = tuple(granted_tags)
+        return normalize_tags(
+            tuple(item.strip()[len(INVERTED_TAG_PREFIX):] if is_inverted_tag(item) else item for item in items)
+        )
+    except (TypeError, ValueError):
+        return ()
+
+
 def find_blocked_tag(
     method_tags: Iterable[str],
     blocked_tags: Iterable[str],
+    granted_tags: Iterable[str] = (),
 ) -> str | None:
-    """Return the first matching method tag (display text) blocked by policy."""
-    if not method_tags or blocked_tags is None:
+    """Return the first method tag (display text) that policy refuses, or None.
+
+    Plain tags are refused when listed in ``blocked_tags`` (or ``*`` is). Inverted
+    ``+X`` tags are default-deny: refused unless ``X`` (or ``*``) is in ``granted_tags``.
+    """
+    if not method_tags:
         return None
-    cleaned_blocked = clean_blocked_tags(blocked_tags)
-    if not cleaned_blocked:
-        return None
-    blocked = {item.casefold() for item in cleaned_blocked}
+    blocked = {item.casefold() for item in clean_blocked_tags(blocked_tags)}
     block_all = BLOCK_ALL_TAG in blocked
+    granted = {item.casefold() for item in clean_granted_tags(granted_tags)}
+    grant_all = GRANT_ALL_TAG in granted
     for item in method_tags:
         if not isinstance(item, str):
             continue
         cleaned = item.strip()
-        if cleaned and (block_all or cleaned.casefold() in blocked):
+        if not cleaned:
+            continue
+        if is_inverted_tag(cleaned):
+            if not grant_all and cleaned[len(INVERTED_TAG_PREFIX):].casefold() not in granted:
+                return cleaned
+        elif block_all or cleaned.casefold() in blocked:
             return cleaned
     return None
 

@@ -53,6 +53,8 @@ from remoterf_device_core.drivers.usrp_phaser.usrp_phaser_schema import UsrpPhas
 from remoterf_device_core.idl import (
     BLOCK_ALL_TAG,
     DeviceSchema,
+    GRANT_ALL_TAG,
+    clean_granted_tags,
     INVERTED_TAG_PREFIX,
     blocked_tag_message,
     find_blocked_tag,
@@ -139,13 +141,25 @@ class FunctionTagHelperTests(unittest.TestCase):
             with self.assertRaises((TypeError, ValueError), msg=repr(bad)):
                 normalize_whitelisted_tags(bad)
 
-        # find_blocked_tag matches inverted tags by exact casefold match, and '*' blocks them too.
-        self.assertEqual(find_blocked_tag(("+SIDECAR",), ("+SIDECAR",)), "+SIDECAR")
-        self.assertEqual(find_blocked_tag(("+SIDECAR",), ("+sidecar",)), "+SIDECAR")
-        self.assertIsNone(find_blocked_tag(("+SIDECAR",), ("SIDECAR",)))
-        self.assertEqual(find_blocked_tag(("+SIDECAR",), (BLOCK_ALL_TAG,)), "+SIDECAR")
-        self.assertEqual(find_blocked_tag(("TX", "+SIDECAR"), ("+SIDECAR",)), "+SIDECAR")
-        self.assertIsNone(find_blocked_tag(("TX",), ("+SIDECAR",)))
+        for reserved in ("*", "+*", ["SIDECAR", "*"]):
+            with self.assertRaises(ValueError, msg=repr(reserved)):
+                normalize_whitelisted_tags(reserved)
+
+        # Inverted tags are default-deny: refused unless granted, whatever blocked_tags says.
+        for blocked in ((), None, ("TX",), ("+SIDECAR",), (BLOCK_ALL_TAG,)):
+            self.assertEqual(find_blocked_tag(("+SIDECAR",), blocked), "+SIDECAR", repr(blocked))
+            self.assertIsNone(find_blocked_tag(("+SIDECAR",), blocked, ("SIDECAR", "x")), repr(blocked))
+        self.assertIsNone(find_blocked_tag(("+SIDECAR",), (), ("sidecar",)))
+        self.assertIsNone(find_blocked_tag(("+SIDECAR",), (), ("+SIDECAR",)))
+        self.assertIsNone(find_blocked_tag(("+SIDECAR",), (), (GRANT_ALL_TAG,)))
+        self.assertEqual(find_blocked_tag(("+SIDECAR",), (), ("OTHER",)), "+SIDECAR")
+        self.assertEqual(find_blocked_tag(("TX", "+SIDECAR"), ("TX",), ("SIDECAR",)), "TX")
+        self.assertEqual(find_blocked_tag(("TX", "+SIDECAR"), (), ("OTHER",)), "+SIDECAR")
+        self.assertIsNone(find_blocked_tag(("TX",), (), ()))
+        for bad_granted in (None, "SIDECAR", 123, {"SIDECAR": 1}, ["SIDECAR", None], [""]):
+            self.assertEqual(find_blocked_tag(("+SIDECAR",), (), bad_granted), "+SIDECAR", repr(bad_granted))
+        self.assertEqual(clean_granted_tags(["+Sidecar", "sidecar", "*"]), ("Sidecar", "*"))
+        self.assertEqual(clean_granted_tags("SIDECAR"), ())
 
     def test_inverted_tags_of_v1_v2_and_unreadable_schemas(self):
         class InvertedV1Radio(DeviceSchema):
