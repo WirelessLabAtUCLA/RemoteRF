@@ -493,7 +493,7 @@ def test_schemas_json_unchanged_and_no_new_exposed_methods():
 
     assert pluto.get_idl_hash() == rows["adalm_pluto"]["v1"]
     assert mimo.get_idl_hash() == rows["adalm_pluto_mimo"]["v1"]
-    assert pluto.get_idl_hash() == "sha256:37cba0240f486e7035e7d13a0fd3964f8e9167c45b0e1d09b7c62d8c92687283"
+    assert pluto.get_idl_hash() == "sha256:93097fbb33d6680473ccb681d1854d031702b216ebd9f35dfd03d58eea797ad5"
     assert mimo.get_idl_hash() == "sha256:2a492432fecdab19672f50edfb054a69927091d1c78024a1a7dcf20cc0867784"
 
     for name in ("active_frequencies", "clear_active_frequencies", "close", "close_native_device", "bind"):

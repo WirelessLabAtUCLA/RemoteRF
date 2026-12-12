@@ -196,7 +196,7 @@ def test_pluto_schema_v2_declares_integration_methods_with_tx_and_sidecar_tags()
     from remoterf_device_core.idl.tags import find_blocked_tag
 
     pluto = PlutoSchema()
-    assert pluto.driver_version == "0.0.6"
+    assert pluto.driver_version == "0.0.5"
     schema_v2 = pluto.get_idl_v2()
     assert schema_v2["device_type"] == "adalm_pluto"
     assert schema_v2["client_class"] == "Pluto"

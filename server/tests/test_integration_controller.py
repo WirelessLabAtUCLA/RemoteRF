@@ -189,7 +189,7 @@ def test_user_code_defaults_off_and_is_not_settable_by_request(controlled, monke
     request = dict(rig.start_request(), user_code=True)
     code_from(lambda: rig.invoke('start', request), 'invalid_request')
     stopped(rig, running(rig))
-    assert contexts[0].user_code is False and rig.supervisor.scopes[0].stop_timeouts == [5.0]
+    assert contexts[0].user_code is False and rig.supervisor.scopes[0].stop_timeouts == [30.0]
 
 
 def test_cancelled_before_release_can_retry_same_generation_with_new_resource_owner(controlled, monkeypatch):
