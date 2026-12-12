@@ -254,7 +254,10 @@ class RpcManager:
                             "Error": map_arg(blocked_tag_message(v1_function_label(prop, verb), matched)),
                         }
 
-        if getattr(schema, "session_scoped", False) and getattr(schema, "device", None) is None:
+        if getattr(schema, "device", None) is None and (
+            getattr(schema, "session_scoped", False)
+            or callable(getattr(schema, "open_native_device", None))
+        ):
             # The legacy path is about to open the hardware lazily; a Dynamic
             # v2 session left behind by an earlier run must not block it.
             from .dynamic_v2 import session_manager
@@ -336,17 +339,19 @@ class RpcManager:
         get_v2 = getattr(schema, "get_idl_v2", None)
         if "2.0" in requested_versions and callable(get_v2):
             schema_v2 = get_v2()
-            return {
-                "schema": map_arg(json.dumps(
-                    schema_v2, sort_keys=True, separators=(",", ":")
-                )),
-                "schema_version": map_arg("2.0"),
-                "driver_version": map_arg(str(getattr(schema, "driver_version", "") or "")),
-                "schema_hash": map_arg(schema_v2["schema_hash"]),
-                "device_type": map_arg(str(getattr(schema, "device_type", "") or "")),
-                "control_protocol_version": map_arg("2.0"),
-                "streaming_protocol_version": map_arg("1.0"),
-            }
+            family = (schema_v2.get("native_api") or {}).get("family")
+            if not family or family == "uhd-python":
+                return {
+                    "schema": map_arg(json.dumps(
+                        schema_v2, sort_keys=True, separators=(",", ":")
+                    )),
+                    "schema_version": map_arg("2.0"),
+                    "driver_version": map_arg(str(getattr(schema, "driver_version", "") or "")),
+                    "schema_hash": map_arg(schema_v2["schema_hash"]),
+                    "device_type": map_arg(str(getattr(schema, "device_type", "") or "")),
+                    "control_protocol_version": map_arg("2.0"),
+                    "streaming_protocol_version": map_arg("1.0"),
+                }
 
         return {
             "schema": map_arg(schema.get_idl_json()),

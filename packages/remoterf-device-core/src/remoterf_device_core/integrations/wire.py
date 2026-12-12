@@ -106,3 +106,26 @@ def validate_result(value, method=None) -> dict:
     """
     return object_data(value, max_bytes=MAX_FETCH_REPLY_BYTES if method == "integration_fetch"
                        else MAX_ENVELOPE_BYTES)
+
+
+def validate_response(response, method: str) -> dict:
+    """Validate a protobuf InvokeResponse forwarded from a host before returning it.
+
+    Enforces plain JSON (no binary/ndarray/mutations), exact JSON types, no
+    duplicate fields or reserved protocol tags, and the per-method byte budget.
+    """
+    if method not in INTEGRATION_METHODS:
+        raise IntegrationError("invalid_request", "unknown integration method")
+    if len(response.mutations):
+        raise IntegrationError("invalid_payload", "integration replies cannot carry mutations")
+    if not response.HasField("result") or response.result.WhichOneof("value") != "json_value":
+        raise IntegrationError("invalid_payload", "integration reply must use plain JSON")
+    limit = MAX_FETCH_REPLY_BYTES if method == "integration_fetch" else MAX_ENVELOPE_BYTES
+    raw = response.result.json_value
+    if len(raw) > limit or len(raw.encode("utf-8")) > limit:
+        raise IntegrationError("payload_limit", "encoded integration reply exceeds its budget")
+    try:
+        parsed = json.loads(raw, object_pairs_hook=_unique_fields, parse_constant=_reject_constant)
+    except (ValueError, UnicodeError, RecursionError) as exc:
+        raise IntegrationError("invalid_payload", "invalid integration reply JSON") from exc
+    return validate_result(parsed, method)

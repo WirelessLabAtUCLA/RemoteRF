@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import inspect
 import json
+import sys
 import threading
+import time
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -26,7 +28,7 @@ from typing import Any, Dict, Optional
 from ..common.idl import ensure_default_driver_files, get_driver_class, load_drivers
 from ..common.idl.host_drivers import _packaged_schema_path, _seed_default_driver
 from ..common.idl.schema import load_builtin_drivers
-from ..common.utils import get_devices_config_path, get_drivers_dir
+from ..common.utils import get_devices_config_path, get_drivers_dir, get_host_config_dir
 from ..common.utils.host_logging import error, info, warn
 
 from remoterf_device_core.hardware_access import AccessTable
@@ -173,10 +175,12 @@ def _load_device_records() -> Dict[int, Dict[str, Any]]:
     return recs
 
 
-def _connect_from_record(rec: Dict[str, Any]):
+def _connect_from_record(rec: Dict[str, Any], *, connect: bool = True):
     dtype = (rec.get("TYPE") or "").strip().lower()
     ident = (rec.get("IDENT") or "").strip()
     init_kwargs = rec.get("INIT") or {}
+    if not connect:
+        return (None, ident, dtype)
 
     try:
         schema_cls = get_driver_class(dtype)
@@ -261,6 +265,8 @@ def _connect_from_record(rec: Dict[str, Any]):
         return (None, ident, dtype)
 
     schema = schema_cls()
+    if pluto and callable(getattr(schema, "bind_inventory", None)):
+        schema.bind_inventory(init_kwargs)
     schema.bind(raw_dev)
     if cfg is not None or (pluto and callable(getattr(schema, "configure_lockouts", None))):
         try:
@@ -405,11 +411,14 @@ def _reload_devices_locked(*, force: bool) -> bool:
     with _state_lock:
         if not force and _loaded_signature == _reload_signature():
             return False
-    with _state_lock:
         gids = list(_devices)
-    if not gids:  # first inventory load, before dynamic_v2 can be imported
+    if not gids:  # first inventory load, before dynamic_v2 may be imported
+        sm = getattr(sys.modules.get("remoteRF_host.server.dynamic_v2"), "session_manager", None)
+        if sm is not None:
+            sm.integrations.validate_inventory(_load_device_records())
         return _reload_devices_unfenced(force=force)
     from .dynamic_v2 import session_manager
+    session_manager.integrations.validate_inventory(_load_device_records())
     with hardware_access.maintenance(gids):
         for gid in gids:
             session_manager.close_gid(gid)
@@ -462,7 +471,10 @@ def _reload_devices_unfenced(*, force: bool) -> bool:
         ident = (rec.get("IDENT") or "").strip()
         dtype = (rec.get("TYPE") or "").strip().lower()
 
-        schema, ident2, dtype2 = _connect_from_record(rec)
+        if hardware_access.gate(gid).snapshot()["owner"] is not None:
+            schema, ident2, dtype2 = _connect_from_record(rec, connect=False)
+        else:
+            schema, ident2, dtype2 = _connect_from_record(rec)
 
         tmp_devices[int(gid)] = _DeviceState(
             schema=schema,
@@ -498,7 +510,95 @@ def _reload_devices_unfenced(*, force: bool) -> bool:
     return True
 
 
-reload_devices(force=True)
+_integrations_initialized = False
+
+
+def _has_integration_state(root: Path | None = None) -> bool:
+    base = Path(root) if root is not None else get_host_config_dir()
+    return (base / "integrations.json").exists() or (base / "db" / "integrations").exists()
+
+
+def initialize_integrations(root: Path | None = None):
+    """Configure integration fencing and startup recovery before opening hardware."""
+    global _integrations_initialized
+    from remoterf_device_core.integrations.controller import initialize
+    from .dynamic_v2 import session_manager
+
+    base = Path(root) if root is not None else get_host_config_dir()
+    session_manager.resume_admission()
+    controller = initialize(session_manager, hardware_access, _load_device_records(), base)
+    _integrations_initialized = True
+    return controller
+
+
+def _close_schema(schema) -> bool:
+    native = getattr(schema, "device", None)
+    if native is None:
+        return False
+    close_native = getattr(schema, "close_native_device", None)
+    try:
+        if callable(close_native):
+            close_native()
+        else:
+            close = getattr(native, "close", None)
+            if callable(close):
+                close()
+            bind = getattr(schema, "bind", None)
+            if callable(bind):
+                bind(None)
+        return True
+    except Exception as exc:
+        warn(f"could not close local device cleanly: {exc}", component="hostrf.device_manager")
+        return False
+
+
+def close_local_devices() -> int:
+    """Request inventory cleanup, returning the number completed within 0.5s."""
+    from remoterf_device_core.integrations import IntegrationError
+    from remoterf_device_core.native_lifetime import submit_cleanup
+    from .dynamic_v2 import session_manager
+
+    with _state_lock:
+        states = [
+            (gid, state)
+            for gid, state in _devices.items()
+            if state.schema is not None
+        ]
+    completed = []
+    jobs = []
+
+    def close(gid, state):
+        try:
+            with state.io_lock:
+                if session_manager.cleanup_pending(gid):
+                    return
+                with hardware_access.gate(gid).maintenance():
+                    completed.append(_close_schema(state.schema))
+        except IntegrationError:
+            pass
+
+    for gid, state in states:
+        if getattr(state.schema, "device", None) is None:
+            continue
+        try:
+            jobs.append(
+                submit_cleanup(
+                    lambda gid=gid: not session_manager.cleanup_pending(gid)
+                    and not hardware_access.gate(gid).snapshot()["active_native"]
+                    and not hardware_access.blocked(gid),
+                    lambda gid=gid, state=state: close(gid, state),
+                )
+            )
+        except Exception as exc:
+            warn(f"could not schedule inventory cleanup for device {gid}: {exc}", component="hostrf.device_manager")
+    deadline = time.monotonic() + 0.5
+    for job in jobs:
+        job.done.wait(max(0.0, deadline - time.monotonic()))
+    return sum(completed)
+
+
+if not _has_integration_state():
+    reload_devices(force=True)
 
 
 def get_all_devices() -> Dict[int, object]:
@@ -670,7 +770,12 @@ def _run_hook(gid: int, name: str, failed: str) -> Optional[Future]:
             future.set_result(None)
 
     try:
-        submit_cleanup(lambda: (previous is None or previous.done()) and not session_manager.cleanup_pending(gid), run)
+        submit_cleanup(
+            lambda: (previous is None or previous.done())
+            and not session_manager.cleanup_pending(gid)
+            and not hardware_access.blocked(gid),
+            run,
+        )
     except BaseException as exc:
         # Keep the failed tail observable and let later hooks advance. No native
         # action has run; callers see overload instead of a false success.
@@ -791,14 +896,25 @@ def prepare_reservation(
     """The lab started a reservation on this device: ready it (a switched Pluto boots) for the holder."""
     gid = int(device_id)
     with _state_lock:
+        previous_st = _devices.get(gid)
+        previous_tag = previous_st.reservation_tag if previous_st is not None else ""
         set_lockout_bypass(gid, bypass, tag, blocked_tags=blocked_tags)
-        if resync:
+        tag_changed = bool(previous_tag) and previous_tag != tag
+        if resync and not tag_changed:
             return None
         st = _devices.get(gid)
-        if st is not None and st.schema is not None:
+        if not resync and st is not None and st.schema is not None:
             clear = getattr(type(st.schema), "clear_active_frequencies", None)
             if callable(clear):
                 clear(st.schema)
+    sm = getattr(sys.modules.get("remoteRF_host.server.dynamic_v2"), "session_manager", None)
+    if sm is not None:
+        try:
+            sm.close_gid(gid, wait=False)
+        except Exception as exc:
+            warn(f"session cleanup on reservation start failed for gid={gid}: {exc}", component="hostrf.device_manager")
+    if resync:
+        return None
     if bypass:
         info(f"lockout bypass on: device {device_id} (gid {gid})", component="hostrf.device_manager")
     return _run_hook(gid, "prepare_for_holder", "preparing")

@@ -28,6 +28,11 @@ from remoterf_device_core.idl.tags import (
 )
 from remoterf_device_core.manifest import builtin_hashes
 from remoterf_device_core.integrations import IntegrationError
+from remoterf_device_core.integrations.wire import (
+    INTEGRATION_METHODS,
+    decode_request,
+    validate_response,
+)
 
 from ..common.grpc import grpc_pb2
 from ..common.idl.v2 import SCHEMA_VERSION, get_method_tags, get_schema_tags
@@ -45,6 +50,7 @@ from .device_manager import (
 )
 from .v2_errors import (
     RemoteRFPolicyError,
+    RemoteRFProtocolError,
     RemoteRFReservationError,
     RemoteRFSessionExpiredError,
     RemoteRFTransportError,
@@ -331,6 +337,7 @@ class HostDynamicV2Proxy:
 
     def invoke(self, request):
         route = self._route(request.session_id)
+        is_integration = request.method in INTEGRATION_METHODS
         self._require_host_tag_support(route.host_id, route.blocked_tags)
         if route.blocked_tags:
             with self._lock:
@@ -338,12 +345,32 @@ class HostDynamicV2Proxy:
             if owner is None and request.handle == route.root_handle:
                 owner = _root_type_id(route.schema_v2)
             self._check_lab_v2_blocked_tags(route, owner, request.method)
+        if is_integration:
+            try:
+                decode_request(request)
+            except IntegrationError as exc:
+                raise RemoteRFProtocolError(
+                    str(exc),
+                    details={"integration_code": exc.code},
+                    method=request.method,
+                ) from None
         response = self._forward(
             route,
             "Invoke",
             request,
             grpc_pb2.InvokeResponse,
         )
+        if is_integration:
+            if not response.error.code:
+                try:
+                    validate_response(response, request.method)
+                except IntegrationError as exc:
+                    raise RemoteRFProtocolError(
+                        str(exc),
+                        details={"integration_code": exc.code},
+                        method=request.method,
+                    ) from None
+            return response
         if (
             not response.error.code
             and response.HasField("result")

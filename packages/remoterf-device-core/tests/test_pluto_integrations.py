@@ -297,3 +297,70 @@ def test_operator_recover_powers_off_pluto_before_clearing_owner(tmp_path, monke
     check_journal = Journal(state / "ownership")
     assert check_journal.records() == {}
     check_journal.close()
+
+
+
+def test_validate_response_enforces_fetch_and_envelope_bounds():
+    from types import SimpleNamespace
+    from remoterf_device_core.integrations import IntegrationError
+    from remoterf_device_core.integrations.artifacts import MAX_FETCH_BYTES
+    from remoterf_device_core.integrations.wire import validate_response
+    import base64
+
+    def _resp(json_value=None, *, oneof="json_value", has_result=True, mutations=()):
+        result = SimpleNamespace(
+            json_value=json_value,
+            WhichOneof=lambda field: oneof,
+        )
+        return SimpleNamespace(
+            mutations=list(mutations),
+            HasField=lambda name: has_result if name == "result" else False,
+            result=result,
+        )
+
+    b64_384k = base64.b64encode(b"\x5a" * MAX_FETCH_BYTES).decode("ascii")
+    ok = validate_response(
+        _resp(json.dumps({"operation_id": "op-1", "artifact": "a.bin", "offset": 0, "size": MAX_FETCH_BYTES, "eof": True, "data": b64_384k})),
+        "integration_fetch",
+    )
+    assert len(ok["data"]) == 524288
+
+    with pytest.raises(IntegrationError) as e_limit:
+        validate_response(_resp(json.dumps({"data": "A" * (541 * 1024)})), "integration_fetch")
+    assert e_limit.value.code == "payload_limit"
+
+    with pytest.raises(IntegrationError) as e_nonfetch:
+        validate_response(_resp(json.dumps({"blob": "B" * (65 * 1024)})), "integration_status")
+    assert e_nonfetch.value.code == "payload_limit"
+
+    with pytest.raises(IntegrationError) as e_mut:
+        validate_response(_resp("{}", mutations=[object()]), "integration_status")
+    assert e_mut.value.code == "invalid_payload"
+
+    with pytest.raises(IntegrationError) as e_dup:
+        validate_response(_resp('{"a":1,"a":2}'), "integration_status")
+    assert e_dup.value.code == "invalid_payload"
+
+    with pytest.raises(IntegrationError) as e_reserved:
+        validate_response(_resp('{"__uhd_type__":"TimeSpec"}'), "integration_status")
+    assert e_reserved.value.code == "invalid_payload"
+
+    with pytest.raises(IntegrationError) as e_nonjson:
+        validate_response(_resp(oneof="bytes_value"), "integration_status")
+    assert e_nonjson.value.code == "invalid_payload"
+
+
+def test_poe_read_password_prefers_host_root_and_falls_back_to_parent(tmp_path, monkeypatch):
+    from remoterf_device_core.drivers.adalm_pluto import poe
+
+    parent = tmp_path / "remoterf"
+    host = parent / "host"
+    host.mkdir(parents=True)
+    (parent / "poe_switch_password").write_text("parent-pw\n")
+    assert poe._read_poe_password(host) == "parent-pw"
+
+    (host / "poe_switch_password").write_text("host-pw\n")
+    assert poe._read_poe_password(host) == "host-pw"
+
+    monkeypatch.setenv("REMOTERF_CONFIG_DIR", str(host))
+    assert poe._read_poe_password() == "host-pw"

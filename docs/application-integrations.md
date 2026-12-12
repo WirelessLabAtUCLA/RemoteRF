@@ -13,13 +13,14 @@ opening. Starts require explicit operator enablement in `integrations.json`; a
 caller cannot supply it through RPC. Implementation and deterministic tests are
 not deployment approval or hardware qualification.
 
-The current activation scope covers serial-addressed, lab-local plain `usrp`
-and lab-local PoE `adalm_pluto` radios. Host-attached integrations return
+The current activation scope covers serial-addressed, lab-local plain `usrp`,
+lab-local PoE `adalm_pluto`, and configured host-attached PoE `adalm_pluto`
+radios. Unconfigured host devices and host-attached USRPs return
 `unsupported_host`; USB (non-PoE) Plutos, `adalm_pluto_mimo`, `pluto_phaser`,
 `usrp_phaser`, and ambiguous or composite selectors cannot activate
-applications. Their existing native routes remain supported. Host integration
-execution is deferred. The bundled OAI gNB/UE adapter and opt-in user code
-(below) are for internal testing only.
+applications. Their existing native routes remain supported. Host-attached
+USRP execution remains deferred. The bundled OAI gNB/UE adapter and opt-in user
+code (below) are for internal testing only.
 
 ## Public API on the existing radio root
 
@@ -466,6 +467,109 @@ control or recovery:
   operator recovery (`remoterf_device_core.integrations.operator recover`) cut
   PoE power for any unresolved `adalm_pluto:serial:<hex>` owner before ownership
   can be cleared, failing closed if power-off cannot be verified.
+
+## Host-attached Plutos
+
+RemoteRF hosts (`remoteRF_host`) support application integrations for
+operator-configured PoE `adalm_pluto` radios attached directly to the host
+(for example, a Raspberry Pi driving PoE Plutos through a MikroTik hEX PoE
+switch). All other host devices — USRPs, `usrp_phaser`, `adalm_pluto_mimo`,
+`pluto_phaser`, USB Plutos, and unconfigured PoE Plutos — continue to advertise
+`application_integrations.enabled: false` (`reason: "unsupported_host"`) and
+return `unsupported_host` / `unsupported_device`.
+
+### Host configuration and state
+
+The host reads its own files under the host config root (`~/.config/remoterf/host`
+by default, or `$REMOTERF_CONFIG_DIR`):
+
+- `<host config root>/integrations.json`: identical schema and defaults to the
+  lab file. When both `integrations.json` and `<host config root>/db/integrations`
+  are absent, integrations remain disabled and the host opens no supervisor or
+  ownership journal.
+- `<host config root>/db/integrations`: host-local ownership journal and cgroup
+  process registry (`ownership/` and `processes/`).
+- `<host config root>/poe_switch_password`: PoE switch password file used both
+  by `PoePluto` and by host startup/operator recovery (falls back to
+  `<remoterf root>/poe_switch_password` when the config root is the standard
+  `.../remoterf/host` directory).
+- `<host config root>/devices.yml`: PoE Pluto entries follow the exact same
+  `inventory_pluto` rules as the lab (`device_type: adalm_pluto`,
+  `init: {serial: "<hex>", poe: true, ip: "<ipv4>", poe_port: "<port>"}` plus
+  optional `poe_switch`, `poe_user`, and Pluto lockout keys).
+
+### Forwarding, authority, and safe-park
+
+The lab server forwards all seven `integration_*` Dynamic v2 methods for host
+devices over the existing `HostDynamicV2Proxy` / host tunnel `Invoke` path,
+enforcing integration request and response wire validation (plain JSON, no
+mutations, no reserved protocol keys, and the 64 KiB / 540 KiB reply budgets).
+The maximum `integration_fetch` chunk (384 KiB raw, 524,288 base64 characters)
+fits cleanly inside both the 100 MiB lab↔host gRPC tunnel frame limit and the
+768 KiB Global relay frame limit.
+
+Reservation authority and function-tag policy remain lab-governed:
+
+- The host checks `_check_blocked_tags` before integration dispatch, enforcing
+  lab-sent blocked tags (such as `+SIDECAR` or `TX`) for non-bypass holders.
+- Sidecars stop automatically when the reservation ends (`reservation_end`),
+  when a new holder starts (`reservation_start`), or when the host tunnel
+  disconnects; the host binding cuts PoE power (`power_down()`) before
+  releasing ownership or restoring native control, failing closed to
+  `recovery_required` on any power-off error.
+- On host startup, `initialize_integrations` runs before opening local devices,
+  cuts PoE power for any unresolved `adalm_pluto:serial:<hex>` owner, leaves
+  fenced radios offline during inventory reload, and fails closed if power-off
+  fails. Offline recovery uses the same operator CLI pointed at the host paths:
+
+```bash
+python -m remoterf_device_core.integrations.operator recover \
+  --state-dir ~/.config/remoterf/host/db/integrations \
+  --config-root ~/.config/remoterf/host
+```
+
+### Host Linux cgroup v2 requirement (user systemd)
+
+Just like the lab server, the host supervisor requires Linux cgroup v2 with an
+exclusive delegated subtree providing `pids` and `memory` controllers and
+`cgroup.kill`. When running `remoterf-host.service` as a lingering user service
+(`loginctl enable-linger <user>`), create a companion user unit with
+`Delegate=pids memory` (like the lab's `remoterf-integrations-cgroup.service`)
+that owns the delegated cgroup subtree and starts before `remoterf-host.service`:
+
+```ini
+# ~/.config/systemd/user/remoterf-integrations-cgroup.service
+[Unit]
+Description=Delegated cgroup v2 root for RemoteRF host integrations
+Before=remoterf-host.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Delegate=pids memory
+DelegateSubgroup=holder
+ExecStart=/bin/sh -c '\
+  cg="$(dirname "/sys/fs/cgroup$(awk -F: '\''$1=="0"{print $3}'\'' /proc/self/cgroup)")"; \
+  echo "+pids +memory" > "$cg/cgroup.subtree_control"; \
+  mkdir -p "$cg/apps"; \
+  echo "+pids +memory" > "$cg/apps/cgroup.subtree_control"'
+
+[Install]
+WantedBy=default.target
+```
+
+Then set `"cgroup_root"` in `~/.config/remoterf/host/integrations.json` to the
+resolved delegated subtree path (for example
+`/sys/fs/cgroup/user.slice/user-<uid>.slice/user@<uid>.service/app.slice/remoterf-integrations-cgroup.service/apps`,
+not a symlink — `CgroupSupervisor` opens `cgroup_root` with `O_NOFOLLOW`), and
+add `Requires=remoterf-integrations-cgroup.service` and
+`After=remoterf-integrations-cgroup.service` to `remoterf-host.service`.
+Verify that `cat <cgroup_root>/cgroup.subtree_control` lists both `pids` and
+`memory`, that `cat <cgroup_root>/cgroup.type` is `domain`, and that
+`remoterf-host.service` itself does **not** live inside `<cgroup_root>`.
+Keeping `remoterf-integrations-cgroup.service` separate with `RemainAfterExit=yes`
+preserves the cgroup root's kernel identity across `remoterf-host.service`
+restarts so startup reconciliation and offline recovery remain valid.
 
 Close invalidates public native handles immediately but retains real resources
 until active calls/workers end. A refused handoff leaves ordinary UHD usable.
