@@ -2672,6 +2672,25 @@ def test_h3_5_closed_loop_serial_mismatch_aborts_before_quiet_or_udp(tmp_path, m
     assert not (tmp_path / "h3_5").exists() or not list((tmp_path / "h3_5").iterdir())
 
 
+def test_new3_closed_loop_socket_failure_closes_owned_radio(tmp_path, monkeypatch):
+    """NEW-3 regression: if the UDP socket cannot be created, the worker-owned radio is closed."""
+    _key, key_b64 = _key_pair()
+    radio = FakePluto(fastlock=True)
+    closed: list[object] = []
+
+    def no_socket(*_args, **_kwargs):
+        raise OSError(24, "Too many open files")
+
+    monkeypatch.setattr(worker, "_connect_pluto", lambda _uri: radio)
+    monkeypatch.setattr(worker, "_close_radio", closed.append)
+    monkeypatch.setattr(worker.socket, "socket", no_socket)
+
+    job = _cl_job(port=9999, key_b64=key_b64, max_slots=4, slot_period_us=10_000)
+    with pytest.raises(OSError, match="Too many open files"):
+        worker.run_plan(job, artifacts_dir=tmp_path / "new3")
+    assert closed == [radio]
+    assert radio.tx_calls == []
+
 def test_new1_closed_loop_start_at_anchors_after_gain_raise_and_skips_redundant_rx_mute(tmp_path, monkeypatch):
     """NEW-1 regression (closed_loop): start_error_us & t_run_start follow gain write; RX-only skips redundant mute."""
     monkeypatch.setattr(worker, "_phy", lambda: FakePhy)

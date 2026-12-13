@@ -913,12 +913,14 @@ def run_closed_loop(
     bind_host = "::" if sock_family == socket.AF_INET6 else "0.0.0.0"
     ctrl_addr = (ctrl_host, ctrl_port)
 
-    sock = socket.socket(sock_family, socket.SOCK_DGRAM)
+    sock = None
     try:
+        sock = socket.socket(sock_family, socket.SOCK_DGRAM)
         sock.bind((bind_host, 0))
         sock.setblocking(False)
     except BaseException:
-        sock.close()
+        if sock is not None:
+            sock.close()
         if owned:
             _close_radio(radio)
         raise
