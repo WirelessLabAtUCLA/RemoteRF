@@ -1819,3 +1819,38 @@ def test_setup_parks_tx_lo_before_rate_change_and_skips_unchanged_rate(tmp_path)
     radio.events.clear()
     assert run_plan(job, radio=radio, artifacts_dir=tmp_path / "a3", clock=clock, sleep=clock.sleep)["ok"] is True
     assert not [ev for ev in radio.events if ev[0] == "sample_rate"]
+
+
+def test_start_at_anchors_slot_grid_despite_slow_tx_gain_write(tmp_path):
+    """Two radios started with one start_at_unix_ms must share one slot grid: a slow TX gain
+    write (a network attribute write on a PoE Pluto) must not shift the TX radio's slots."""
+    base_wall = 1_750_000_000.0
+    clock = FakeClock(step_s=0.00001)
+    start_clock = clock.now
+
+    def fake_wall() -> float:
+        return base_wall + (clock.now - start_clock)
+
+    target_ms = int((base_wall + 0.15) * 1000)
+    tx_wall_times: list[float] = []
+
+    class SlowGainPluto(FakePluto):
+        @FakePluto.tx_hardwaregain_chan0.setter
+        def tx_hardwaregain_chan0(self, value):
+            FakePluto.tx_hardwaregain_chan0.fset(self, value)
+            if float(value) > MIN_TX_GAIN_DB:
+                clock.now += 0.003  # 3 ms gain write
+
+        def tx(self, samples):
+            tx_wall_times.append(fake_wall())
+            super().tx(samples)
+
+    job = _make_job(channels=[915_000_000], schedule="i t0:p0 i i t0:p0", repeat=1, slot_period_us=10_000,
+                    start_at_unix_ms=target_ms, wall_clock=fake_wall)
+    summary = run_plan(job, radio=SlowGainPluto(fastlock=True), artifacts_dir=tmp_path / "a",
+                       clock=clock, wall_clock=fake_wall, sleep=clock.sleep)
+    assert summary["ok"] is True
+    assert summary["start_error_us"] >= 3000.0  # late by the gain write...
+    start = target_ms / 1000.0
+    # ...but the TX slots (1 and 4) still start on the shared grid, not 3 ms later.
+    assert [round((t - start) * 1000.0, 1) for t in tx_wall_times] == [10.0, 40.0]

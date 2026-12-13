@@ -1239,9 +1239,13 @@ def run_closed_loop(
                         t_run_start = clock()
                         t_run_wall_s = float(wall_clock())
                         if start_at_unix_ms is not None:
-                            start_error_us = round(
-                                (t_run_wall_s - (float(start_at_unix_ms) / 1000.0)) * 1_000_000.0, 3
-                            )
+                            start_s = float(start_at_unix_ms) / 1000.0
+                            start_error_us = round((t_run_wall_s - start_s) * 1_000_000.0, 3)
+                            # Anchor slot 0 on the shared start time, not on when this worker finished its own setup
+                            # (start wait, TX gain write): radios started with one start_at_unix_ms then share one
+                            # slot grid. Measured OTA: anchoring on setup end put two radios 1-3 ms apart.
+                            t_run_start -= t_run_wall_s - start_s
+                            t_run_wall_s = start_s
 
                         if gc.isenabled():
                             gc.disable()
@@ -1851,9 +1855,12 @@ def run_plan(
                     radio.tx_hardwaregain_chan0 = float(tx_gain_db)
                 t_run_start = clock()
                 if start_at_unix_ms is not None:
-                    start_error_us = round(
-                        (float(wall_clock()) - (float(start_at_unix_ms) / 1000.0)) * 1_000_000.0, 3
-                    )
+                    start_late_s = float(wall_clock()) - float(start_at_unix_ms) / 1000.0
+                    start_error_us = round(start_late_s * 1_000_000.0, 3)
+                    # Anchor slot 0 on the shared start time, not on when this worker finished its own setup
+                    # (start wait, TX gain write): radios started with one start_at_unix_ms then share one
+                    # slot grid. Measured OTA: anchoring on setup end put two radios 1-3 ms apart.
+                    t_run_start -= start_late_s
 
                 repeat_slots: list[tuple[str, int | None, str | None]] = []
                 for tok_kind, chan_idx, wf_name in parsed_tokens:
