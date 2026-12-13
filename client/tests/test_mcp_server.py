@@ -1,4 +1,5 @@
 import json
+import re
 import sys
 
 import anyio
@@ -8,6 +9,8 @@ pytest.importorskip("mcp")
 from mcp.client import Client  # noqa: E402
 
 from remoterf import mcp_server, ops  # noqa: E402
+
+_TX = re.compile(r"\btx\b|tx_|_tx|transmit|send_waveform|dds")
 
 API = {"handle": "Pluto_00@ucla", "device_type": "pluto", "class_name": "adi.Pluto",
        "import_line": "from remoterf.drivers.adalm_pluto import adi", "constructor": 'adi.Pluto(token="Pluto_00@ucla")',
@@ -140,21 +143,31 @@ def test_guide_example_resources_and_prompts(fake, monkeypatch):
     with mcp_server._lock:  # a lab call that hangs must not hold the guide
         assert "workflow" in _call(server, "remoterf_guide")[1]["topics"]
     assert "mcp" in _call(server, "remoterf_guide")[1]["topics"]
+    assert "sidecar" in _call(server, "remoterf_guide")[1]["topics"]
+    sidecar_guide = _call(server, "remoterf_guide", {"topic": "sidecar"})
+    assert sidecar_guide[0] is False and sidecar_guide[1]["text"].startswith("## sidecar\n")
+    assert "org.remoterf.pluto_fastslot" in sidecar_guide[1]["text"]
     assert _call(server, "remoterf_guide", {"topic": "nope"})[1]["error"]["code"] == "invalid_argument"
-    script = _call(server, "remoterf_example_script", {"handle": "Pluto_00@ucla", "recipe": "connect"})[1]
-    assert API["import_line"] in script["code"]
-    compile(script["code"], script["filename"], "exec")
+    for recipe in ("connect", "sidecar_health", "sidecar_rx_slots"):
+        script = _call(server, "remoterf_example_script", {"handle": "Pluto_00@ucla", "recipe": recipe})[1]
+        assert API["import_line"] in script["code"]
+        compile(script["code"], script["filename"], "exec")
+        assert not _TX.search(script["code"].lower())
+        if recipe.startswith("sidecar_"):
+            assert "org.remoterf.pluto_fastslot" in script["code"] and "app.stop()" in script["code"]
 
     async def body(c):
         guide = await c.read_resource("remoterf://guide")
         tokens = await c.read_resource("remoterf://docs/tokens")
+        sidecar = await c.read_resource("remoterf://docs/sidecar")
         api = await c.read_resource("remoterf://devices/Pluto_00@ucla/api")
         prompts = await c.list_prompts()
         prompt = await c.get_prompt("reserve-and-receive", {"device": "Pluto_00@ucla"})
-        return guide, tokens, api, prompts, prompt
+        return guide, tokens, sidecar, api, prompts, prompt
 
-    guide, tokens, api, prompts, prompt = _talk(server, body)
+    guide, tokens, sidecar, api, prompts, prompt = _talk(server, body)
     assert "## tokens" in guide.contents[0].text and tokens.contents[0].text.startswith("## tokens")
+    assert sidecar.contents[0].text.startswith("## sidecar")
     assert json.loads(api.contents[0].text) == API
     assert [p.name for p in prompts.prompts] == ["reserve-and-receive", "explain-my-reservations"]
     assert "Pluto_00@ucla" in prompt.messages[0].content.text

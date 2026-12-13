@@ -1,19 +1,26 @@
 """`remoterf guide|api|example|skill` and the pure guide()/example_script()."""
 
+import ast
 import json
 import re
+import sys
+import types
+from pathlib import Path
 
 import pytest
 
-from remoterf import agent_docs, ops
+from remoterf import agent_docs, mcp_server, ops
 from remoterf.agent_docs import RECIPES, example_script, guide, main
 
 _TX = re.compile(r"\btx\b|tx_|_tx|transmit|send_waveform|dds")
+_TX_SCHEDULE = re.compile(r"\b[tl][0-7]:")
 
 
 def test_guide_topics_and_sections():
     whole = guide()
-    assert whole["topic"] is None and whole["topics"] == ["workflow", "tokens", "cli", "python", "mcp", "safety", "errors"]
+    assert whole["topic"] is None and whole["topics"] == [
+        "workflow", "tokens", "cli", "python", "mcp", "sidecar", "safety", "errors",
+    ]
     for topic in whole["topics"]:
         part = guide(topic.upper())
         assert part["topic"] == topic and part["text"].startswith(f"## {topic}\n") and part["text"] in whole["text"]
@@ -27,6 +34,39 @@ def test_guide_covers_every_exit_code_and_mcp_tool():
     assert all(code in errors for code in ops.EXIT_CODES)
     tools = json.loads((agent_docs.GUIDE_PATH.parent / "mcp_tools.json").read_text())["tools"]
     assert all(f"`{t['name']}`" in mcp for t in tools)
+
+
+def test_guide_sidecar_section_and_cross_references():
+    sidecar = guide("sidecar")["text"]
+    for token in (
+        "org.remoterf.pluto_fastslot",
+        "slotted",
+        "closed_loop",
+        "+SIDECAR",
+        "no_schema_v2",
+        "start_at_unix_ms",
+        "slot_period_us",
+        "action_timeout_s",
+        "FastLock",
+        "rx_samples",
+        "tx_offset_us",
+        "127.0.0.1",
+        "late_skip",
+        "overrun",
+        "missed_decision",
+        "app.stop()",
+        "explicit approval",
+    ):
+        assert token in sidecar, f"missing {token!r} in sidecar guide"
+    blocks = re.findall(r"```python\n(.*?)```", sidecar, re.S)
+    assert len(blocks) == 2
+    for idx, block in enumerate(blocks):
+        compile(block, f"sidecar_block_{idx}.py", "exec")
+        assert "app.stop()" in block and "finally:" in block
+    assert "sidecar" in guide("workflow")["text"]
+    assert "sidecar" in guide("python")["text"]
+    assert "sidecar" in guide("mcp")["text"]
+    assert "sidecar" in guide("safety")["text"]
 
 
 @pytest.mark.parametrize("recipe", RECIPES)
@@ -134,3 +174,138 @@ def test_api_text_strips_terminal_escapes(monkeypatch, capsys):
     monkeypatch.setattr(ops, "device_api", lambda s, h: evil)
     assert main(["api", "Pluto_00@ucla"]) == 0
     assert "\x1b" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("device_type", ["pluto", "adalm_pluto"])
+def test_sidecar_recipes_render_and_execute_receive_only(device_type, monkeypatch, capsys):
+    for recipe in ("sidecar_health", "sidecar_rx_slots"):
+        ex = example_script(device_type, "Pluto", "Pluto_05@ucla", recipe, token_ref="99")
+        code = ex["code"]
+        compile(code, ex["filename"], "exec")
+        assert ex["filename"] == f"{device_type}_{recipe}.py"
+        assert "from remoterf.drivers.adalm_pluto import adi" in code
+        assert "from remoterf.integrations import App" in code
+        assert '"org.remoterf.pluto_fastslot"' in code and '"slotted"' in code
+        assert "app.start()" in code and "app.stop()" in code and "app.close()" in code
+        assert not _TX.search(code.lower())
+        assert not _TX_SCHEDULE.search(code)
+        assert "reservation 99" in ex["run_instructions"] and "+SIDECAR" in ex["run_instructions"]
+
+        events = []
+
+        class FakePluto:
+            def __init__(self, *, token):
+                events.append(("pluto", token))
+                self.token = token
+
+        class FakeApp:
+            def __init__(self, radio, integration_id, profile, **cfg):
+                events.append(("app_init", integration_id, profile, cfg))
+                self.cfg = cfg
+
+            def start(self):
+                events.append(("start",))
+
+            def call(self, action, **params):
+                events.append(("call", action, params))
+                if action == "health":
+                    return {"ready": True, "worker_alive": True, "fastlock": True}
+                return {"ok": True, "slots": 4, "fastlock": True, "artifacts": ["run-0001.csv"]}
+
+            def fetch(self, name):
+                events.append(("fetch", name))
+                return (
+                    "slot,start_us,kind,channel,waveform,energy_dbfs,detect_peak,detect_offset,detect_waveform,retune_us,overrun,reason\n"
+                    "0,0.0,rx,0,,-52.0,,,,0.0,0,\n"
+                    "1,10000.0,rx,1,,-48.0,,,,50.0,0,\n"
+                    "2,20000.0,idle,,,,,,,0.0,1,late_skip\n"
+                ).encode("utf-8")
+
+            def stop(self):
+                events.append(("stop",))
+
+            def close(self):
+                events.append(("close",))
+
+        fake_adi_mod = types.ModuleType("remoterf.drivers.adalm_pluto")
+        fake_adi_mod.adi = types.SimpleNamespace(Pluto=FakePluto)
+        fake_int_mod = types.ModuleType("remoterf.integrations")
+        fake_int_mod.App = FakeApp
+        monkeypatch.setitem(sys.modules, "remoterf.drivers.adalm_pluto", fake_adi_mod)
+        monkeypatch.setitem(sys.modules, "remoterf.integrations", fake_int_mod)
+        monkeypatch.delenv("REMOTERF_TOKEN", raising=False)
+
+        exec(compile(code, ex["filename"], "exec"), {})
+        out = capsys.readouterr().out
+        assert events[0] == ("pluto", "Pluto_05@ucla")
+        assert events[1][0:3] == ("app_init", "org.remoterf.pluto_fastslot", "slotted")
+        assert events[-2:] == [("stop",), ("close",)]
+        if recipe == "sidecar_health":
+            assert ("call", "health", {}) in events
+            assert "fastlock" in out
+        else:
+            assert ("call", "run", {}) in events
+            assert ("fetch", "run-0001.csv") in events
+            assert events.index(("fetch", "run-0001.csv")) < events.index(("stop",))
+            assert "artifact=run-0001.csv" in out and "late_skips=1" in out
+            assert "ch0 (915 MHz)" in out and "ch1 (916 MHz)" in out
+
+
+@pytest.mark.parametrize("device_type", ["usrp", "hackrf", "adalm_pluto_mimo", "acme_scope"])
+@pytest.mark.parametrize("recipe", ["sidecar_health", "sidecar_rx_slots"])
+def test_sidecar_recipes_fall_back_on_non_pluto(device_type, recipe):
+    ex = example_script(device_type, None, "Dev_0@ucla", recipe)
+    compile(ex["code"], ex["filename"], "exec")
+    assert ex["filename"] == f"{device_type}_connect.py"
+    assert "org.remoterf.pluto_fastslot" in ex["run_instructions"]
+    assert "App(" not in ex["code"]
+    assert not _TX.search(ex["code"].lower())
+
+
+def test_mcp_catalogue_and_server_consistency_without_mcp_extra():
+    catalogue = {spec["name"]: spec for spec in mcp_server.tool_catalogue()}
+    assert "sidecar" in mcp_server._INSTRUCTIONS
+
+    ex_spec = catalogue["remoterf_example_script"]
+    recipe_prop = ex_spec["input_schema"]["properties"]["recipe"]
+    assert recipe_prop["enum"] == list(RECIPES)
+    for name in RECIPES:
+        assert name in ex_spec["description"]
+    assert "receive-only" in ex_spec["description"].lower()
+
+    api_desc = catalogue["remoterf_device_api"]["description"]
+    assert "org.remoterf.pluto_fastslot" in api_desc
+    assert "App(" in api_desc and ".start()" in api_desc and "no_schema_v2" in api_desc
+
+    topics = guide()["topics"]
+    guide_topic_desc = catalogue["remoterf_guide"]["input_schema"]["properties"]["topic"]["description"]
+    for topic in topics:
+        assert topic in guide_topic_desc
+
+    # Inspect build_server() handlers in mcp_server.py AST so shape and Literal drift is caught
+    # even when the optional `mcp` extra is not installed.
+    src = Path(mcp_server.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    build_fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "build_server")
+    handlers = {n.name: n for n in build_fn.body if isinstance(n, ast.FunctionDef) and n.name.startswith("remoterf_")}
+    assert set(handlers) == set(catalogue)
+
+    for name, spec in catalogue.items():
+        fn = handlers[name]
+        args = fn.args.args
+        n_req = len(args) - len(fn.args.defaults)
+        req_params = sorted(
+            ("from" if a.arg == "from_" else a.arg) for a in args[:n_req]
+        )
+        assert req_params == sorted(spec["input_schema"].get("required", []))
+        param_names = {("from" if a.arg == "from_" else a.arg) for a in args}
+        assert param_names == set(spec["input_schema"]["properties"])
+
+    ex_fn = handlers["remoterf_example_script"]
+    recipe_arg = next(a for a in ex_fn.args.args if a.arg == "recipe")
+    assert isinstance(recipe_arg.annotation, ast.Subscript)
+    assert isinstance(recipe_arg.annotation.value, ast.Name) and recipe_arg.annotation.value.id == "Literal"
+    lit_vals = [elt.value for elt in recipe_arg.annotation.slice.elts]
+    assert lit_vals == list(RECIPES) == recipe_prop["enum"]
+    for topic in topics:
+        assert topic in src

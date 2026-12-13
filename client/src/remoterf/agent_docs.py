@@ -22,7 +22,8 @@ import shutil
 import sys
 from pathlib import Path
 
-RECIPES = ("connect", "rx_once", "rx_spectrum")
+RECIPES = ("connect", "rx_once", "rx_spectrum", "sidecar_health", "sidecar_rx_slots")
+_SIDECAR_RECIPES = ("sidecar_health", "sidecar_rx_slots")
 GUIDE_PATH = Path(__file__).with_name("data") / "agent_guide.md"
 _SECTION = re.compile(r"^## (\S+)\n", re.M)
 _BEGIN, _END = "<!-- remoterf:begin -->", "<!-- remoterf:end -->"
@@ -87,42 +88,128 @@ def example_script(device_type, class_name, handle, recipe, token_ref=None, impo
     if family is None and {"sample_rate", "rx_lo", "rx_buffer_size", "rx"} <= set(methods):
         family = "adi"  # a lab's own driver with the Pluto (pyadi-iio) receive API
     note = ""
+    if recipe in _SIDECAR_RECIPES and device_type not in ("pluto", "adalm_pluto"):
+        note = (f"The Pluto sidecar (org.remoterf.pluto_fastslot) only runs on configured PoE ADALM-Pluto devices, "
+                f"not {device_type}: this script connects instead. ")
+        recipe = "connect"
     if family is None and recipe != "connect":
         note = f"No {recipe} recipe for {device_type} devices yet: this script connects and lists the driver's API. "
         recipe = "connect"
-    rx = recipe != "connect"
+    sidecar = recipe in _SIDECAR_RECIPES
+    rx = recipe in ("rx_once", "rx_spectrum")
     what = {"connect": "connect and show the device settings",
             "rx_once": "receive N samples and print their mean power",
-            "rx_spectrum": "receive N samples and print the strongest frequencies"}[recipe]
+            "rx_spectrum": "receive N samples and print the strongest frequencies",
+            "sidecar_health": "start the Pluto sidecar (slotted profile), print health, and stop",
+            "sidecar_rx_slots": "run a receive-only slotted schedule across two channels and summarize the CSV"}[recipe]
 
     lines = [f'"""RemoteRF {recipe} script, device type {device_type}: {what}. Receive only.',
              "", "Run it inside the reservation window. TOKEN defaults to the device handle,",
-             "which needs a saved RemoteRF login; set REMOTERF_TOKEN to use a token instead.", '"""',
-             "import os", ""]
+             "which needs a saved RemoteRF login; set REMOTERF_TOKEN to use a token instead.", '"""']
+    if recipe == "sidecar_rx_slots":
+        lines += ["import csv", "import io", "import os", ""]
+    else:
+        lines += ["import os", ""]
     if rx:
         lines.append("import numpy as np")
-    if device_type in fixed:
-        lines += [import_line, "", f"TOKEN = os.environ.get(\"REMOTERF_TOKEN\", {str(handle)!r})"]
+    if sidecar:
+        note = ("Requires a sidecar-enabled PoE ADALM-Pluto and +SIDECAR access "
+                "(other devices refuse start(); see `remoterf guide sidecar`). ")
+        lines += [import_line, "from remoterf.integrations import App", "",
+                  f'TOKEN = os.environ.get("REMOTERF_TOKEN", {str(handle)!r})']
+        if recipe == "sidecar_health":
+            lines += [
+                "CHANNELS = [915_000_000]  # Hz",
+                "",
+                f"sdr = {cls}(token=TOKEN)",
+                "app = App(",
+                "    sdr,",
+                '    "org.remoterf.pluto_fastslot",',
+                '    "slotted",',
+                "    channels=CHANNELS,",
+                '    schedule="r0",',
+                ")",
+                "try:",
+                "    app.start()",
+                '    print(app.call("health"))',
+                "finally:",
+                "    try:",
+                "        app.stop()",
+                "    finally:",
+                "        app.close()",
+            ]
+        else:
+            lines += [
+                "CHANNELS = [915_000_000, 916_000_000]  # Hz",
+                "RATE = 2_000_000  # samples per second",
+                "SLOT_SAMPLES = 4096",
+                "SLOT_PERIOD_US = 10_000",
+                "RX_GAIN_DB = 30.0",
+                'SCHEDULE = "r0 r1"',
+                "REPEAT = 20",
+                "",
+                f"sdr = {cls}(token=TOKEN)",
+                "app = App(",
+                "    sdr,",
+                '    "org.remoterf.pluto_fastslot",',
+                '    "slotted",',
+                "    channels=CHANNELS,",
+                "    sample_rate=RATE,",
+                "    slot_samples=SLOT_SAMPLES,",
+                "    slot_period_us=SLOT_PERIOD_US,",
+                "    rx_gain_db=RX_GAIN_DB,",
+                "    schedule=SCHEDULE,",
+                "    repeat=REPEAT,",
+                ")",
+                "try:",
+                "    app.start()",
+                '    result = app.call("run")',
+                '    artifact = result["artifacts"][0]',
+                '    rows = list(csv.DictReader(io.StringIO(app.fetch(artifact).decode("utf-8"))))',
+                '    overruns = sum(int(row["overrun"]) for row in rows if row.get("overrun"))',
+                '    late_skips = sum(1 for row in rows if row.get("reason") == "late_skip")',
+                "    print(",
+                '        f"artifact={artifact} rows={len(rows)} fastlock={result[\'fastlock\']} "',
+                '        f"overruns={overruns} late_skips={late_skips}"',
+                "    )",
+                "    for ch_idx, freq_hz in enumerate(CHANNELS):",
+                "        energies = [",
+                '            float(row["energy_dbfs"])',
+                "            for row in rows",
+                '            if row.get("channel") == str(ch_idx) and row.get("energy_dbfs")',
+                "        ]",
+                "        if energies:",
+                "            mean_dbfs = sum(energies) / len(energies)",
+                '            print(f"ch{ch_idx} ({freq_hz / 1e6:g} MHz): {len(energies)} rx slots, mean {mean_dbfs:.1f} dBFS")',
+                "finally:",
+                "    try:",
+                "        app.stop()",
+                "    finally:",
+                "        app.close()",
+            ]
     else:
-        lines += ["from remoterf.drivers import ensure_driver", "",
-                  f"TOKEN = os.environ.get(\"REMOTERF_TOKEN\", {str(handle)!r})",
-                  "ensure_driver(token=TOKEN)  # installs this device's driver once per machine",
-                  f"{import_line}  # noqa: E402"]
-    if rx:
-        lines += ["FREQ = 915_000_000  # Hz", "RATE = 2_000_000  # samples per second", "N = 4096"]
-    lines += ["", f"sdr = {cls}(token=TOKEN)", "try:"]
-    body = (capture[family] + ["x = np.asarray(samples)", "x = x[0] if x.ndim > 1 else x"]) if rx else show[family]
-    if recipe == "rx_once":
-        body += ["power = 10 * np.log10(np.mean(np.abs(x) ** 2) + 1e-20)",
-                 'print(f"{x.size} samples at {FREQ / 1e6:g} MHz, mean power {power:.1f} dB")']
-    elif recipe == "rx_spectrum":
-        body += ["psd = 20 * np.log10(np.abs(np.fft.fftshift(np.fft.fft(x * np.hanning(x.size)))) / x.size + 1e-20)",
-                 "freqs = FREQ + np.fft.fftshift(np.fft.fftfreq(x.size, 1 / RATE))",
-                 "for i in np.argsort(psd)[::-1][:5]:",
-                 '    print(f"{freqs[i] / 1e6:10.4f} MHz  {psd[i]:6.1f} dB")']
-    lines += ["    " + line for line in body]
-    lines += ["finally:"]
-    lines += ["    sdr.rx_destroy_buffer()"] if cls == "adi.Pluto" else ['    if hasattr(sdr, "close"):', "        sdr.close()"]
+        if device_type in fixed:
+            lines += [import_line, "", f"TOKEN = os.environ.get(\"REMOTERF_TOKEN\", {str(handle)!r})"]
+        else:
+            lines += ["from remoterf.drivers import ensure_driver", "",
+                      f"TOKEN = os.environ.get(\"REMOTERF_TOKEN\", {str(handle)!r})",
+                      "ensure_driver(token=TOKEN)  # installs this device's driver once per machine",
+                      f"{import_line}  # noqa: E402"]
+        if rx:
+            lines += ["FREQ = 915_000_000  # Hz", "RATE = 2_000_000  # samples per second", "N = 4096"]
+        lines += ["", f"sdr = {cls}(token=TOKEN)", "try:"]
+        body = (capture[family] + ["x = np.asarray(samples)", "x = x[0] if x.ndim > 1 else x"]) if rx else show[family]
+        if recipe == "rx_once":
+            body += ["power = 10 * np.log10(np.mean(np.abs(x) ** 2) + 1e-20)",
+                     'print(f"{x.size} samples at {FREQ / 1e6:g} MHz, mean power {power:.1f} dB")']
+        elif recipe == "rx_spectrum":
+            body += ["psd = 20 * np.log10(np.abs(np.fft.fftshift(np.fft.fft(x * np.hanning(x.size)))) / x.size + 1e-20)",
+                     "freqs = FREQ + np.fft.fftshift(np.fft.fftfreq(x.size, 1 / RATE))",
+                     "for i in np.argsort(psd)[::-1][:5]:",
+                     '    print(f"{freqs[i] / 1e6:10.4f} MHz  {psd[i]:6.1f} dB")']
+        lines += ["    " + line for line in body]
+        lines += ["finally:"]
+        lines += ["    sdr.rx_destroy_buffer()"] if cls == "adi.Pluto" else ['    if hasattr(sdr, "close"):', "        sdr.close()"]
 
     filename = f"{device_type}_{recipe}.py"
     ref = f" (reservation {token_ref})" if token_ref else ""

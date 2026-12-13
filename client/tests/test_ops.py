@@ -458,6 +458,7 @@ def test_device_api_reads_the_idl_without_a_reservation(lab, monkeypatch):
     assert (out["class_name"], out["import_line"], out["constructor"]) == (
         "adi.Pluto", "from remoterf.drivers.adalm_pluto import adi", "sdr = adi.Pluto(token='Pluto_A@ucla')")
     assert [(m["name"], m["kind"]) for m in out["methods"]] == [("rx_lo", "getter"), ("rx_lo", "setter"), ("rx", "call")]
+    assert "integrations" not in out
     assert ops.driver_usage("gps")["import_line"] == "from remoterf.drivers.gps import Gps"
     assert ops.driver_usage("GPS")["constructor_template"] == "dev = GPS(token={token!r})"  # any name the installer takes
     assert ops.driver_usage("class")["import_line"] is None
