@@ -36,6 +36,7 @@ from . import control
 from .validator import (
     CLOSED_LOOP_PROFILE,
     DUTY_WINDOW_SLOTS,
+    HELLO_TIMEOUT_S,
     MAX_IQ_AMPLITUDE,
     MIN_TX_GAIN_DB,
     decode_waveform,
@@ -52,13 +53,17 @@ RX_FULL_SCALE = 2048.0  # 12-bit signed AD9361 ADC full scale in pyadi-iio
 MIN_ENERGY_DBFS = -120.0
 WORKER_POLL_INTERVAL_S = 0.005
 MAX_SLEEP_SLICE_S = 0.01
+START_ALIGN_FINE_WINDOW_S = 0.003
+START_ALIGN_FINE_SLEEP_S = 0.0005
+START_ALIGN_SPIN_WINDOW_S = 0.0005
 WORKER_DEADLINE_MARGIN_S = 3.5
 MAX_RF_BANDWIDTH_HZ = 56_000_000
 HELLO_INTERVAL_S = 0.1
-HELLO_TIMEOUT_S = 5.0
 MAX_DECISION_LEAD_SLOTS = 1024
 END_REPEAT_COUNT = 3
 MAX_DRAIN_PER_CALL = 256
+_CLOSED_LOOP_CSV_FLUSH_BATCH = 256
+_CLOSED_LOOP_CSV_FLUSH_SLACK_S = 0.002
 ARTIFACT_NAME_RE = re.compile(r"run-\d{4,}\.csv")
 JOB_NAME_RE = re.compile(r"run-(\d{4,})\.json")
 _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
@@ -382,7 +387,12 @@ def detect_waveforms(rx_samples: np.ndarray, detector):
     return per_wf, best_name, best_peak, best_offset
 
 
-def _validate_job_common(job: dict, *, wall_clock=time.time):
+def _validate_job_common(
+    job: dict,
+    *,
+    wall_clock=time.time,
+    check_start_at_clock: bool = True,
+):
     if type(job) is not dict:
         raise ValueError("job payload must be an object")
     selector = validate_selector(job.get("selector"))
@@ -396,8 +406,59 @@ def _validate_job_common(job: dict, *, wall_clock=time.time):
         action_timeout_s=action_timeout_s,
         adapter_options=job.get("adapter_options"),
         wall_clock=wall_clock,
+        check_start_at_clock=check_start_at_clock,
     )
     return selector, limits, adapter_opts, cfg, float(action_timeout_s)
+
+
+def _wait_for_start_at(
+    target_wall_s: float,
+    *,
+    clock,
+    wall_clock,
+    sleep,
+    job_deadline_s: float,
+    check_stop_and_deadline,
+    on_poll=None,
+) -> bool:
+    """Wait until wall_clock() >= target_wall_s with coarse sleeps then fine/spin approach.
+
+    Uses coarse slices (<= MAX_SLEEP_SLICE_S) until ~3 ms before target_wall_s, then short
+    sleeps (<= 0.5 ms) and a brief spin (< 0.5 ms on real time.sleep) so slot-0 start error
+    is typically < 0.5 ms while stop/deadline/parent/heartbeat checks keep running.
+    Returns True if on_poll() signals early termination (e.g. controller heartbeat lost).
+    """
+    real_sleep = sleep is time.sleep
+    coarse_cutoff = START_ALIGN_FINE_WINDOW_S + 0.0001
+    fine_cutoff = START_ALIGN_SPIN_WINDOW_S + 0.0001
+    while True:
+        check_stop_and_deadline()
+        if on_poll is not None and on_poll():
+            return True
+        rem_wall = target_wall_s - float(wall_clock())
+        if rem_wall <= 0.0:
+            return False
+        rem_deadline = max(0.0, job_deadline_s - clock())
+        if rem_wall > coarse_cutoff:
+            step = min(
+                rem_wall - START_ALIGN_FINE_WINDOW_S,
+                MAX_SLEEP_SLICE_S,
+                rem_deadline,
+            )
+            if step > 0.0:
+                sleep(step)
+        elif rem_wall > fine_cutoff:
+            step = min(
+                rem_wall - START_ALIGN_SPIN_WINDOW_S,
+                START_ALIGN_FINE_SLEEP_S,
+                rem_deadline,
+            )
+            if step > 0.0:
+                sleep(step)
+        elif not real_sleep:
+            step = min(rem_wall, 0.0001, rem_deadline)
+            if step > 0.0:
+                sleep(step)
 
 
 def _verify_serial(radio, expected_serial: str) -> str:
@@ -554,7 +615,9 @@ def _setup_radio_and_fastlock(
 
 def run_probe(job: dict, *, radio=None) -> dict:
     """Validate job, verify Pluto serial, check FastLock support, leave radio quiet."""
-    selector, _limits, _opts, _cfg, _action_timeout_s = _validate_job_common(job)
+    selector, _limits, _opts, _cfg, _action_timeout_s = _validate_job_common(
+        job, check_start_at_clock=False
+    )
     owned = radio is None
     if owned:
         radio = _connect_pluto(selector["uri"])
@@ -839,6 +902,53 @@ def run_closed_loop(
 
     last_valid_rx_s: float | None = None
     pending_decisions: dict[int, tuple[control.Decision, float]] = {}
+    pending_csv_rows: list[tuple] = []
+    power_scales = [float(MAX_IQ_AMPLITUDE) * (10.0 ** (p / 20.0)) for p in power_levels_db]
+    tx_buf = np.zeros(slot_samples, dtype=np.complex64)
+    prev_tx_len = 0
+    action_names = control.ACTION_NAMES
+    reason_names = control.REASON_NAMES
+    rx_fs_sq = RX_FULL_SCALE * RX_FULL_SCALE
+
+    def _flush_csv_rows() -> None:
+        if not pending_csv_rows or csv_stream is None:
+            return
+        writer = csv_stream.writerow
+        for (
+            row_s,
+            row_start_us,
+            row_act,
+            row_reason,
+            row_ch,
+            row_mcs,
+            row_pwr,
+            row_plen,
+            row_energy,
+            row_rx_ok,
+            row_snr,
+            row_lead,
+            row_duty,
+            row_retune,
+            row_overrun,
+        ) in pending_csv_rows:
+            writer([
+                row_s,
+                f"{row_start_us:.3f}",
+                action_names[row_act],
+                reason_names[row_reason],
+                "" if row_ch is None else row_ch,
+                row_mcs,
+                row_pwr,
+                row_plen,
+                "" if row_energy is None else f"{row_energy:.3f}",
+                1 if row_rx_ok else 0,
+                "" if math.isnan(row_snr) else f"{row_snr:.3f}",
+                "" if row_lead is None else f"{row_lead:.3f}",
+                row_duty,
+                f"{row_retune:.3f}",
+                row_overrun,
+            ])
+        pending_csv_rows.clear()
 
     def _drain_socket(min_slot: int) -> None:
         nonlocal last_valid_rx_s, bad_datagrams, late_decisions
@@ -876,7 +986,13 @@ def run_closed_loop(
     def _mute_now() -> None:
         radio.tx_hardwaregain_chan0 = MIN_TX_GAIN_DB
 
-    def _wait_for_target_monotone(target_s: float, *, check_heartbeat: bool, min_slot: int) -> tuple[float, bool]:
+    def _wait_for_target_monotone(
+        target_s: float,
+        *,
+        check_heartbeat: bool,
+        min_slot: int,
+        flush_csv: bool = False,
+    ) -> tuple[float, bool]:
         while True:
             _check_stop_and_deadline()
             _drain_socket(min_slot)
@@ -887,6 +1003,12 @@ def run_closed_loop(
             remaining = target_s - now
             if remaining <= 0.0:
                 return now, False
+            if flush_csv and pending_csv_rows and remaining > _CLOSED_LOOP_CSV_FLUSH_SLACK_S:
+                _flush_csv_rows()
+                now = clock()
+                remaining = target_s - now
+                if remaining <= 0.0:
+                    return now, False
             step = min(remaining, MAX_SLEEP_SLICE_S, max(0.0, job_deadline_s - now))
             if step > 0.0:
                 sleep(step)
@@ -922,7 +1044,7 @@ def run_closed_loop(
                     key,
                     run_nonce,
                     control.Hello(
-                        slot_period_us=int(round(slot_period_us)),
+                        slot_period_us=int(slot_period_us),
                         channels=len(channels),
                         power_levels=len(power_levels_db),
                         max_payload=max_payload,
@@ -956,20 +1078,23 @@ def run_closed_loop(
 
                 # Optional wall-clock start alignment (radio stays quiet while waiting).
                 if end_reason is None and start_at_unix_ms is not None:
-                    target_wall_s = float(start_at_unix_ms) / 1000.0
-                    while True:
-                        _check_stop_and_deadline()
+                    def _poll_start_wait() -> bool:
                         _drain_socket(0)
                         if _heartbeat_stale(clock()):
                             _mute_now()
-                            end_reason = "controller_lost"
-                            break
-                        rem_wall = target_wall_s - float(wall_clock())
-                        if rem_wall <= 0.0:
-                            break
-                        step = min(rem_wall, MAX_SLEEP_SLICE_S, max(0.0, job_deadline_s - clock()))
-                        if step > 0.0:
-                            sleep(step)
+                            return True
+                        return False
+
+                    if _wait_for_start_at(
+                        float(start_at_unix_ms) / 1000.0,
+                        clock=clock,
+                        wall_clock=wall_clock,
+                        sleep=sleep,
+                        job_deadline_s=job_deadline_s,
+                        check_stop_and_deadline=_check_stop_and_deadline,
+                        on_poll=_poll_start_wait,
+                    ):
+                        end_reason = "controller_lost"
 
                 if end_reason is None:
                     _check_stop_and_deadline()
@@ -978,11 +1103,6 @@ def run_closed_loop(
                         _mute_now()
                         end_reason = "controller_lost"
                     else:
-                        if tx_allowed:
-                            radio.tx_hardwaregain_chan0 = float(tx_gain_db)
-                        else:
-                            radio.tx_hardwaregain_chan0 = MIN_TX_GAIN_DB
-
                         period_s = float(slot_period_us) / 1_000_000.0
                         t_run_start = clock()
                         t_run_wall_s = float(wall_clock())
@@ -990,17 +1110,22 @@ def run_closed_loop(
                             start_error_us = round(
                                 (t_run_wall_s - (float(start_at_unix_ms) / 1000.0)) * 1_000_000.0, 3
                             )
+                        if tx_allowed:
+                            radio.tx_hardwaregain_chan0 = float(tx_gain_db)
+                        else:
+                            radio.tx_hardwaregain_chan0 = MIN_TX_GAIN_DB
 
                         for _ in range(max_slots):
                             s = slot_idx
                             scheduled_s = t_run_start + s * period_s
                             actual_s, lost = _wait_for_target_monotone(
-                                scheduled_s, check_heartbeat=True, min_slot=s
+                                scheduled_s, check_heartbeat=True, min_slot=s, flush_csv=True
                             )
                             if lost:
                                 end_reason = "controller_lost"
                                 break
 
+                            # Drain UDP socket immediately before looking up this slot's decision.
                             _drain_socket(s)
                             now_slot = clock()
                             if _heartbeat_stale(now_slot):
@@ -1008,22 +1133,8 @@ def run_closed_loop(
                                 end_reason = "controller_lost"
                                 break
                             actual_s = now_slot
-
-                            if prev_slot_start_s is not None:
-                                achieved_periods_us.append(max(0.0, (actual_s - prev_slot_start_s) * 1_000_000.0))
-                            prev_slot_start_s = actual_s
-                            start_us = max(0.0, (actual_s - t_run_start) * 1_000_000.0)
-                            slot_start_unix_us = max(
-                                0, int(round((t_run_wall_s + (actual_s - t_run_start)) * 1_000_000.0))
-                            )
-
-                            # Drop decisions for already-started slots.
-                            if pending_decisions:
-                                for stale_slot in [k for k in pending_decisions if k < s]:
-                                    del pending_decisions[stale_slot]
-
                             dec_entry = pending_decisions.pop(s, None)
-                            decision_lead_us: float | None = None
+
                             dec: control.Decision | None = None
                             chosen_act = control.ACT_IDLE
                             chosen_reason = control.REASON_OK
@@ -1039,8 +1150,7 @@ def run_closed_loop(
                                     chosen_act = control.ACT_IDLE
                                     chosen_ch = None
                             else:
-                                dec, rx_time_s = dec_entry
-                                decision_lead_us = round((actual_s - rx_time_s) * 1_000_000.0, 3)
+                                dec = dec_entry[0]
                                 if dec.act == control.ACT_IDLE:
                                     chosen_act = control.ACT_IDLE
                                     chosen_reason = control.REASON_OK
@@ -1085,9 +1195,6 @@ def run_closed_loop(
                             snr_db = float("nan")
                             rx_ok_flag = False
                             rx_frame = None
-                            csv_mcs: int | str = ""
-                            csv_pwr_idx: int | str = ""
-                            csv_payload_len: int | str = ""
                             controller_lost_mid_slot = False
 
                             if chosen_act == control.ACT_TX:
@@ -1101,16 +1208,22 @@ def run_closed_loop(
                                     payload=dec.payload,
                                 )
                                 iq = np.asarray(phy_mod.modulate(frame, sps), dtype=np.complex128).ravel()
-                                if iq.size > slot_samples or not np.isfinite(iq).all():
+                                if iq.size > slot_samples:
                                     raise RuntimeError("PHY modulate produced invalid waveform")
                                 if iq.size > 0:
-                                    peak = float(np.max(np.abs(iq)))
-                                    if peak > 1.0:
-                                        iq = iq / peak
-                                pwr_db = power_levels_db[dec.pwr_idx]
-                                scale = float(MAX_IQ_AMPLITUDE) * (10.0 ** (pwr_db / 20.0))
-                                tx_buf = np.zeros(slot_samples, dtype=np.complex64)
-                                tx_buf[: iq.size] = (iq * scale).astype(np.complex64)
+                                    iq_p = float(np.vdot(iq, iq).real)
+                                    if not math.isfinite(iq_p) and not np.isfinite(iq).all():
+                                        raise RuntimeError("PHY modulate produced invalid waveform")
+                                    peak_sq = float(np.max(iq.real * iq.real + iq.imag * iq.imag))
+                                    if not math.isfinite(peak_sq):
+                                        raise RuntimeError("PHY modulate produced invalid waveform")
+                                    if peak_sq > 1.0:
+                                        iq = iq / math.sqrt(peak_sq)
+                                scale = power_scales[dec.pwr_idx]
+                                tx_buf[: iq.size] = iq * scale
+                                if iq.size < prev_tx_len:
+                                    tx_buf[iq.size : prev_tx_len] = 0.0
+                                prev_tx_len = iq.size
 
                                 lost_before_tx = False
                                 if tx_offset_s > 0.0:
@@ -1129,24 +1242,28 @@ def run_closed_loop(
                                     chosen_act = control.ACT_IDLE
                                     chosen_reason = control.REASON_HEARTBEAT_STALE
                                     chosen_ch = None
-                                    duty_in_win = duty.record(False)
-                                    idle_count += 1
                                     controller_lost_mid_slot = True
                                 else:
                                     radio.tx(tx_buf)
-                                    duty_in_win = duty.record(True)
-                                    tx_count += 1
-                                    csv_mcs = dec.mcs
-                                    csv_pwr_idx = dec.pwr_idx
-                                    csv_payload_len = len(dec.payload)
                             elif chosen_act == control.ACT_LISTEN:
                                 assert chosen_ch is not None
                                 retune_us = tune_channel(chosen_ch)
                                 _check_stop_and_deadline()
                                 samples = np.asarray(radio.rx(), dtype=np.complex128).ravel()
-                                if samples.size == 0 or not np.isfinite(samples).all():
+                                if samples.size == 0:
                                     raise RuntimeError("radio returned invalid RX samples")
-                                energy_dbfs = compute_energy_dbfs(samples)
+                                total_power = float(np.vdot(samples, samples).real)
+                                if math.isfinite(total_power):
+                                    norm_power = (total_power / samples.size) / rx_fs_sq
+                                    energy_dbfs = (
+                                        MIN_ENERGY_DBFS
+                                        if norm_power <= 1e-12
+                                        else 10.0 * math.log10(norm_power)
+                                    )
+                                else:
+                                    if not np.isfinite(samples).all():
+                                        raise RuntimeError("radio returned invalid RX samples")
+                                    energy_dbfs = compute_energy_dbfs(samples)
                                 rx_frame, rx_info = phy_mod.demodulate(samples, sps, float(sample_rate))
                                 if isinstance(rx_info, Mapping):
                                     raw_snr = rx_info.get("snr_db")
@@ -1154,19 +1271,11 @@ def run_closed_loop(
                                         snr_db = float(raw_snr)
                                 if rx_frame is not None:
                                     rx_ok_flag = True
-                                    rx_ok_count += 1
-                                    csv_mcs = int(rx_frame.mcs)
-                                    csv_payload_len = len(rx_frame.payload)
-                                duty_in_win = duty.record(False)
-                                listen_count += 1
-                            else:
-                                duty_in_win = duty.record(False)
-                                idle_count += 1
 
-                            end_s = clock()
-                            overrun = 1 if end_s > (scheduled_s + period_s) else 0
-                            overruns += overrun
-
+                            # Send OBS immediately after the slot's radio op, before bookkeeping/CSV.
+                            slot_start_unix_us = max(
+                                0, int(round((t_run_wall_s + (actual_s - t_run_start)) * 1_000_000.0))
+                            )
                             obs_msg = control.Obs(
                                 slot=s,
                                 slot_start_unix_us=slot_start_unix_us,
@@ -1184,23 +1293,66 @@ def run_closed_loop(
                             )
                             _send_udp(control.encode_obs(key, run_nonce, obs_msg))
 
-                            csv_stream.writerow([
+                            # Deferred per-slot bookkeeping and buffered CSV queueing (off critical path).
+                            csv_mcs: int | str = ""
+                            csv_pwr_idx: int | str = ""
+                            csv_payload_len: int | str = ""
+                            if chosen_act == control.ACT_TX:
+                                assert dec is not None
+                                duty_in_win = duty.record(True)
+                                tx_count += 1
+                                csv_mcs = dec.mcs
+                                csv_pwr_idx = dec.pwr_idx
+                                csv_payload_len = len(dec.payload)
+                            elif chosen_act == control.ACT_LISTEN:
+                                duty_in_win = duty.record(False)
+                                listen_count += 1
+                                if rx_frame is not None:
+                                    rx_ok_count += 1
+                                    csv_mcs = int(rx_frame.mcs)
+                                    csv_payload_len = len(rx_frame.payload)
+                            else:
+                                duty_in_win = duty.record(False)
+                                idle_count += 1
+
+                            if prev_slot_start_s is not None:
+                                achieved_periods_us.append(max(0.0, (actual_s - prev_slot_start_s) * 1_000_000.0))
+                            prev_slot_start_s = actual_s
+                            start_us = max(0.0, (actual_s - t_run_start) * 1_000_000.0)
+                            decision_lead_us = (
+                                None
+                                if dec_entry is None
+                                else round((actual_s - dec_entry[1]) * 1_000_000.0, 3)
+                            )
+
+                            end_s = clock()
+                            overrun = 1 if end_s > (scheduled_s + period_s) else 0
+                            overruns += overrun
+
+                            pending_csv_rows.append((
                                 s,
-                                f"{start_us:.3f}",
-                                control.ACTION_NAMES[chosen_act],
-                                control.REASON_NAMES[chosen_reason],
-                                "" if chosen_ch is None else chosen_ch,
+                                start_us,
+                                chosen_act,
+                                chosen_reason,
+                                chosen_ch,
                                 csv_mcs,
                                 csv_pwr_idx,
                                 csv_payload_len,
-                                "" if energy_dbfs is None else f"{energy_dbfs:.3f}",
-                                1 if rx_ok_flag else 0,
-                                "" if math.isnan(snr_db) else f"{snr_db:.3f}",
-                                "" if decision_lead_us is None else f"{decision_lead_us:.3f}",
+                                energy_dbfs,
+                                rx_ok_flag,
+                                snr_db,
+                                decision_lead_us,
                                 duty_in_win,
-                                f"{retune_us:.3f}",
+                                retune_us,
                                 overrun,
-                            ])
+                            ))
+                            if len(pending_csv_rows) >= _CLOSED_LOOP_CSV_FLUSH_BATCH:
+                                _flush_csv_rows()
+
+                            if pending_decisions:
+                                for stale_slot in [k for k in pending_decisions if k <= s]:
+                                    del pending_decisions[stale_slot]
+
                             slot_idx += 1
 
                             if controller_lost_mid_slot:
@@ -1208,13 +1360,16 @@ def run_closed_loop(
                                 break
 
                         if end_reason is None:
-                            end_reason = "completed"
                             if slot_idx > 0:
-                                _wait_for_target_monotone(
+                                _, lost_at_end = _wait_for_target_monotone(
                                     t_run_start + slot_idx * period_s,
-                                    check_heartbeat=False,
+                                    check_heartbeat=True,
                                     min_slot=slot_idx,
+                                    flush_csv=True,
                                 )
+                                end_reason = "controller_lost" if lost_at_end else "completed"
+                            else:
+                                end_reason = "completed"
 
                         duration_s = max(0.0, clock() - t_run_start)
             except _WorkerStopped:
@@ -1244,6 +1399,7 @@ def run_closed_loop(
             if owned:
                 _close_radio(radio)
         if csv_stream is not None:
+            _flush_csv_rows()
             csv_stream.publish()
     except BaseException:
         if csv_stream is not None:
@@ -1439,38 +1595,36 @@ def run_plan(
                 initial_chan = next((ch for _, ch, _ in parsed_tokens if ch is not None), 0)
                 tune_channel(initial_chan)
 
-                # Wait for optional wall-clock start alignment while radio stays quiet.
-                if start_at_unix_ms is not None:
-                    radio.tx_hardwaregain_chan0 = MIN_TX_GAIN_DB
-                    target_wall_s = float(start_at_unix_ms) / 1000.0
-                    while True:
-                        _check_stop_and_deadline()
-                        rem_wall = target_wall_s - float(wall_clock())
-                        if rem_wall <= 0.0:
-                            break
-                        step = min(rem_wall, MAX_SLEEP_SLICE_S, max(0.0, job_deadline_s - clock()))
-                        if step > 0.0:
-                            sleep(step)
-
-                # Raise TX gain only after serial verification, tuning, start wait, and stop/deadline check.
-                _check_stop_and_deadline()
-                if has_tx:
-                    radio.tx_hardwaregain_chan0 = float(tx_gain_db)
-                else:
-                    radio.tx_hardwaregain_chan0 = MIN_TX_GAIN_DB
-
                 csv_stream = _AtomicCsvStream(
                     out_dir,
                     artifact_name,
                     header=_csv_header(detect=detect_enabled, wf_names=wf_names),
                 )
 
+                # Wait for optional wall-clock start alignment while radio stays quiet.
+                if start_at_unix_ms is not None:
+                    radio.tx_hardwaregain_chan0 = MIN_TX_GAIN_DB
+                    _wait_for_start_at(
+                        float(start_at_unix_ms) / 1000.0,
+                        clock=clock,
+                        wall_clock=wall_clock,
+                        sleep=sleep,
+                        job_deadline_s=job_deadline_s,
+                        check_stop_and_deadline=_check_stop_and_deadline,
+                    )
+
+                # Anchor slot-0 start time immediately after the start wait, then raise TX gain.
+                _check_stop_and_deadline()
                 period_s = float(slot_period_us) / 1_000_000.0
                 t_run_start = clock()
                 if start_at_unix_ms is not None:
                     start_error_us = round(
                         (float(wall_clock()) - (float(start_at_unix_ms) / 1000.0)) * 1_000_000.0, 3
                     )
+                if has_tx:
+                    radio.tx_hardwaregain_chan0 = float(tx_gain_db)
+                else:
+                    radio.tx_hardwaregain_chan0 = MIN_TX_GAIN_DB
 
                 def begin_slot() -> tuple[float, float, float]:
                     nonlocal prev_slot_start_s
@@ -1768,7 +1922,7 @@ def run_worker_loop(
     startup_spec = read_json_file(work_dir / "worker.json")
     startup_profile = startup_spec.get("profile")
     startup_selector, startup_limits, startup_opts, _startup_cfg, _action_timeout_s = _validate_job_common(
-        startup_spec, wall_clock=wall_clock
+        startup_spec, wall_clock=wall_clock, check_start_at_clock=False
     )
 
     jobs_dir = work_dir / "jobs"

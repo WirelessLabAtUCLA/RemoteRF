@@ -156,7 +156,10 @@ def _check_payload(payload: bytes) -> bytes:
 def _check_float32(value: float, label: str) -> float:
     if type(value) not in (int, float):
         raise ValueError(f"{label} must be a float")
-    return float(value)
+    try:
+        return float(value)
+    except OverflowError:
+        raise ValueError(f"{label} overflows float32") from None
 
 
 def _frame(key: bytes, run_nonce: bytes, msg_type: int, body: bytes) -> bytes:
@@ -188,16 +191,19 @@ def encode_obs(key: bytes, run_nonce: bytes, msg: Obs) -> bytes:
     snr = _check_float32(msg.snr_db, "snr_db")
     if math.isinf(energy) or math.isinf(snr):
         raise ValueError("energy_dbfs and snr_db cannot be infinite")
-    base = _OBS_BASE_STRUCT.pack(
-        _check_uint(msg.slot, 32, "slot"),
-        _check_uint(msg.slot_start_unix_us, 64, "slot_start_unix_us"),
-        _check_uint(msg.action, 8, "action"),
-        _check_uint(msg.reason, 8, "reason"),
-        _check_uint(msg.ch, 8, "ch"),
-        energy,
-        snr,
-        rx_ok_int,
-    )
+    try:
+        base = _OBS_BASE_STRUCT.pack(
+            _check_uint(msg.slot, 32, "slot"),
+            _check_uint(msg.slot_start_unix_us, 64, "slot_start_unix_us"),
+            _check_uint(msg.action, 8, "action"),
+            _check_uint(msg.reason, 8, "reason"),
+            _check_uint(msg.ch, 8, "ch"),
+            energy,
+            snr,
+            rx_ok_int,
+        )
+    except (struct.error, OverflowError) as exc:
+        raise ValueError(f"Obs field overflows wire format: {exc}") from None
     if rx_ok_int:
         payload = _check_payload(msg.payload)
         rx_hdr = _OBS_RX_STRUCT.pack(
@@ -320,6 +326,8 @@ def decode_datagram(
             if body_len < _OBS_BASE_STRUCT.size:
                 return None
             slot, slot_start_unix_us, action, reason, ch, energy_dbfs, snr_db, rx_ok_raw = _OBS_BASE_STRUCT.unpack_from(body, 0)
+            if math.isinf(energy_dbfs) or math.isinf(snr_db):
+                return None
             if rx_ok_raw == 0:
                 if body_len != _OBS_BASE_STRUCT.size:
                     return None

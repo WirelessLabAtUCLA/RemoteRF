@@ -268,6 +268,7 @@ class Controller:
                 device_limits=device_limits,
                 action_timeout_s=action_timeout_s,
                 adapter_options=adapter_options,
+                check_start_at_clock=False,
             )
         except IntegrationError as exc:
             raise IntegrationError(exc.code, _sanitize_validation_message(str(exc))) from None

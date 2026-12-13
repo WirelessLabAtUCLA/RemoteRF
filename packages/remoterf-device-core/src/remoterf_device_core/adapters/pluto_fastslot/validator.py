@@ -9,6 +9,7 @@ import base64
 import binascii
 from collections.abc import Mapping
 from dataclasses import dataclass
+from fractions import Fraction
 import ipaddress
 import math
 import re
@@ -77,6 +78,12 @@ MIN_TX_DUTY_MAX_PER_100 = 1
 MAX_TX_DUTY_MAX_PER_100 = 100
 
 MAX_START_AT_LEAD_MS = 60_000
+HELLO_TIMEOUT_S = 5.0
+CLOSED_LOOP_MAX_RX_FRACTION = 0.50
+CLOSED_LOOP_MAX_TX_FRACTION = 0.70
+
+_IPV4_THIS_NETWORK = ipaddress.IPv4Network("0.0.0.0/8")
+_IPV4_LIMITED_BROADCAST = ipaddress.IPv4Address("255.255.255.255")
 
 MAX_CLOSED_LOOP_PEERS = 16
 DEFAULT_CLOSED_LOOP_HEARTBEAT_MAX_MS = 1000
@@ -518,6 +525,14 @@ def parse_adapter_options(adapter_options) -> AdapterOptions:
             net = ipaddress.ip_network(item, strict=False)
         except ValueError:
             raise IntegrationError("invalid_configuration", "invalid CIDR in closed_loop_peers") from None
+        if net.is_multicast or net.is_unspecified:
+            raise IntegrationError("invalid_configuration", "closed_loop_peers CIDR must be usable unicast")
+        if isinstance(net, ipaddress.IPv4Network):
+            if net.is_reserved or net.subnet_of(_IPV4_THIS_NETWORK):
+                raise IntegrationError("invalid_configuration", "closed_loop_peers CIDR must be usable unicast")
+        elif isinstance(net, ipaddress.IPv6Network):
+            if net.is_link_local or net.network_address.ipv4_mapped is not None:
+                raise IntegrationError("invalid_configuration", "closed_loop_peers CIDR must be usable unicast")
         peers.append(net)
 
     hb_max = adapter_options.get("closed_loop_heartbeat_max_ms", DEFAULT_CLOSED_LOOP_HEARTBEAT_MAX_MS)
@@ -607,6 +622,7 @@ def validate_configuration(
     action_timeout_s: float = 30.0,
     adapter_options=None,
     wall_clock=time.time,
+    check_start_at_clock: bool = True,
 ) -> dict:
     """Validate and normalize a slotted or closed_loop configuration against limits and options."""
     if profile not in VALID_PROFILES:
@@ -661,9 +677,17 @@ def validate_configuration(
         slot_period_us: int | float = min_period_int_us
         period = float(min_period_int_us)
     else:
-        period = _finite_number(raw_period, "slot_period_us")
-        if period <= 0:
-            raise ValueError("slot_period_us must be positive")
+        if profile == CLOSED_LOOP_PROFILE:
+            slot_period_us = _exact_int(raw_period, "slot_period_us")
+            if slot_period_us <= 0:
+                raise ValueError("slot_period_us must be positive")
+            if slot_period_us > 0xFFFFFFFF:
+                raise ValueError("slot_period_us exceeds protocol u32 limit")
+            period = float(slot_period_us)
+        else:
+            period = _finite_number(raw_period, "slot_period_us")
+            if period <= 0:
+                raise ValueError("slot_period_us must be positive")
         if type(raw_period) is int and type(raw_sr) is int:
             too_short = raw_period * raw_sr < slot_samples * 1_000_000
         else:
@@ -673,7 +697,8 @@ def validate_configuration(
             )
         if too_short:
             raise ValueError("slot_period_us must be >= slot_samples / sample_rate in microseconds")
-        slot_period_us = int(period) if period.is_integer() else period
+        if profile != CLOSED_LOOP_PROFILE:
+            slot_period_us = int(period) if period.is_integer() else period
 
     if "channels" not in configuration:
         raise ValueError("channels is required")
@@ -715,14 +740,19 @@ def validate_configuration(
     effective_duty_cap = min(opts.tx_duty_max_per_100, cfg_duty) if cfg_duty is not None else opts.tx_duty_max_per_100
 
     start_at_unix_ms: int | None = None
-    if "start_at_unix_ms" in configuration:
+    start_wait_s = 0.0
+    if "start_at_unix_ms" in configuration and configuration["start_at_unix_ms"] is not None:
         start_at_unix_ms = _exact_int(configuration["start_at_unix_ms"], "start_at_unix_ms")
-        now_ms = float(wall_clock()) * 1000.0
-        delta_ms = float(start_at_unix_ms) - now_ms
-        if delta_ms <= 0.0:
-            raise ValueError("start_at_unix_ms has already passed")
-        if delta_ms > MAX_START_AT_LEAD_MS:
-            raise ValueError("start_at_unix_ms must be at most 60 s in the future")
+        if start_at_unix_ms <= 0:
+            raise ValueError("start_at_unix_ms must be a positive integer")
+        if check_start_at_clock:
+            now_ms = float(wall_clock()) * 1000.0
+            delta_ms = float(start_at_unix_ms) - now_ms
+            if delta_ms <= 0.0:
+                raise ValueError("start_at_unix_ms has already passed")
+            if delta_ms > MAX_START_AT_LEAD_MS:
+                raise ValueError("start_at_unix_ms must be at most 60 s in the future")
+            start_wait_s = delta_ms / 1000.0
 
     if profile == PROFILE:
         raw_waveforms = configuration.get("waveforms", {})
@@ -779,9 +809,10 @@ def validate_configuration(
         total_slots = slots_per_repeat * repeat
         if total_slots > MAX_TOTAL_SLOTS:
             raise ValueError(f"total slots {total_slots} exceeds maximum of {MAX_TOTAL_SLOTS}")
-        if total_slots * slot_period_us > budget_s * 1_000_000.0:
+        planned_us = start_wait_s * 1_000_000.0 + total_slots * slot_period_us
+        if planned_us > budget_s * 1_000_000.0:
             raise ValueError(
-                f"planned duration {(total_slots * slot_period_us) / 1e6:.3f} s exceeds "
+                f"planned duration {planned_us / 1e6:.3f} s exceeds "
                 f"action budget of {budget_s:.3f} s"
             )
 
@@ -805,9 +836,27 @@ def validate_configuration(
             "detect": detect,
         }
     else:
+        sps = _exact_int(configuration.get("sps", DEFAULT_SPS), "sps")
+        if not MIN_SPS <= sps <= MAX_SPS:
+            raise ValueError(f"sps must be between {MIN_SPS} and {MAX_SPS}")
+
         rx_samples = _exact_int(configuration.get("rx_samples", slot_samples), "rx_samples")
         if not MIN_RX_SAMPLES <= rx_samples <= MAX_RX_SAMPLES:
             raise ValueError(f"rx_samples must be between {MIN_RX_SAMPLES} and {MAX_RX_SAMPLES}")
+
+        from . import phy as _phy
+
+        min_frame_samples = _phy.frame_samples(0, _phy.MCS_16QAM, sps)
+        if slot_samples < min_frame_samples:
+            raise ValueError(
+                f"slot_samples {slot_samples} is too small for sps={sps} "
+                f"(shortest PHY frame requires {min_frame_samples} samples)"
+            )
+        if rx_samples < min_frame_samples:
+            raise ValueError(
+                f"rx_samples {rx_samples} is too small for sps={sps} "
+                f"(shortest PHY frame requires {min_frame_samples} samples)"
+            )
 
         raw_tx_offset = configuration.get("tx_offset_us", 0)
         tx_off = _finite_number(raw_tx_offset, "tx_offset_us")
@@ -818,47 +867,60 @@ def validate_configuration(
         tx_offset_us: int | float = int(tx_off) if tx_off.is_integer() else tx_off
 
         if not has_slot_period:
-            min_rx_us = (rx_samples * 1_000_000 + sr_hz - 1) // sr_hz
-            while min_rx_us * sr < rx_samples * 1_000_000 or min_rx_us * sr_hz < rx_samples * 1_000_000:
-                min_rx_us += 1
-            if type(tx_offset_us) is int:
-                min_tx_us = tx_offset_us + min_period_int_us
-            else:
-                min_tx_us = math.ceil(tx_off + (slot_samples * 1_000_000.0) / min(sr, float(sr_hz)))
+            min_rx_us = (2 * rx_samples * 1_000_000 + sr_hz - 1) // sr_hz
             while (
-                (min_tx_us - tx_off) * sr < slot_samples * 1_000_000
-                or (min_tx_us - tx_off) * sr_hz < slot_samples * 1_000_000
+                min_rx_us * sr < 2 * rx_samples * 1_000_000
+                or min_rx_us * sr_hz < 2 * rx_samples * 1_000_000
             ):
-                min_tx_us += 1
-            slot_period_us = max(slot_period_us, min_rx_us, min_tx_us)
+                min_rx_us += 1
+            if type(tx_offset_us) is int and type(raw_sr) is int:
+                tx_num = 10 * (tx_offset_us * raw_sr + slot_samples * 1_000_000)
+                tx_den = 7 * raw_sr
+                min_tx_us = (tx_num + tx_den - 1) // tx_den
+            else:
+                tx_off_f = Fraction(tx_off)
+                sr_f = Fraction(sr)
+                sr_hz_f = Fraction(sr_hz)
+                need_f = max(
+                    (tx_off_f + Fraction(slot_samples * 1_000_000, sr_f)) * Fraction(10, 7),
+                    (tx_off_f + Fraction(slot_samples * 1_000_000, sr_hz_f)) * Fraction(10, 7),
+                )
+                min_tx_us = math.ceil(need_f)
+            slot_period_us = max(int(slot_period_us), min_rx_us, min_tx_us)
+            if slot_period_us > 0xFFFFFFFF:
+                raise ValueError("slot_period_us exceeds protocol u32 limit")
         else:
-            if type(raw_period) is int and type(raw_sr) is int:
-                rx_too_short = raw_period * raw_sr < rx_samples * 1_000_000
+            assert type(slot_period_us) is int
+            if type(raw_sr) is int:
+                rx_too_long = 2 * rx_samples * 1_000_000 > slot_period_us * raw_sr
             else:
-                rx_too_short = (
-                    period * sr < rx_samples * 1_000_000
-                    or period * sr_hz < rx_samples * 1_000_000
+                rx_too_long = (
+                    2 * rx_samples * 1_000_000 > slot_period_us * sr
+                    or 2 * rx_samples * 1_000_000 > slot_period_us * sr_hz
                 )
-            if rx_too_short:
-                raise ValueError("slot_period_us must be >= rx_samples / sample_rate in microseconds")
-
-            if type(raw_period) is int and type(raw_sr) is int and type(raw_tx_offset) is int:
-                tx_too_short = (raw_period - raw_tx_offset) * raw_sr < slot_samples * 1_000_000
-            else:
-                rem = period - tx_off
-                tx_too_short = (
-                    rem < 0.0
-                    or rem * sr < slot_samples * 1_000_000
-                    or rem * sr_hz < slot_samples * 1_000_000
-                )
-            if tx_too_short:
+            if rx_too_long:
                 raise ValueError(
-                    "slot_period_us must be >= tx_offset_us + slot_samples / sample_rate in microseconds"
+                    "rx_samples / sample_rate must be <= 50% of slot_period_us in closed_loop"
                 )
 
-        sps = _exact_int(configuration.get("sps", DEFAULT_SPS), "sps")
-        if not MIN_SPS <= sps <= MAX_SPS:
-            raise ValueError(f"sps must be between {MIN_SPS} and {MAX_SPS}")
+            if type(raw_sr) is int and type(raw_tx_offset) is int:
+                tx_too_long = (
+                    10 * (raw_tx_offset * raw_sr + slot_samples * 1_000_000)
+                    > 7 * slot_period_us * raw_sr
+                )
+            else:
+                tx_off_f = Fraction(tx_off)
+                sr_f = Fraction(sr)
+                sr_hz_f = Fraction(sr_hz)
+                limit_f = Fraction(7 * slot_period_us, 10)
+                tx_too_long = (
+                    tx_off_f + Fraction(slot_samples * 1_000_000, sr_f) > limit_f
+                    or tx_off_f + Fraction(slot_samples * 1_000_000, sr_hz_f) > limit_f
+                )
+            if tx_too_long:
+                raise ValueError(
+                    "tx_offset_us + slot_samples / sample_rate must be <= 70% of slot_period_us in closed_loop"
+                )
 
         raw_power_levels = configuration.get("power_levels_db", [0.0])
         if type(raw_power_levels) is not list or not 1 <= len(raw_power_levels) <= MAX_POWER_LEVELS:
@@ -879,9 +941,11 @@ def validate_configuration(
         max_slots = _exact_int(configuration["max_slots"], "max_slots")
         if not 1 <= max_slots <= MAX_TOTAL_SLOTS:
             raise ValueError(f"max_slots must be between 1 and {MAX_TOTAL_SLOTS}")
-        if max_slots * slot_period_us > budget_s * 1_000_000.0:
+        pre_slot_s = max(HELLO_TIMEOUT_S, start_wait_s)
+        planned_us = pre_slot_s * 1_000_000.0 + max_slots * slot_period_us
+        if planned_us > budget_s * 1_000_000.0:
             raise ValueError(
-                f"planned duration {(max_slots * slot_period_us) / 1e6:.3f} s exceeds "
+                f"planned duration {planned_us / 1e6:.3f} s exceeds "
                 f"action budget of {budget_s:.3f} s"
             )
         if slot_period_us > 0xFFFFFFFF:
@@ -901,10 +965,34 @@ def validate_configuration(
             raise ValueError("controller.host must be an IPv4 or IPv6 address literal (DNS names not allowed)") from None
         if isinstance(ctrl_addr, ipaddress.IPv6Address) and ctrl_addr.ipv4_mapped is not None:
             raise ValueError("controller.host must not be an IPv4-mapped IPv6 address")
-        if not any(ctrl_addr.version == net.version and ctrl_addr in net for net in opts.closed_loop_peers):
+        if ctrl_addr.is_unspecified or ctrl_addr.is_multicast:
+            raise ValueError("controller.host must be a usable unicast IP address")
+        if isinstance(ctrl_addr, ipaddress.IPv4Address):
+            if (
+                ctrl_addr.is_reserved
+                or ctrl_addr == _IPV4_LIMITED_BROADCAST
+                or ctrl_addr in _IPV4_THIS_NETWORK
+            ):
+                raise ValueError("controller.host must be a usable unicast IP address")
+        elif isinstance(ctrl_addr, ipaddress.IPv6Address):
+            if ctrl_addr.is_link_local or (ctrl_addr.is_reserved and not ctrl_addr.is_loopback):
+                raise ValueError("controller.host must be a usable unicast IP address")
+        matching_peers = [
+            net
+            for net in opts.closed_loop_peers
+            if ctrl_addr.version == net.version and ctrl_addr in net
+        ]
+        if not matching_peers:
             raise IntegrationError(
                 "closed_loop_peer_denied",
                 "controller host is outside configured closed_loop_peers",
+            )
+        if isinstance(ctrl_addr, ipaddress.IPv4Address) and any(
+            net.prefixlen < 31 and ctrl_addr in (net.network_address, net.broadcast_address)
+            for net in matching_peers
+        ):
+            raise ValueError(
+                "controller.host must not be the network or broadcast address of a matching IPv4 peer CIDR"
             )
         ctrl_port = _exact_int(raw_ctrl["port"], "controller.port")
         if not MIN_CONTROLLER_PORT <= ctrl_port <= MAX_CONTROLLER_PORT:

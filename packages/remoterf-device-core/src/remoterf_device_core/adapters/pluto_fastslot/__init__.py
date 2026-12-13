@@ -155,6 +155,7 @@ class PlutoFastslot:
         self._context = context
         self._profile: str | None = None
         self._config: dict | None = None
+        self._pending_start_at_unix_ms: int | None = None
         self._limits: dict | None = None
         self._adapter_options: dict | None = None
         self._selector: dict[str, str] | None = None
@@ -221,10 +222,12 @@ class PlutoFastslot:
             device_limits=getattr(self._context, "device_limits", None),
             action_timeout_s=getattr(self._context, "action_timeout_s", 30.0),
             adapter_options=getattr(self._context, "adapter_options", None),
+            check_start_at_clock=False,
         )
 
     def start(self, profile: str, configuration: dict) -> None:
         normalized = self.validate(profile, configuration)
+        pending_start_at = normalized.pop("start_at_unix_ms", None)
         selector = validate_selector(self._context.selector)
         serialized_limits = serialize_device_limits(getattr(self._context, "device_limits", None))
         serialized_options = serialize_adapter_options(getattr(self._context, "adapter_options", None))
@@ -309,6 +312,7 @@ class PlutoFastslot:
 
         self._profile = profile
         self._config = normalized
+        self._pending_start_at_unix_ms = pending_start_at
         self._limits = serialized_limits
         self._adapter_options = serialized_options
         self._selector = selector
@@ -375,8 +379,15 @@ class PlutoFastslot:
                 return {"ok": False, "error": f"run accepts optional {allowed_desc} only"}
 
             run_cfg = dict(self._config)
+            used_pending_start = False
+            if "start_at_unix_ms" in parameters:
+                if parameters["start_at_unix_ms"] is not None:
+                    run_cfg["start_at_unix_ms"] = parameters["start_at_unix_ms"]
+            elif self._pending_start_at_unix_ms is not None:
+                run_cfg["start_at_unix_ms"] = self._pending_start_at_unix_ms
+                used_pending_start = True
             for key in allowed_params:
-                if key in parameters:
+                if key != "start_at_unix_ms" and key in parameters:
                     run_cfg[key] = parameters[key]
             try:
                 validated_cfg = validate_configuration(
@@ -387,6 +398,8 @@ class PlutoFastslot:
                     adapter_options=self._adapter_options,
                 )
             except (ValueError, IntegrationError) as exc:
+                if used_pending_start and "already passed" in str(exc):
+                    self._pending_start_at_unix_ms = None
                 return {"ok": False, "error": sanitize_error(str(exc))}
 
             processes = self._context.processes
@@ -398,6 +411,7 @@ class PlutoFastslot:
             if row is None or row["returncode"] is not None:
                 return {"ok": False, "error": self._worker_exit_reason(row)}
 
+            self._pending_start_at_unix_ms = None
             self._in_flight = True
             self._run_count += 1
             run_id = self._run_count

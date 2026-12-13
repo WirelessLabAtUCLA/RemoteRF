@@ -235,3 +235,79 @@ def test_fuzz_random_datagrams_never_raises():
     # generate_nonce returns fresh 8-byte nonces.
     n1, n2 = control.generate_nonce(), control.generate_nonce()
     assert len(n1) == control.NONCE_BYTES and len(n2) == control.NONCE_BYTES and n1 != n2
+
+
+def test_obs_float32_overflow_raises_value_error_and_inf_decode_rejected():
+    # Encode: values overflowing float32 or infinite must raise ValueError (not OverflowError/struct.error).
+    for bad_val in (1e39, -1e39, 10**400, -(10**400), float("inf"), float("-inf")):
+        with pytest.raises(ValueError) as exc_e:
+            control.encode_obs(
+                KEY,
+                NONCE,
+                control.Obs(
+                    slot=1,
+                    slot_start_unix_us=1000,
+                    action=control.ACT_LISTEN,
+                    reason=control.REASON_OK,
+                    ch=0,
+                    energy_dbfs=bad_val,
+                    snr_db=10.0,
+                    rx_ok=False,
+                ),
+            )
+        assert type(exc_e.value) is ValueError
+
+        with pytest.raises(ValueError) as exc_s:
+            control.encode_obs(
+                KEY,
+                NONCE,
+                control.Obs(
+                    slot=1,
+                    slot_start_unix_us=1000,
+                    action=control.ACT_LISTEN,
+                    reason=control.REASON_OK,
+                    ch=0,
+                    energy_dbfs=-30.0,
+                    snr_db=bad_val,
+                    rx_ok=False,
+                ),
+            )
+        assert type(exc_s.value) is ValueError
+
+    # Decode: signed MSG_OBS datagrams carrying +-inf in energy_dbfs or snr_db are rejected.
+    for energy, snr in (
+        (float("inf"), 10.0),
+        (float("-inf"), 10.0),
+        (-30.0, float("inf")),
+        (-30.0, float("-inf")),
+    ):
+        pkt_rx0 = _sign_raw(
+            KEY,
+            struct.pack("<4sBB8s", control.MAGIC, 1, control.MSG_OBS, NONCE)
+            + struct.pack("<IQBBBffB", 1, 1000, control.ACT_LISTEN, control.REASON_OK, 0, energy, snr, 0),
+        )
+        assert control.decode_datagram(pkt_rx0, KEY, expected_nonce=NONCE) is None
+
+        pkt_rx1 = _sign_raw(
+            KEY,
+            struct.pack("<4sBB8s", control.MAGIC, 1, control.MSG_OBS, NONCE)
+            + struct.pack("<IQBBBffB", 1, 1000, control.ACT_LISTEN, control.REASON_OK, 0, energy, snr, 1)
+            + struct.pack("<BBHBB", 1, 2, 3, 0, 2)
+            + b"hi",
+        )
+        assert control.decode_datagram(pkt_rx1, KEY, expected_nonce=NONCE) is None
+
+    # NaN remains allowed for absent energy/snr and round-trips cleanly.
+    nan_obs = control.Obs(
+        slot=2,
+        slot_start_unix_us=2000,
+        action=control.ACT_IDLE,
+        reason=control.REASON_OK,
+        ch=0,
+        energy_dbfs=float("nan"),
+        snr_db=float("nan"),
+        rx_ok=False,
+    )
+    decoded = control.decode_datagram(control.encode_obs(KEY, NONCE, nan_obs), KEY, expected_nonce=NONCE)
+    assert decoded is not None
+    assert math.isnan(decoded[2].energy_dbfs) and math.isnan(decoded[2].snr_db)

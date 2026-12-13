@@ -887,3 +887,77 @@ def test_extract_run_summary_closed_loop_includes_and_validates_late_decisions()
         pluto_fastslot._extract_run_summary(
             missing, "run-0001.csv", profile=pluto_fastslot.CLOSED_LOOP_PROFILE
         )
+
+
+def test_start_at_unix_ms_not_rechecked_at_startup_and_consumed_or_cleared(tmp_path):
+    # 1. Past start_at_unix_ms (simulating a cold PoE boot delay between pre-validation and start)
+    # does NOT fail adapter.validate / adapter.start / worker startup, is stripped from worker.json,
+    # and can be cleared with {"start_at_unix_ms": None}.
+    dir1 = tmp_path / "cold_poe"
+    dir1.mkdir()
+    radio1 = FakePluto(serial="10447392da11", fastlock=True)
+    procs1 = ThreadedWorkerProcesses(radio1)
+    adapter1 = create_adapter(_context(dir1, processes=procs1))
+    past_ts = int((time.time() - 5.0) * 1000)
+    adapter1.start("slotted", _config(slot_samples=512, slot_period_us=500, repeat=1, start_at_unix_ms=past_ts))
+    try:
+        worker_spec = json.loads((dir1 / "worker.json").read_text(encoding="utf-8"))
+        assert "start_at_unix_ms" not in worker_spec["configuration"]
+
+        # Calling run({}) hits the expired pending start_at_unix_ms and auto-clears it,
+        # so the worker is NOT bricked for subsequent runs.
+        res_expired = adapter1.call("run", {})
+        assert res_expired["ok"] is False
+        assert "already passed" in res_expired["error"]
+
+        res_next = adapter1.call("run", {})
+        assert res_next["ok"] is True
+        assert res_next["start_error_us"] is None
+
+        # Explicit None is accepted on run even when no pending start_at_unix_ms remains.
+        res_none = adapter1.call("run", {"start_at_unix_ms": None})
+        assert res_none["ok"] is True
+        assert res_none["start_error_us"] is None
+    finally:
+        adapter1.stop()
+
+    # 2. Startup start_at_unix_ms is consumed by Run 1 and does NOT persist to Run 2.
+    dir2 = tmp_path / "consumed"
+    dir2.mkdir()
+    radio2 = FakePluto(serial="10447392da11", fastlock=True)
+    procs2 = ThreadedWorkerProcesses(radio2)
+    adapter2 = create_adapter(_context(dir2, processes=procs2))
+    target_ms = int((time.time() + 0.08) * 1000)
+    adapter2.start("slotted", _config(slot_samples=512, slot_period_us=500, repeat=1, start_at_unix_ms=target_ms))
+    try:
+        run1 = adapter2.call("run", {})
+        assert run1["ok"] is True
+        assert run1["start_error_us"] is not None
+
+        # Now target_ms is in the past; Run 2 with {} succeeds unaligned instead of failing!
+        run2 = adapter2.call("run", {})
+        assert run2["ok"] is True
+        assert run2["start_error_us"] is None
+    finally:
+        adapter2.stop()
+
+    # 3. Passing {"start_at_unix_ms": None} on Run 1 clears a future startup start_at_unix_ms immediately.
+    dir3 = tmp_path / "cleared"
+    dir3.mkdir()
+    radio3 = FakePluto(serial="10447392da11", fastlock=True)
+    procs3 = ThreadedWorkerProcesses(radio3)
+    adapter3 = create_adapter(_context(dir3, processes=procs3))
+    far_future_ms = int((time.time() + 15.0) * 1000)
+    adapter3.start("slotted", _config(slot_samples=512, slot_period_us=500, repeat=1, start_at_unix_ms=far_future_ms))
+    try:
+        t0 = time.monotonic()
+        run_cleared = adapter3.call("run", {"start_at_unix_ms": None})
+        elapsed = time.monotonic() - t0
+        assert run_cleared["ok"] is True
+        assert run_cleared["start_error_us"] is None
+        assert elapsed < 2.0  # ran immediately instead of waiting 15 s
+        run_after = adapter3.call("run", {})
+        assert run_after["ok"] is True
+        assert run_after["start_error_us"] is None
+    finally:
+        adapter3.stop()

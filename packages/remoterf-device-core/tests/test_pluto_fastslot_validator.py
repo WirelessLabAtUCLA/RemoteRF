@@ -787,7 +787,7 @@ def test_start_at_unix_ms_validation_both_profiles():
     now_ms = int(fixed_now * 1000)
     cl_opts = {"closed_loop_peers": ["127.0.0.0/8"]}
 
-    # Valid future within 60 s accepted in both profiles.
+    # Valid future within 60 s and action budget accepted in both profiles.
     n_slot = validate_configuration(
         "slotted",
         _config(start_at_unix_ms=now_ms + 5_000),
@@ -796,14 +796,51 @@ def test_start_at_unix_ms_validation_both_profiles():
     )
     assert n_slot["start_at_unix_ms"] == now_ms + 5_000
 
+    # Exact +60 s cap succeeds when action_timeout_s leaves enough budget.
     n_cl = validate_configuration(
         CLOSED_LOOP_PROFILE,
         _closed_loop_config(start_at_unix_ms=now_ms + 60_000),
         device_limits=_limits(),
+        action_timeout_s=90.0,
         adapter_options=cl_opts,
         wall_clock=lambda: fixed_now,
     )
     assert n_cl["start_at_unix_ms"] == now_ms + 60_000
+
+    # Explicit None clears/omits start_at_unix_ms in both profiles.
+    n_slot_none = validate_configuration(
+        "slotted",
+        _config(start_at_unix_ms=None),
+        device_limits=_limits(),
+        wall_clock=lambda: fixed_now,
+    )
+    assert "start_at_unix_ms" not in n_slot_none
+    n_cl_none = validate_configuration(
+        CLOSED_LOOP_PROFILE,
+        _closed_loop_config(start_at_unix_ms=None),
+        device_limits=_limits(),
+        adapter_options=cl_opts,
+        wall_clock=lambda: fixed_now,
+    )
+    assert "start_at_unix_ms" not in n_cl_none
+
+    # check_start_at_clock=False skips wall-clock expiry/lead checks but still validates type & positivity.
+    n_startup = validate_configuration(
+        "slotted",
+        _config(start_at_unix_ms=now_ms - 5_000),
+        device_limits=_limits(),
+        wall_clock=lambda: fixed_now,
+        check_start_at_clock=False,
+    )
+    assert n_startup["start_at_unix_ms"] == now_ms - 5_000
+    for bad_static in (0, -1, True, 123.5, "12345"):
+        with pytest.raises(ValueError, match="start_at_unix_ms"):
+            validate_configuration(
+                "slotted",
+                _config(start_at_unix_ms=bad_static),
+                device_limits=_limits(),
+                check_start_at_clock=False,
+            )
 
     # Past (<= now) and >60 s future and non-int rejected in both profiles.
     for bad_ts in (now_ms, now_ms - 1, now_ms + 60_001, float(now_ms + 1000), True, "12345"):
@@ -812,6 +849,7 @@ def test_start_at_unix_ms_validation_both_profiles():
                 "slotted",
                 _config(start_at_unix_ms=bad_ts),
                 device_limits=_limits(),
+                action_timeout_s=90.0,
                 wall_clock=lambda: fixed_now,
             )
         with pytest.raises(ValueError, match="start_at_unix_ms"):
@@ -819,9 +857,102 @@ def test_start_at_unix_ms_validation_both_profiles():
                 CLOSED_LOOP_PROFILE,
                 _closed_loop_config(start_at_unix_ms=bad_ts),
                 device_limits=_limits(),
+                action_timeout_s=90.0,
                 adapter_options=cl_opts,
                 wall_clock=lambda: fixed_now,
             )
+
+
+def test_action_budget_includes_start_at_wait_and_closed_loop_handshake():
+    fixed_now = 1_750_000_000.0
+    now_ms = int(fixed_now * 1000)
+    cl_opts = {"closed_loop_peers": ["127.0.0.0/8"]}
+
+    # Slotted with default 30 s timeout -> 25 s budget:
+    # 20 s start_at wait + 5 s slots = 25 s passes; 20 s wait + 10 s slots = 30 s refused;
+    # 26 s wait alone refused even for a single slot.
+    validate_configuration(
+        "slotted",
+        _config(schedule="i", slot_period_us=1_000_000, repeat=5, start_at_unix_ms=now_ms + 20_000),
+        device_limits=_limits(),
+        action_timeout_s=30.0,
+        wall_clock=lambda: fixed_now,
+    )
+    with pytest.raises(ValueError, match="action budget"):
+        validate_configuration(
+            "slotted",
+            _config(schedule="t0:p0 i", slot_period_us=1_000_000, repeat=5, start_at_unix_ms=now_ms + 20_000),
+            device_limits=_limits(),
+            action_timeout_s=30.0,
+            wall_clock=lambda: fixed_now,
+        )
+    with pytest.raises(ValueError, match="action budget"):
+        validate_configuration(
+            "slotted",
+            _config(schedule="i", slot_period_us=5000, repeat=1, start_at_unix_ms=now_ms + 26_000),
+            device_limits=_limits(),
+            action_timeout_s=30.0,
+            wall_clock=lambda: fixed_now,
+        )
+
+    # closed_loop with default 30 s timeout -> 25 s budget, HELLO handshake bound = 5 s:
+    # No start_at: 20 s slots fits (5 + 20 = 25 s); 20.01 s / 24 s refused.
+    validate_configuration(
+        CLOSED_LOOP_PROFILE,
+        _closed_loop_config(max_slots=2000, slot_period_us=10_000),
+        device_limits=_limits(),
+        action_timeout_s=30.0,
+        adapter_options=cl_opts,
+        wall_clock=lambda: fixed_now,
+    )
+    with pytest.raises(ValueError, match="action budget"):
+        validate_configuration(
+            CLOSED_LOOP_PROFILE,
+            _closed_loop_config(max_slots=2001, slot_period_us=10_000),
+            device_limits=_limits(),
+            action_timeout_s=30.0,
+            adapter_options=cl_opts,
+            wall_clock=lambda: fixed_now,
+        )
+    with pytest.raises(ValueError, match="action budget"):
+        validate_configuration(
+            CLOSED_LOOP_PROFILE,
+            _closed_loop_config(max_slots=2400, slot_period_us=10_000),
+            device_limits=_limits(),
+            action_timeout_s=30.0,
+            adapter_options=cl_opts,
+            wall_clock=lambda: fixed_now,
+        )
+
+    # closed_loop with start_at_unix_ms: pre-slot overhead is max(HELLO_TIMEOUT_S=5 s, wait_s).
+    # 20 s wait + 5 s slots = 25 s fits; 20 s wait + 6 s slots = 26 s refused.
+    validate_configuration(
+        CLOSED_LOOP_PROFILE,
+        _closed_loop_config(max_slots=500, slot_period_us=10_000, start_at_unix_ms=now_ms + 20_000),
+        device_limits=_limits(),
+        action_timeout_s=30.0,
+        adapter_options=cl_opts,
+        wall_clock=lambda: fixed_now,
+    )
+    with pytest.raises(ValueError, match="action budget"):
+        validate_configuration(
+            CLOSED_LOOP_PROFILE,
+            _closed_loop_config(max_slots=600, slot_period_us=10_000, start_at_unix_ms=now_ms + 20_000),
+            device_limits=_limits(),
+            action_timeout_s=30.0,
+            adapter_options=cl_opts,
+            wall_clock=lambda: fixed_now,
+        )
+    # 2 s wait + 20.01 s slots exceeds 25 s because handshake alone can take up to 5 s.
+    with pytest.raises(ValueError, match="action budget"):
+        validate_configuration(
+            CLOSED_LOOP_PROFILE,
+            _closed_loop_config(max_slots=2001, slot_period_us=10_000, start_at_unix_ms=now_ms + 2_000),
+            device_limits=_limits(),
+            action_timeout_s=30.0,
+            adapter_options=cl_opts,
+            wall_clock=lambda: fixed_now,
+        )
 
 
 def test_closed_loop_validation_peers_and_fields():
@@ -904,16 +1035,16 @@ def test_closed_loop_validation_peers_and_fields():
 def test_closed_loop_rx_samples_and_tx_offset_us_validation():
     opts = {"closed_loop_peers": ["127.0.0.0/8"]}
 
-    # Short TX burst inside wider RX window: rx_samples/sr and tx_offset_us + slot_samples/sr
-    # each independently fit within slot_period_us.
+    # Short TX burst inside wider RX window:
+    # rx_samples / sr <= 50% of slot_period_us AND tx_offset_us + slot_samples / sr <= 70% of slot_period_us.
     norm = validate_configuration(
         CLOSED_LOOP_PROFILE,
         _closed_loop_config(
             sample_rate=2_000_000,
             slot_samples=2048,   # 1024 us TX burst
-            rx_samples=4096,     # 2048 us RX window
-            tx_offset_us=1000,   # 1000 + 1024 = 2024 us <= 2048 us
-            slot_period_us=2048,
+            rx_samples=4096,     # 2048 us RX window (exact 50% of 4096 us)
+            tx_offset_us=1000,   # 1000 + 1024 = 2024 us (49.4% <= 70% of 4096 us)
+            slot_period_us=4096,
         ),
         device_limits=_limits(),
         adapter_options=opts,
@@ -921,16 +1052,17 @@ def test_closed_loop_rx_samples_and_tx_offset_us_validation():
     assert norm["slot_samples"] == 2048
     assert norm["rx_samples"] == 4096
     assert norm["tx_offset_us"] == 1000
-    assert norm["slot_period_us"] == 2048
+    assert norm["slot_period_us"] == 4096
     # Re-validating normalized output is idempotent.
     assert validate_configuration(
         CLOSED_LOOP_PROFILE, norm, device_limits=_limits(), adapter_options=opts
     ) == norm
 
-    # Exact range edges for rx_samples: 256 and 65536 allowed (independent of tx_max_buffer_samples).
+    # Exact range edges for rx_samples: 256 (at sps=2 where min frame=244) and 65536 allowed
+    # (independent of tx_max_buffer_samples).
     n_min = validate_configuration(
         CLOSED_LOOP_PROFILE,
-        _closed_loop_config(slot_samples=1024, rx_samples=256, slot_period_us=2000),
+        _closed_loop_config(sps=2, slot_samples=1024, rx_samples=256, slot_period_us=2000),
         device_limits=_limits(tx_max_buffer_samples=1024),
         adapter_options=opts,
     )
@@ -940,8 +1072,8 @@ def test_closed_loop_rx_samples_and_tx_offset_us_validation():
         _closed_loop_config(
             sample_rate=2_000_000,
             slot_samples=1024,
-            rx_samples=65536,     # 32768 us
-            slot_period_us=32768,
+            rx_samples=65536,     # 32768 us -> exact 50% of 65536 us
+            slot_period_us=65536,
             max_slots=10,
         ),
         device_limits=_limits(tx_max_buffer_samples=1024),
@@ -949,46 +1081,88 @@ def test_closed_loop_rx_samples_and_tx_offset_us_validation():
     )
     assert n_max["rx_samples"] == 65536
 
-    # Exact margin/boundary checks matching slot_samples rules (integer & fractional us).
+    # HW-2 exact 50% RX window boundary (incl. C2b: 12000 samples @ 2 MS/s = 6 ms = 60% in 10 ms slot -> refused).
     validate_configuration(
         CLOSED_LOOP_PROFILE,
-        _closed_loop_config(sample_rate=3_000_000, slot_samples=1024, rx_samples=4096, slot_period_us=1366),
+        _closed_loop_config(sample_rate=2_000_000, slot_samples=4096, rx_samples=10_000, slot_period_us=10_000),
         device_limits=_limits(),
         adapter_options=opts,
     )
-    with pytest.raises(ValueError, match="rx_samples"):
+    for bad_rx in (10_001, 12_000):
+        with pytest.raises(ValueError, match="50%"):
+            validate_configuration(
+                CLOSED_LOOP_PROFILE,
+                _closed_loop_config(sample_rate=2_000_000, slot_samples=4096, rx_samples=bad_rx, slot_period_us=10_000),
+                device_limits=_limits(),
+                adapter_options=opts,
+            )
+
+    # Fractional us RX window: 4096 / 3e6 = 1365.333... us -> 50% cap requires slot_period_us >= 2731.
+    validate_configuration(
+        CLOSED_LOOP_PROFILE,
+        _closed_loop_config(sample_rate=3_000_000, slot_samples=1024, rx_samples=4096, slot_period_us=2731),
+        device_limits=_limits(),
+        adapter_options=opts,
+    )
+    with pytest.raises(ValueError, match="50%"):
         validate_configuration(
             CLOSED_LOOP_PROFILE,
-            _closed_loop_config(sample_rate=3_000_000, slot_samples=1024, rx_samples=4096, slot_period_us=1365),
+            _closed_loop_config(sample_rate=3_000_000, slot_samples=1024, rx_samples=4096, slot_period_us=2730),
             device_limits=_limits(),
             adapter_options=opts,
         )
 
+    # HW-2 exact 70% TX (tx_offset_us + burst duration) boundary:
+    # 4096 / 2e6 = 2048 us burst; 70% of 10_000 us = 7000 us -> max tx_offset_us = 4952.
     validate_configuration(
         CLOSED_LOOP_PROFILE,
-        _closed_loop_config(sample_rate=2_000_000, slot_samples=4096, tx_offset_us=952, slot_period_us=3000),
+        _closed_loop_config(sample_rate=2_000_000, slot_samples=4096, tx_offset_us=4952, slot_period_us=10_000),
         device_limits=_limits(),
         adapter_options=opts,
     )
-    with pytest.raises(ValueError, match="tx_offset_us"):
+    with pytest.raises(ValueError, match="70%"):
         validate_configuration(
             CLOSED_LOOP_PROFILE,
-            _closed_loop_config(sample_rate=2_000_000, slot_samples=4096, tx_offset_us=953, slot_period_us=3000),
+            _closed_loop_config(sample_rate=2_000_000, slot_samples=4096, tx_offset_us=4953, slot_period_us=10_000),
             device_limits=_limits(),
             adapter_options=opts,
         )
 
-    # Fractional us burst duration: 4096 / 3e6 = 1365.333... us; slot_period_us=2000 -> max int offset 634.
+    # Zero tx_offset_us with burst > 70% (small rx_samples so RX passes 50% cap):
+    # 7000 / 2e6 = 3500 us = 70.0% of 5000 us -> passes; 7001 / 2e6 = 3500.5 us > 70% -> refused.
     validate_configuration(
         CLOSED_LOOP_PROFILE,
-        _closed_loop_config(sample_rate=3_000_000, slot_samples=4096, tx_offset_us=634, slot_period_us=2000),
+        _closed_loop_config(
+            sample_rate=2_000_000, slot_samples=7000, rx_samples=1024, tx_offset_us=0, slot_period_us=5000
+        ),
         device_limits=_limits(),
         adapter_options=opts,
     )
-    with pytest.raises(ValueError, match="tx_offset_us"):
+    with pytest.raises(ValueError, match="70%"):
         validate_configuration(
             CLOSED_LOOP_PROFILE,
-            _closed_loop_config(sample_rate=3_000_000, slot_samples=4096, tx_offset_us=635, slot_period_us=2000),
+            _closed_loop_config(
+                sample_rate=2_000_000, slot_samples=7001, rx_samples=1024, tx_offset_us=0, slot_period_us=5000
+            ),
+            device_limits=_limits(),
+            adapter_options=opts,
+        )
+
+    # Fractional us burst duration: 4096 / 3e6 = 1365.333... us; 70% of 3000 us = 2100 us -> max int offset 734.
+    validate_configuration(
+        CLOSED_LOOP_PROFILE,
+        _closed_loop_config(
+            sample_rate=3_000_000, slot_samples=4096, rx_samples=4096, tx_offset_us=734, slot_period_us=3000
+        ),
+        device_limits=_limits(),
+        adapter_options=opts,
+    )
+    with pytest.raises(ValueError, match="70%"):
+        validate_configuration(
+            CLOSED_LOOP_PROFILE,
+            _closed_loop_config(
+                sample_rate=3_000_000, slot_samples=4096, rx_samples=4096, tx_offset_us=735, slot_period_us=3000
+            ),
             device_limits=_limits(),
             adapter_options=opts,
         )
@@ -996,37 +1170,38 @@ def test_closed_loop_rx_samples_and_tx_offset_us_validation():
     # Float tx_offset_us normalized cleanly; exact boundary enforced with float sample_rate too.
     norm_flt = validate_configuration(
         CLOSED_LOOP_PROFILE,
-        _closed_loop_config(sample_rate=2_000_000, slot_samples=4096, tx_offset_us=951.5, slot_period_us=3000),
+        _closed_loop_config(sample_rate=2_000_000, slot_samples=4096, tx_offset_us=4951.5, slot_period_us=10_000),
         device_limits=_limits(),
         adapter_options=opts,
     )
-    assert norm_flt["tx_offset_us"] == 951.5
-    with pytest.raises(ValueError, match="tx_offset_us"):
+    assert norm_flt["tx_offset_us"] == 4951.5
+    with pytest.raises(ValueError, match="70%"):
         validate_configuration(
             CLOSED_LOOP_PROFILE,
-            _closed_loop_config(sample_rate=2_000_000, slot_samples=4096, tx_offset_us=952.5, slot_period_us=3000),
+            _closed_loop_config(sample_rate=2_000_000, slot_samples=4096, tx_offset_us=4952.5, slot_period_us=10_000),
             device_limits=_limits(),
             adapter_options=opts,
         )
-    with pytest.raises(ValueError, match="rx_samples"):
+    with pytest.raises(ValueError, match="50%"):
         validate_configuration(
             CLOSED_LOOP_PROFILE,
-            _closed_loop_config(sample_rate=1_999_999.6, slot_samples=1024, rx_samples=4096, slot_period_us=2048),
+            _closed_loop_config(sample_rate=1_999_999.6, slot_samples=1024, rx_samples=4096, slot_period_us=4096),
             device_limits=_limits(),
             adapter_options=opts,
         )
 
-    # Omitting slot_period_us auto-sizes to max(slot_samples/sr, rx_samples/sr, tx_offset_us + slot_samples/sr).
+    # Omitting slot_period_us auto-sizes to satisfy both 50% RX and 70% TX caps and stays idempotent.
     cfg_no_period = _closed_loop_config(sample_rate=2_000_000, slot_samples=1024, rx_samples=4096, tx_offset_us=1000)
     del cfg_no_period["slot_period_us"]
     auto_rx = validate_configuration(CLOSED_LOOP_PROFILE, cfg_no_period, device_limits=_limits(), adapter_options=opts)
-    assert auto_rx["slot_period_us"] == 2048
+    assert auto_rx["slot_period_us"] == 4096  # 2 * 2048 us
     assert validate_configuration(CLOSED_LOOP_PROFILE, auto_rx, device_limits=_limits(), adapter_options=opts) == auto_rx
 
     cfg_no_period_tx = _closed_loop_config(sample_rate=2_000_000, slot_samples=1024, rx_samples=2048, tx_offset_us=1500)
     del cfg_no_period_tx["slot_period_us"]
     auto_tx = validate_configuration(CLOSED_LOOP_PROFILE, cfg_no_period_tx, device_limits=_limits(), adapter_options=opts)
-    assert auto_tx["slot_period_us"] == 2012  # 1500 + 512
+    assert auto_tx["slot_period_us"] == 2875  # ceil((1500 + 512) * 10 / 7)
+    assert validate_configuration(CLOSED_LOOP_PROFILE, auto_tx, device_limits=_limits(), adapter_options=opts) == auto_tx
 
     # Invalid rx_samples and tx_offset_us values rejected.
     bad_r37 = [
@@ -1044,7 +1219,7 @@ def test_closed_loop_rx_samples_and_tx_offset_us_validation():
         _closed_loop_config(tx_offset_us=float("nan")),
         _closed_loop_config(tx_offset_us=float("inf")),
         _closed_loop_config(tx_offset_us=1 << 32),
-        _closed_loop_config(rx_samples=6001, slot_period_us=3000),  # 3000.5 us > 3000 us
+        _closed_loop_config(rx_samples=6001, slot_period_us=6000),  # > 50% of 6000 us
         _closed_loop_config(tx_offset_us=10_000, slot_period_us=10_000),  # leaves 0 for burst
     ]
     for bad in bad_r37:
@@ -1055,3 +1230,159 @@ def test_closed_loop_rx_samples_and_tx_offset_us_validation():
     for key_val in ({"rx_samples": 4096}, {"tx_offset_us": 0}):
         with pytest.raises(ValueError, match="unknown configuration field"):
             validate_configuration("slotted", _config(**key_val), device_limits=_limits())
+
+
+def test_closed_loop_rejects_slot_and_rx_samples_smaller_than_shortest_phy_frame(monkeypatch):
+    import sys
+    from remoterf_device_core.adapters.pluto_fastslot import phy
+
+    opts = {"closed_loop_peers": ["127.0.0.0/8"]}
+
+    for sps in (5, 8, 16):
+        min_n = phy.frame_samples(0, phy.MCS_16QAM, sps)
+        assert min_n > 512
+        # slot_samples = min_n - 1 refused; min_n accepted.
+        with pytest.raises(ValueError, match="slot_samples"):
+            validate_configuration(
+                CLOSED_LOOP_PROFILE,
+                _closed_loop_config(sps=sps, slot_samples=min_n - 1, rx_samples=min_n, slot_period_us=10_000),
+                device_limits=_limits(),
+                adapter_options=opts,
+            )
+        validate_configuration(
+            CLOSED_LOOP_PROFILE,
+            _closed_loop_config(sps=sps, slot_samples=min_n, rx_samples=min_n, slot_period_us=10_000),
+            device_limits=_limits(),
+            adapter_options=opts,
+        )
+
+    for sps in (4, 8, 16):
+        min_n = phy.frame_samples(0, phy.MCS_16QAM, sps)
+        # rx_samples = min_n - 1 refused; min_n accepted.
+        with pytest.raises(ValueError, match="rx_samples"):
+            validate_configuration(
+                CLOSED_LOOP_PROFILE,
+                _closed_loop_config(sps=sps, slot_samples=4096, rx_samples=min_n - 1, slot_period_us=10_000),
+                device_limits=_limits(),
+                adapter_options=opts,
+            )
+        validate_configuration(
+            CLOSED_LOOP_PROFILE,
+            _closed_loop_config(sps=sps, slot_samples=4096, rx_samples=min_n, slot_period_us=10_000),
+            device_limits=_limits(),
+            adapter_options=opts,
+        )
+
+    # Slotted validation still never imports phy.
+    monkeypatch.delitem(sys.modules, "remoterf_device_core.adapters.pluto_fastslot.phy", raising=False)
+    validate_configuration("slotted", _config(), device_limits=_limits())
+    assert "remoterf_device_core.adapters.pluto_fastslot.phy" not in sys.modules
+
+
+def test_closed_loop_controller_host_usable_unicast_and_peer_cidrs():
+    good_key = base64.b64encode(bytes(32)).decode("ascii")
+    broad_opts = {"closed_loop_peers": ["0.0.0.0/0", "::/0"]}
+
+    # Non-unicast / unusable addresses are refused EVEN WHEN matched by a broad operator CIDR.
+    for bad_host in (
+        "0.0.0.0",
+        "0.1.2.3",
+        "224.0.0.1",
+        "224.0.0.251",
+        "240.0.0.1",
+        "255.255.255.255",
+        "::",
+        "ff02::1",
+        "fe80::1",
+        "100::1",
+        "::ffff:127.0.0.1",
+    ):
+        with pytest.raises(ValueError, match="controller\\.host"):
+            validate_configuration(
+                CLOSED_LOOP_PROFILE,
+                _closed_loop_config(controller={"host": bad_host, "port": 9999, "key_b64": good_key}),
+                device_limits=_limits(),
+                adapter_options=broad_opts,
+            )
+
+    # Usable unicast IPv4 & IPv6 addresses succeed under broad CIDRs.
+    for good_host in ("127.0.0.1", "10.1.2.3", "100.64.0.1", "192.168.4.1", "::1", "fd7a:115c:a1e0::1", "2001:db8::1"):
+        norm = validate_configuration(
+            CLOSED_LOOP_PROFILE,
+            _closed_loop_config(controller={"host": good_host, "port": 9999, "key_b64": good_key}),
+            device_limits=_limits(),
+            adapter_options=broad_opts,
+        )
+        assert norm["controller"]["host"] == good_host
+
+    # Subnet network & broadcast addresses are refused for matching IPv4 CIDRs with prefixlen < 31.
+    subnet_opts = {"closed_loop_peers": ["192.168.4.0/24", "127.0.0.0/8"]}
+    for net_or_bcast in ("192.168.4.0", "192.168.4.255", "127.0.0.0", "127.255.255.255"):
+        with pytest.raises(ValueError, match="network or broadcast"):
+            validate_configuration(
+                CLOSED_LOOP_PROFILE,
+                _closed_loop_config(controller={"host": net_or_bcast, "port": 9999, "key_b64": good_key}),
+                device_limits=_limits(),
+                adapter_options=subnet_opts,
+            )
+    for host_ip in ("192.168.4.1", "192.168.4.254", "127.0.0.1"):
+        validate_configuration(
+            CLOSED_LOOP_PROFILE,
+            _closed_loop_config(controller={"host": host_ip, "port": 9999, "key_b64": good_key}),
+            device_limits=_limits(),
+            adapter_options=subnet_opts,
+        )
+
+    # /31 (RFC 3021) and /32 allow both/single host addresses.
+    p2p_opts = {"closed_loop_peers": ["192.168.4.10/31", "10.0.0.5/32"]}
+    for host_ip in ("192.168.4.10", "192.168.4.11", "10.0.0.5"):
+        validate_configuration(
+            CLOSED_LOOP_PROFILE,
+            _closed_loop_config(controller={"host": host_ip, "port": 9999, "key_b64": good_key}),
+            device_limits=_limits(),
+            adapter_options=p2p_opts,
+        )
+
+    # parse_adapter_options rejects non-unicast / dead peer CIDRs with invalid_configuration.
+    for bad_cidr in (
+        "224.0.0.0/4",
+        "224.0.0.251/32",
+        "ff00::/8",
+        "0.0.0.0/32",
+        "::/128",
+        "0.0.0.0/8",
+        "240.0.0.0/4",
+        "255.255.255.255/32",
+        "fe80::/10",
+        "::ffff:10.0.0.0/104",
+    ):
+        with pytest.raises(IntegrationError) as exc:
+            parse_adapter_options({"closed_loop_peers": [bad_cidr]})
+        assert exc.value.code == "invalid_configuration"
+
+
+def test_closed_loop_requires_integer_slot_period_us():
+    opts = {"closed_loop_peers": ["127.0.0.0/8"]}
+    for bad_period in (2048.5, 10_000.0, True, "10000", 0, -5, 1 << 32):
+        with pytest.raises(ValueError, match="slot_period_us"):
+            validate_configuration(
+                CLOSED_LOOP_PROFILE,
+                _closed_loop_config(slot_period_us=bad_period),
+                device_limits=_limits(),
+                adapter_options=opts,
+            )
+    norm = validate_configuration(
+        CLOSED_LOOP_PROFILE,
+        _closed_loop_config(slot_period_us=10_000),
+        device_limits=_limits(),
+        adapter_options=opts,
+    )
+    assert type(norm["slot_period_us"]) is int and norm["slot_period_us"] == 10_000
+
+    # Slotted profile retains fractional slot_period_us support.
+    norm_slot = validate_configuration(
+        "slotted",
+        _config(slot_period_us=2048.5),
+        device_limits=_limits(),
+    )
+    assert norm_slot["slot_period_us"] == 2048.5

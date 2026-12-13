@@ -977,6 +977,8 @@ def test_host_device_manager_initialize_and_reload_leaves_fenced_pluto_unopened(
 
 def test_host_adapter_options_plumbing_and_prevalidation(tmp_path, monkeypatch):
     from remoterf_device_core.adapters import pluto_fastslot
+    from remoterf_device_core.integrations import supervision
+    from remoteRF_host.common.grpc.v2_codec import decode_value
 
     seen_contexts = []
 
@@ -1003,7 +1005,9 @@ def test_host_adapter_options_plumbing_and_prevalidation(tmp_path, monkeypatch):
     mod.create_adapter = DummyHostAdapter
     monkeypatch.setitem(sys.modules, "host_opts_dummy_adapter", mod)
 
-    manifest_path = tmp_path / "dummy.json"
+    host_root = tmp_path / "host"
+    host_root.mkdir(parents=True)
+    manifest_path = host_root / "dummy.json"
     manifest_path.write_text(json.dumps({
         "id": "org.example.host_opts",
         "version": "1.0.0",
@@ -1013,7 +1017,7 @@ def test_host_adapter_options_plumbing_and_prevalidation(tmp_path, monkeypatch):
         "profiles": ["p1"],
         "actions": ["health"],
     }))
-    manifest_empty = tmp_path / "dummy_empty.json"
+    manifest_empty = host_root / "dummy_empty.json"
     manifest_empty.write_text(json.dumps({
         "id": "org.example.host_empty",
         "version": "1.0.0",
@@ -1023,10 +1027,29 @@ def test_host_adapter_options_plumbing_and_prevalidation(tmp_path, monkeypatch):
         "profiles": ["p1"],
         "actions": ["health"],
     }))
+    init = {
+        "serial": SERIAL,
+        "poe": True,
+        "ip": IP,
+        "poe_port": "ether2",
+        "tx_min_freq": 902e6,
+        "tx_max_freq": 928e6,
+        "tx_max_gain_db": -10.0,
+    }
+    devices_path = host_root / "devices.yml"
+    devices_path.write_text(json.dumps({
+        "devices": [{
+            "device_id": 101,
+            "device_type": "adalm_pluto",
+            "name": "pluto-101",
+            "init": dict(init),
+        }],
+    }))
     fastslot_manifest = str(Path(pluto_fastslot.__file__).with_name("integration.json"))
-    (tmp_path / "integrations.json").write_text(json.dumps({
+    (host_root / "integrations.json").write_text(json.dumps({
         "version": 1,
         "enabled": True,
+        "cgroup_root": str(tmp_path / "fake-cgroup"),
         "manifests": [str(manifest_path), str(manifest_empty), fastslot_manifest],
         "devices": {
             "101": {
@@ -1041,24 +1064,20 @@ def test_host_adapter_options_plumbing_and_prevalidation(tmp_path, monkeypatch):
         },
     }))
 
-    init = {
-        "serial": SERIAL,
-        "poe": True,
-        "ip": IP,
-        "poe_port": "ether2",
-        "tx_min_freq": 902e6,
-        "tx_max_freq": 928e6,
-        "tx_max_gain_db": -10.0,
-    }
     events = []
     inventory = FakePlutoInventory(init, events=events)
     inventory.configure_lockouts(parse_lockouts(init))
 
     manager = v2.SessionManager()
     access = AccessTable()
-    journal = Journal(tmp_path / "journal")
-    access.configure({101: f"adalm_pluto:serial:{SERIAL}"}, journal)
+    sup = FakeSupervisor()
+    monkeypatch.setattr(supervision, "CgroupSupervisor", lambda root, state: sup)
+    monkeypatch.setattr(dm, "hardware_access", access)
     monkeypatch.setattr(v2, "hardware_access", access)
+    monkeypatch.setattr(v2, "session_manager", manager)
+    monkeypatch.setattr(bridge, "session_manager", manager)
+    monkeypatch.setattr(dm, "get_host_config_dir", lambda: host_root)
+    monkeypatch.setattr(dm, "_devices_yaml_path", lambda: devices_path)
     monkeypatch.setattr(v2, "resolve_gid_for_token", lambda token: 101)
     monkeypatch.setattr(v2, "token_matches_device", lambda *args: True)
     monkeypatch.setattr(
@@ -1073,24 +1092,24 @@ def test_host_adapter_options_plumbing_and_prevalidation(tmp_path, monkeypatch):
         },
     )
 
-    cfg = Configuration.load(tmp_path / "integrations.json")
-    records = {101: {"TYPE": "adalm_pluto", "INIT": dict(init)}}
-    sup = FakeSupervisor()
-    ctrl = Controller(
-        cfg,
-        state_dir=tmp_path / "state",
-        journal=journal,
-        supervisor=sup,
-        installed_mapping={101: f"adalm_pluto:serial:{SERIAL}"},
-        device_contexts=cfg.device_contexts(records),
-        inventory_records=records,
-        config_root=tmp_path,
-    )
-    manager.integrations = ctrl
-    session = manager.open("host-tok")
+    saved_init = dm._integrations_initialized
+    ctrl = dm.initialize_integrations(host_root)
+    assert manager.integrations is ctrl
+
+    def invoke_bridge(sess, method, payload):
+        req = _request_for(sess, method, payload)
+        wire_resp = bridge.run_bridge(
+            operation="Invoke",
+            gid=101,
+            args={"wire": map_arg(req.SerializeToString())},
+            granted_tags=("SIDECAR",),
+        )["wire"]
+        return grpc_pb2.InvokeResponse.FromString(unmap_arg(wire_resp))
+
+    session = manager.open(dm.make_host_bridge_token(101))
     gen = session.handles[session.root_handle].generation
     try:
-        # Host pre-validation refuses closed_loop when pluto_fastslot has no peers configured.
+        # 1. Real host initialize_integrations + Dynamic v2 bridge refuses closed_loop without peers BEFORE release.
         key_b64 = base64.b64encode(bytes(32)).decode("ascii")
         cl_cfg = {
             "sample_rate": 2_000_000,
@@ -1102,25 +1121,23 @@ def test_host_adapter_options_plumbing_and_prevalidation(tmp_path, monkeypatch):
             "max_slots": 5,
             "controller": {"host": "127.0.0.1", "port": 9999, "key_b64": key_b64},
         }
-        with pytest.raises(IntegrationError) as caught:
-            ctrl.dispatch(
-                manager,
-                session,
-                "integration_start",
-                {
-                    "integration_id": "org.remoterf.pluto_fastslot",
-                    "profile": "closed_loop",
-                    "configuration": cl_cfg,
-                    "request_key": "cl-disabled",
-                    "generation": gen,
-                },
-            )
-        assert caught.value.code == "closed_loop_disabled"
+        disabled_resp = invoke_bridge(
+            session,
+            "integration_start",
+            {
+                "integration_id": "org.remoterf.pluto_fastslot",
+                "profile": "closed_loop",
+                "configuration": cl_cfg,
+                "request_key": "cl-disabled",
+                "generation": gen,
+            },
+        )
+        assert disabled_resp.error.code == "RemoteRFProtocolError"
+        assert json.loads(disabled_resp.error.details_json)["integration_code"] == "closed_loop_disabled"
         assert events == ["create_session_schema"]  # refused before native release
 
-        # Host custom adapter receives frozen Context.adapter_options.
-        started = ctrl.dispatch(
-            manager,
+        # 2. Host custom adapter receives frozen Context.adapter_options through initialize_integrations + bridge Invoke.
+        start_resp = invoke_bridge(
             session,
             "integration_start",
             {
@@ -1131,8 +1148,9 @@ def test_host_adapter_options_plumbing_and_prevalidation(tmp_path, monkeypatch):
                 "generation": gen,
             },
         )
-        op_id = started["operation_id"]
-        until(lambda: ctrl.dispatch(manager, session, "integration_status", {"operation_id": op_id})["state"] == "RUNNING")
+        assert not start_resp.error.code, start_resp.error
+        op_id = decode_value(start_resp.result)["operation_id"]
+        until(lambda: decode_value(invoke_bridge(session, "integration_status", {"operation_id": op_id}).result)["state"] == "RUNNING")
         assert len(seen_contexts) == 1
         opts = seen_contexts[0].adapter_options
         assert isinstance(opts, MappingProxyType)
@@ -1141,15 +1159,15 @@ def test_host_adapter_options_plumbing_and_prevalidation(tmp_path, monkeypatch):
         with pytest.raises(TypeError):
             opts["mode"] = "mutated"
 
-        ctrl.dispatch(manager, session, "integration_stop", {"operation_id": op_id})
-        until(lambda: ctrl.dispatch(manager, session, "integration_status", {"operation_id": op_id})["released"])
+        stop_resp = invoke_bridge(session, "integration_stop", {"operation_id": op_id})
+        assert not stop_resp.error.code, stop_resp.error
+        until(lambda: decode_value(invoke_bridge(session, "integration_status", {"operation_id": op_id}).result)["released"])
 
-        # Adapter absent from adapter_options gets read-only empty mapping {}.
+        # 3. Adapter absent from adapter_options gets read-only empty mapping {}.
         session.schema.device.powered = True
         session.schema.device._pluto = object()
         gen2 = session.handles[session.root_handle].generation
-        started2 = ctrl.dispatch(
-            manager,
+        start_resp2 = invoke_bridge(
             session,
             "integration_start",
             {
@@ -1160,16 +1178,18 @@ def test_host_adapter_options_plumbing_and_prevalidation(tmp_path, monkeypatch):
                 "generation": gen2,
             },
         )
-        op_id2 = started2["operation_id"]
-        until(lambda: ctrl.dispatch(manager, session, "integration_status", {"operation_id": op_id2})["state"] == "RUNNING")
+        assert not start_resp2.error.code, start_resp2.error
+        op_id2 = decode_value(start_resp2.result)["operation_id"]
+        until(lambda: decode_value(invoke_bridge(session, "integration_status", {"operation_id": op_id2}).result)["state"] == "RUNNING")
         assert len(seen_contexts) == 2
         assert isinstance(seen_contexts[1].adapter_options, MappingProxyType)
         assert dict(seen_contexts[1].adapter_options) == {}
-        ctrl.dispatch(manager, session, "integration_stop", {"operation_id": op_id2})
-        until(lambda: ctrl.dispatch(manager, session, "integration_status", {"operation_id": op_id2})["released"])
+        stop_resp2 = invoke_bridge(session, "integration_stop", {"operation_id": op_id2})
+        assert not stop_resp2.error.code, stop_resp2.error
+        until(lambda: decode_value(invoke_bridge(session, "integration_status", {"operation_id": op_id2}).result)["released"])
     finally:
         manager.close_all()
         until(lambda: not manager._closing_sessions)
         ctrl.shutdown()
         ctrl.close()
-        journal.close()
+        dm._integrations_initialized = saved_init

@@ -1408,7 +1408,7 @@ def test_closed_loop_rx_samples_and_tx_offset_us_wait_stop_and_heartbeat(tmp_pat
             slot_samples=1024,
             rx_samples=2048,
             tx_offset_us=200_000,
-            slot_period_us=250_000,
+            slot_period_us=300_000,
             heartbeat_ms=500,
             operator_duty=100,
         )
@@ -1478,7 +1478,7 @@ def test_closed_loop_rx_samples_and_tx_offset_us_wait_stop_and_heartbeat(tmp_pat
             slot_samples=1024,
             rx_samples=2048,
             tx_offset_us=200_000,
-            slot_period_us=250_000,
+            slot_period_us=300_000,
             heartbeat_ms=60,
             operator_duty=100,
         )
@@ -1496,3 +1496,306 @@ def test_closed_loop_rx_samples_and_tx_offset_us_wait_stop_and_heartbeat(tmp_pat
     assert ctrl3.obs and ctrl3.obs[0].action == control.ACT_IDLE
     assert ctrl3.obs[0].reason == control.REASON_HEARTBEAT_STALE
     assert ctrl3.ends and ctrl3.ends[0].end_reason == control.END_CONTROLLER_LOST
+
+
+class _InMemoryUdpSocket:
+    """In-memory non-blocking UDP socket stand-in so closed_loop regression tests run in sandboxes."""
+
+    def __init__(self, key: bytes, peer_addr: tuple[str, int], *, on_hello=None, on_obs=None, on_send=None):
+        self.key = key
+        self.peer_addr = peer_addr
+        self._on_hello = on_hello
+        self._on_obs = on_obs
+        self._on_send = on_send
+        self.rx_queue: list[tuple[bytes, tuple[str, int]]] = []
+        self.hellos: list[control.Hello] = []
+        self.obs: list[control.Obs] = []
+        self.ends: list[control.End] = []
+        self.closed = False
+
+    def bind(self, _addr) -> None:
+        pass
+
+    def setblocking(self, _flag: bool) -> None:
+        pass
+
+    def inject(self, pkt: bytes, addr: tuple[str, int] | None = None) -> None:
+        self.rx_queue.append((pkt, self.peer_addr if addr is None else addr))
+
+    def sendto(self, pkt: bytes, addr) -> int:
+        if self._on_send is not None:
+            self._on_send(pkt, addr)
+        decoded = control.decode_datagram(pkt, self.key)
+        if decoded is not None:
+            mtype, nonce, msg = decoded
+            if mtype == control.MSG_HELLO:
+                self.hellos.append(msg)
+                if self._on_hello is not None:
+                    self._on_hello(self, nonce, msg)
+            elif mtype == control.MSG_OBS:
+                self.obs.append(msg)
+                if self._on_obs is not None:
+                    self._on_obs(self, nonce, msg)
+            elif mtype == control.MSG_END:
+                self.ends.append(msg)
+        return len(pkt)
+
+    def recvfrom(self, bufsize: int):
+        if not self.rx_queue:
+            raise BlockingIOError
+        pkt, addr = self.rx_queue.pop(0)
+        return pkt[:bufsize], addr
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_closed_loop_final_slot_playout_enforces_heartbeat_and_mutes_controller_lost(tmp_path, monkeypatch):
+    """R3A-1 regression: final-slot playout wait keeps dead-man heartbeat active and mutes on staleness."""
+    key, key_b64 = _key_pair()
+    clock = FakeClock(step_s=0.0001)
+
+    # 1. Controller sends TX decision for slot 0 (max_slots=1, period=200 ms, heartbeat=50 ms) then goes silent.
+    # Worker MUST mute at ~50 ms and end controller_lost rather than holding TX gain for the full 200 ms.
+    sent_once = [False]
+    last_rx_s: list[float] = []
+    mute_times: list[float] = []
+
+    class FinalSlotPluto(FakePluto):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self._raised = False
+
+        @FakePluto.tx_hardwaregain_chan0.setter
+        def tx_hardwaregain_chan0(self, value):
+            FakePluto.tx_hardwaregain_chan0.fset(self, value)
+            if float(value) > MIN_TX_GAIN_DB:
+                self._raised = True
+            elif self._raised and float(value) == MIN_TX_GAIN_DB:
+                mute_times.append(clock.now)
+
+    def on_hello_silent(sock: _InMemoryUdpSocket, nonce: bytes, _hello: control.Hello):
+        if not sent_once[0]:
+            sent_once[0] = True
+            sock.inject(
+                control.encode_decision(
+                    key,
+                    nonce,
+                    control.Decision(for_slot=0, act=control.ACT_TX, ch=0, mcs=phy.MCS_16QAM, payload=b"r3a1"),
+                )
+            )
+            last_rx_s.append(clock.now)
+
+    sock_silent = _InMemoryUdpSocket(key, ("127.0.0.1", 9999), on_hello=on_hello_silent)
+    monkeypatch.setattr(worker.socket, "socket", lambda *a, **kw: sock_silent)
+
+    radio = FinalSlotPluto(fastlock=True)
+    job = _cl_job(
+        port=9999,
+        key_b64=key_b64,
+        max_slots=1,
+        slot_samples=4096,
+        slot_period_us=200_000,
+        heartbeat_ms=50,
+        operator_duty=100,
+    )
+    summary = worker.run_plan(
+        job,
+        radio=radio,
+        artifacts_dir=tmp_path / "r3a1_lost",
+        clock=clock,
+        sleep=clock.sleep,
+    )
+    assert summary["ok"] is True
+    assert summary["end_reason"] == "controller_lost"
+    assert summary["slots"] == 1
+    assert summary["tx"] == 1
+    assert radio.tx_hardwaregain_chan0 == MIN_TX_GAIN_DB
+    assert last_rx_s and mute_times
+    assert (mute_times[0] - last_rx_s[0]) <= 0.065  # muted right after 50 ms, NOT 200 ms!
+    assert summary["duration_s"] < 0.12
+    assert sock_silent.ends and sock_silent.ends[0].end_reason == control.END_CONTROLLER_LOST
+
+    # 2. Control case: keepalives during the 200 ms final playout wait let the run complete normally.
+    clock2 = FakeClock(step_s=0.0001)
+    sent_once2 = [False]
+    nonce_box: list[bytes] = []
+
+    def on_hello_alive(sock: _InMemoryUdpSocket, nonce: bytes, _hello: control.Hello):
+        if not sent_once2[0]:
+            sent_once2[0] = True
+            nonce_box.append(nonce)
+            sock.inject(
+                control.encode_decision(
+                    key,
+                    nonce,
+                    control.Decision(for_slot=0, act=control.ACT_TX, ch=0, mcs=phy.MCS_16QAM, payload=b"ok"),
+                )
+            )
+
+    sock_alive = _InMemoryUdpSocket(key, ("127.0.0.1", 9999), on_hello=on_hello_alive)
+    monkeypatch.setattr(worker.socket, "socket", lambda *a, **kw: sock_alive)
+
+    def keepalive_sleep(dt: float) -> None:
+        clock2.sleep(dt)
+        if nonce_box:
+            sock_alive.inject(control.encode_keepalive(key, nonce_box[0]))
+
+    radio2 = FakePluto(fastlock=True)
+    summary2 = worker.run_plan(
+        job,
+        radio=radio2,
+        artifacts_dir=tmp_path / "r3a1_ok",
+        clock=clock2,
+        sleep=keepalive_sleep,
+    )
+    assert summary2["ok"] is True
+    assert summary2["end_reason"] == "completed"
+    assert summary2["duration_s"] >= 0.195
+    assert sock_alive.ends and sock_alive.ends[0].end_reason == control.END_COMPLETED
+
+
+def test_closed_loop_obs_sent_before_csv_and_drain_right_before_decision_lookup(tmp_path, monkeypatch):
+    """HW-1 regression: OBS fires before CSV/bookkeeping, CSV defers on overruns, lead-1 drain catches arrivals."""
+    key, key_b64 = _key_pair()
+    clock = FakeClock(step_s=0.00001)
+    timeline: list[tuple[str, int]] = []
+
+    # Wrap _AtomicCsvStream.writerow so we observe exact ordering relative to radio ops and OBS sends.
+    orig_writerow = worker._AtomicCsvStream.writerow
+
+    def spy_writerow(self, row):
+        if row and type(row[0]) is int:
+            timeline.append(("csv", int(row[0])))
+        return orig_writerow(self, row)
+
+    monkeypatch.setattr(worker._AtomicCsvStream, "writerow", spy_writerow)
+
+    # Lead-1 controller: replies to HELLO with slot 0, and replies to OBS(s) with DECISION(s+1).
+    hello_seen = [False]
+
+    def on_hello(sock: _InMemoryUdpSocket, nonce: bytes, _hello: control.Hello):
+        if not hello_seen[0]:
+            hello_seen[0] = True
+            sock.inject(
+                control.encode_decision(
+                    key, nonce,
+                    control.Decision(for_slot=0, act=control.ACT_TX, ch=0, mcs=phy.MCS_16QAM, payload=b"s0"),
+                )
+            )
+
+    def on_obs(sock: _InMemoryUdpSocket, nonce: bytes, obs: control.Obs):
+        timeline.append(("obs", obs.slot))
+        next_s = obs.slot + 1
+        if next_s < 4:
+            act = control.ACT_LISTEN if next_s % 2 == 1 else control.ACT_TX
+            sock.inject(
+                control.encode_decision(
+                    key, nonce,
+                    control.Decision(for_slot=next_s, act=act, ch=next_s % 2, mcs=phy.MCS_16QAM, payload=b"nx"),
+                )
+            )
+
+    sock = _InMemoryUdpSocket(key, ("127.0.0.1", 9999), on_hello=on_hello, on_obs=on_obs)
+    monkeypatch.setattr(worker.socket, "socket", lambda *a, **kw: sock)
+
+    # Make each TX/RX take 10.5 ms inside a 10 ms slot so every slot overruns:
+    # CSV writing must be deferred off the critical path (NOT run between OBS(s) and slot s+1 radio op),
+    # and lead-1 decisions injected on OBS(s) must still be picked up by the pre-lookup drain with 0 missed!
+    slot_op_idx = [0]
+
+    class OverrunPluto(FakePluto):
+        def tx(self, samples):
+            timeline.append(("radio", slot_op_idx[0]))
+            slot_op_idx[0] += 1
+            clock.sleep(0.0105)
+            super().tx(samples)
+
+        def rx(self):
+            timeline.append(("radio", slot_op_idx[0]))
+            slot_op_idx[0] += 1
+            clock.sleep(0.0105)
+            return super().rx()
+
+    radio = OverrunPluto(fastlock=True)
+    job = _cl_job(
+        port=9999,
+        key_b64=key_b64,
+        max_slots=4,
+        slot_samples=4096,
+        slot_period_us=10_000,
+        heartbeat_ms=500,
+        operator_duty=100,
+    )
+    summary = worker.run_plan(
+        job,
+        radio=radio,
+        artifacts_dir=tmp_path / "hw1_art",
+        clock=clock,
+        sleep=clock.sleep,
+    )
+    assert summary["ok"] is True
+    assert summary["end_reason"] == "completed"
+    assert summary["slots"] == 4
+    assert summary["decision_missed"] == 0
+    assert summary["late_decisions"] == 0
+    assert summary["tx"] == 2 and summary["listen"] == 2
+
+    # Every slot's OBS is sent strictly after its radio op and strictly before its CSV row is written.
+    for s in range(4):
+        assert timeline.index(("radio", s)) < timeline.index(("obs", s)) < timeline.index(("csv", s))
+    # Because slots overran (no inter-slot slack), CSV formatting/writing was deferred off the
+    # critical path until after the last slot's radio op rather than delaying slot s+1!
+    assert timeline.index(("obs", 0)) < timeline.index(("radio", 1)) < timeline.index(("csv", 0))
+    assert timeline.index(("obs", 1)) < timeline.index(("radio", 2)) < timeline.index(("csv", 1))
+    assert timeline.index(("obs", 2)) < timeline.index(("radio", 3)) < timeline.index(("csv", 2))
+
+    # Published CSV still contains all 4 rows cleanly.
+    with (tmp_path / "hw1_art" / "run-0001.csv").open(encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    assert len(rows) == 4
+    assert [r["action"] for r in rows] == ["tx", "listen", "tx", "listen"]
+    assert all(r["reason"] == "ok" for r in rows)
+
+
+def test_closed_loop_start_alignment_sub_500us_and_quiet_while_waiting(tmp_path, monkeypatch):
+    """HW-3 regression on closed_loop: real wall-clock alignment < 500 us with radio quiet until target."""
+    key, key_b64 = _key_pair()
+
+    def on_hello(sock: _InMemoryUdpSocket, nonce: bytes, _hello: control.Hello):
+        sock.inject(control.encode_keepalive(key, nonce))
+        sock.inject(control.encode_decision(key, nonce, control.Decision(for_slot=0, act=control.ACT_IDLE)))
+
+    errors_us: list[float] = []
+    for idx in range(3):
+        sock = _InMemoryUdpSocket(key, ("127.0.0.1", 9999), on_hello=on_hello)
+        monkeypatch.setattr(worker.socket, "socket", lambda *a, **kw: sock)
+        target_ms = int((time.time() + 0.035) * 1000)
+        gain_wall: list[float] = []
+
+        class TimedGainPluto(FakePluto):
+            @FakePluto.tx_hardwaregain_chan0.setter
+            def tx_hardwaregain_chan0(self, value):
+                FakePluto.tx_hardwaregain_chan0.fset(self, value)
+                if float(value) > MIN_TX_GAIN_DB:
+                    gain_wall.append(time.time())
+
+        radio = TimedGainPluto(fastlock=True)
+        job = _cl_job(
+            port=9999,
+            key_b64=key_b64,
+            max_slots=1,
+            slot_samples=4096,
+            slot_period_us=10_000,
+            heartbeat_ms=500,
+            default_action="idle",
+            start_at_unix_ms=target_ms,
+        )
+        summary = worker.run_plan(job, radio=radio, artifacts_dir=tmp_path / f"cl_hw3_{idx}")
+        assert summary["ok"] is True
+        assert summary["end_reason"] == "completed"
+        assert gain_wall and gain_wall[0] >= (target_ms / 1000.0) - 0.0001
+        assert summary["start_error_us"] is not None
+        errors_us.append(abs(summary["start_error_us"]))
+
+    assert float(np.median(errors_us)) < 500.0, f"closed_loop median start error {errors_us} >= 500 us"

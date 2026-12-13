@@ -654,8 +654,14 @@ def test_lab_adapter_options_plumbing_and_prevalidation(tmp_path, monkeypatch):
     import base64
     from pathlib import Path
     from remoterf_device_core.adapters import pluto_fastslot
+    from remoterf_device_core.drivers.adalm_pluto.lockout_keys import parse_lockouts
+    from remoterf_device_core.integrations import supervision
+    from remoteRF_server.common.grpc import grpc_pb2
+    from remoteRF_server.common.grpc.v2_codec import decode_value
+    from remoteRF_server.common.utils import map_arg, unmap_arg
+    from remoteRF_server.server import host_dynamic_v2 as host_route
+    from remoteRF_server.server.v2_errors import RemoteRFProtocolError, error_envelope
 
-    # 1. Custom adapter receives deeply read-only adapter_options from integrations.json (and {} when absent).
     seen_contexts = []
 
     class DummyAdapter:
@@ -681,7 +687,9 @@ def test_lab_adapter_options_plumbing_and_prevalidation(tmp_path, monkeypatch):
     mod.create_adapter = DummyAdapter
     monkeypatch.setitem(sys.modules, "lab_opts_dummy_adapter", mod)
 
-    manifest_path = tmp_path / "dummy.json"
+    lab_root = tmp_path / "lab"
+    lab_root.mkdir()
+    manifest_path = lab_root / "dummy.json"
     manifest_path.write_text(json.dumps({
         "id": "org.example.dummy_opts",
         "version": "1.0.0",
@@ -691,7 +699,7 @@ def test_lab_adapter_options_plumbing_and_prevalidation(tmp_path, monkeypatch):
         "profiles": ["p1"],
         "actions": ["health"],
     }))
-    manifest_empty = tmp_path / "dummy_empty.json"
+    manifest_empty = lab_root / "dummy_empty.json"
     manifest_empty.write_text(json.dumps({
         "id": "org.example.dummy_empty",
         "version": "1.0.0",
@@ -702,9 +710,10 @@ def test_lab_adapter_options_plumbing_and_prevalidation(tmp_path, monkeypatch):
         "actions": ["health"],
     }))
     fastslot_manifest = str(Path(pluto_fastslot.__file__).with_name("integration.json"))
-    (tmp_path / "integrations.json").write_text(json.dumps({
+    (lab_root / "integrations.json").write_text(json.dumps({
         "version": 1,
         "enabled": True,
+        "cgroup_root": str(tmp_path / "fake-cgroup"),
         "manifests": [str(manifest_path), str(manifest_empty), fastslot_manifest],
         "devices": {
             "101": {
@@ -720,111 +729,195 @@ def test_lab_adapter_options_plumbing_and_prevalidation(tmp_path, monkeypatch):
         },
     }))
 
-    rig = _make_pluto_rig(
-        tmp_path,
-        monkeypatch,
-        lockouts={"tx_min_freq": 902e6, "tx_max_freq": 928e6, "tx_max_gain_db": -10.0},
+    init = {
+        "serial": SERIAL,
+        "poe": True,
+        "ip": IP,
+        "poe_port": "ether2",
+        "tx_min_freq": 902e6,
+        "tx_max_freq": 928e6,
+        "tx_max_gain_db": -10.0,
+    }
+    events = []
+    inventory = FakePlutoInventory(init, events=events)
+    inventory.configure_lockouts(parse_lockouts(init))
+
+    class _FakeSupervisor(Supervisor):
+        def describe(self):
+            return {"owners": list(self.scopes)}
+
+        def reopen(self, owner):
+            return self.scopes[owner]
+
+        def disconnect(self):
+            pass
+
+    manager = v2.SessionManager()
+    access = AccessTable()
+    sup = _FakeSupervisor()
+    monkeypatch.setattr(supervision, "CgroupSupervisor", lambda root, state: sup)
+    monkeypatch.setattr(v2, "hardware_access", access)
+    monkeypatch.setattr(v2, "session_manager", manager)
+    monkeypatch.setattr(v2, "resolve_gid_for_token", lambda token: 101)
+    monkeypatch.setattr(v2, "token_matches_device", lambda *args: True)
+    monkeypatch.setattr(
+        v2,
+        "get_local_device_context",
+        lambda gid: {"schema": inventory, "dtype": "adalm_pluto", "granted_tags": ("SIDECAR",)},
     )
-    try:
-        cfg = Configuration.load(tmp_path / "integrations.json")
-        records = {101: {"TYPE": "adalm_pluto", "INIT": dict(rig.init)}}
-        sup = Supervisor()
-        ctrl = control.Controller(
-            cfg,
-            state_dir=tmp_path / "state",
-            journal=rig.journal,
-            supervisor=sup,
-            installed_mapping={101: f"adalm_pluto:serial:{SERIAL}"},
-            device_contexts=cfg.device_contexts(records),
-            inventory_records=records,
-            config_root=tmp_path,
+    monkeypatch.setattr(v2.host_session_proxy, "is_remote_session", lambda _sid: False)
+
+    records = {101: {"TYPE": "adalm_pluto", "INIT": dict(init)}}
+    ctrl = control.initialize(manager, access, records, lab_root)
+    assert manager.integrations is ctrl
+
+    servicer = v2.DynamicControlV2Servicer()
+
+    def invoke(sess, method, payload):
+        req = grpc_pb2.InvokeRequest(
+            session_id=sess.session_id,
+            handle=sess.root_handle,
+            method=method,
+            overload_id="request",
+            args=[grpc_pb2.NamedValue(
+                name="request",
+                value=grpc_pb2.DynamicValue(json_value=json.dumps(payload)),
+            )],
         )
-        gen = rig.session.handles[rig.session.root_handle].generation
-        try:
-            # Lab pre-validation for pluto_fastslot refuses peer outside operator CIDR BEFORE release.
-            key_b64 = base64.b64encode(bytes(32)).decode("ascii")
-            cl_cfg = {
-                "sample_rate": 2_000_000,
-                "slot_samples": 4096,
-                "slot_period_us": 10_000,
-                "channels": [915_000_000],
-                "tx_gain_db": -20.0,
-                "rx_gain_db": 20.0,
-                "max_slots": 5,
-                "controller": {"host": "127.0.0.1", "port": 9999, "key_b64": key_b64},
-            }
-            with pytest.raises(IntegrationError) as caught:
-                ctrl.dispatch(
-                    rig.manager,
-                    rig.session,
-                    "integration_start",
-                    {
+        return servicer.Invoke(req, None)
+
+    session = manager.open("pluto-tok")
+    gen = session.handles[session.root_handle].generation
+    try:
+        # 1. Real Dynamic v2 Invoke refuses closed_loop peer outside operator CIDR BEFORE release.
+        key_b64 = base64.b64encode(bytes(32)).decode("ascii")
+        cl_cfg = {
+            "sample_rate": 2_000_000,
+            "slot_samples": 4096,
+            "slot_period_us": 10_000,
+            "channels": [915_000_000],
+            "tx_gain_db": -20.0,
+            "rx_gain_db": 20.0,
+            "max_slots": 5,
+            "controller": {"host": "127.0.0.1", "port": 9999, "key_b64": key_b64},
+        }
+        denied_resp = invoke(
+            session,
+            "integration_start",
+            {
+                "integration_id": "org.remoterf.pluto_fastslot",
+                "profile": "closed_loop",
+                "configuration": cl_cfg,
+                "request_key": "cl-denied",
+                "generation": gen,
+            },
+        )
+        assert denied_resp.error.code == "RemoteRFProtocolError"
+        assert json.loads(denied_resp.error.details_json)["integration_code"] == "closed_loop_peer_denied"
+        assert events == ["create_session_schema"]  # refused before native release
+
+        # 2. Custom adapter receives frozen Context.adapter_options through initialize() + Invoke.
+        start_resp = invoke(
+            session,
+            "integration_start",
+            {
+                "integration_id": "org.example.dummy_opts",
+                "profile": "p1",
+                "configuration": {},
+                "request_key": "dummy-1",
+                "generation": gen,
+            },
+        )
+        assert not start_resp.error.code, start_resp.error
+        op_id = decode_value(start_resp.result)["operation_id"]
+        until(lambda: decode_value(invoke(session, "integration_status", {"operation_id": op_id}).result)["state"] == "RUNNING")
+        assert len(seen_contexts) == 1
+        opts = seen_contexts[0].adapter_options
+        assert isinstance(opts, MappingProxyType)
+        assert opts["limit"] == 42
+        assert opts["peers"] == ("127.0.0.0/8",)
+        with pytest.raises(TypeError):
+            opts["limit"] = 99
+
+        stop_resp = invoke(session, "integration_stop", {"operation_id": op_id})
+        assert not stop_resp.error.code, stop_resp.error
+        until(lambda: decode_value(invoke(session, "integration_status", {"operation_id": op_id}).result)["released"])
+
+        # 3. Adapter absent from adapter_options gets read-only empty mapping {}.
+        session.schema.device.powered = True
+        session.schema.device._pluto = object()
+        gen2 = session.handles[session.root_handle].generation
+        start_resp2 = invoke(
+            session,
+            "integration_start",
+            {
+                "integration_id": "org.example.dummy_empty",
+                "profile": "p1",
+                "configuration": {},
+                "request_key": "dummy-2",
+                "generation": gen2,
+            },
+        )
+        assert not start_resp2.error.code, start_resp2.error
+        op_id2 = decode_value(start_resp2.result)["operation_id"]
+        until(lambda: decode_value(invoke(session, "integration_status", {"operation_id": op_id2}).result)["state"] == "RUNNING")
+        assert len(seen_contexts) == 2
+        assert isinstance(seen_contexts[1].adapter_options, MappingProxyType)
+        assert dict(seen_contexts[1].adapter_options) == {}
+        stop_resp2 = invoke(session, "integration_stop", {"operation_id": op_id2})
+        assert not stop_resp2.error.code, stop_resp2.error
+        until(lambda: decode_value(invoke(session, "integration_status", {"operation_id": op_id2}).result)["released"])
+
+        # 4. Proxied lab -> host DynamicControlV2Servicer.Invoke preserves closed_loop error codes.
+        proxy = host_route.HostDynamicV2Proxy()
+        proxy._sessions["host-cl-sess"] = host_route.HostSessionRoute(
+            "host-cl-sess",
+            101,
+            "pluto-host",
+            "101",
+            granted_tags=("SIDECAR",),
+            root_handle="host-root",
+        )
+        monkeypatch.setattr(v2, "host_session_proxy", proxy)
+        monkeypatch.setattr(host_route.hts, "get_tunnel_registry", lambda *a, **kw: object())
+        for expected_code in ("closed_loop_disabled", "closed_loop_peer_denied"):
+            def _forward(registry, *, host_id, device_id, function_name, args, timeout_sec, _code=expected_code):
+                assert (host_id, device_id, function_name) == ("pluto-host", "101", "DynamicV2:Invoke")
+                wire_req = grpc_pb2.InvokeRequest.FromString(unmap_arg(args["wire"]))
+                assert wire_req.method == "integration_start"
+                err_resp = grpc_pb2.InvokeResponse(
+                    error=error_envelope(
+                        RemoteRFProtocolError(
+                            f"refused: {_code}",
+                            details={"integration_code": _code},
+                            method="integration_start",
+                        )
+                    )
+                )
+                return {"wire": map_arg(err_resp.SerializeToString())}
+
+            monkeypatch.setattr(host_route.hts, "handle_host_device", _forward)
+            proxied_req = grpc_pb2.InvokeRequest(
+                session_id="host-cl-sess",
+                handle="host-root",
+                method="integration_start",
+                overload_id="request",
+                args=[grpc_pb2.NamedValue(
+                    name="request",
+                    value=grpc_pb2.DynamicValue(json_value=json.dumps({
                         "integration_id": "org.remoterf.pluto_fastslot",
                         "profile": "closed_loop",
                         "configuration": cl_cfg,
-                        "request_key": "cl-denied",
-                        "generation": gen,
-                    },
-                )
-            assert caught.value.code == "closed_loop_peer_denied"
-            assert rig.events == ["create_session_schema"]  # refused before native release
-
-            # Custom adapter receives frozen Context.adapter_options matching integrations.json.
-            started = ctrl.dispatch(
-                rig.manager,
-                rig.session,
-                "integration_start",
-                {
-                    "integration_id": "org.example.dummy_opts",
-                    "profile": "p1",
-                    "configuration": {},
-                    "request_key": "dummy-1",
-                    "generation": gen,
-                },
+                        "request_key": f"proxy-{expected_code}",
+                        "generation": 1,
+                    })),
+                )],
             )
-            op_id = started["operation_id"]
-            until(lambda: ctrl.dispatch(rig.manager, rig.session, "integration_status", {"operation_id": op_id})["state"] == "RUNNING")
-            assert len(seen_contexts) == 1
-            opts = seen_contexts[0].adapter_options
-            assert isinstance(opts, MappingProxyType)
-            assert opts["limit"] == 42
-            assert opts["peers"] == ("127.0.0.0/8",)
-            with pytest.raises(TypeError):
-                opts["limit"] = 99
-
-            ctrl.dispatch(rig.manager, rig.session, "integration_stop", {"operation_id": op_id})
-            until(lambda: ctrl.dispatch(rig.manager, rig.session, "integration_status", {"operation_id": op_id})["released"])
-
-            # Adapter absent from adapter_options gets read-only empty mapping {}.
-            # FakePoePluto does not implement power_up(), so mark the post-restore fake powered on.
-            rig.session.schema.device.powered = True
-            rig.session.schema.device._pluto = object()
-            gen2 = rig.session.handles[rig.session.root_handle].generation
-            started2 = ctrl.dispatch(
-                rig.manager,
-                rig.session,
-                "integration_start",
-                {
-                    "integration_id": "org.example.dummy_empty",
-                    "profile": "p1",
-                    "configuration": {},
-                    "request_key": "dummy-2",
-                    "generation": gen2,
-                },
-            )
-            op_id2 = started2["operation_id"]
-            until(lambda: ctrl.dispatch(rig.manager, rig.session, "integration_status", {"operation_id": op_id2})["state"] == "RUNNING")
-            assert len(seen_contexts) == 2
-            assert isinstance(seen_contexts[1].adapter_options, MappingProxyType)
-            assert dict(seen_contexts[1].adapter_options) == {}
-            ctrl.dispatch(rig.manager, rig.session, "integration_stop", {"operation_id": op_id2})
-            until(lambda: ctrl.dispatch(rig.manager, rig.session, "integration_status", {"operation_id": op_id2})["released"])
-        finally:
-            rig.manager.close_all()
-            until(lambda: not rig.manager._closing_sessions)
-            ctrl.shutdown()
-            ctrl.close()
+            proxied_resp = servicer.Invoke(proxied_req, None)
+            assert proxied_resp.error.code == "RemoteRFProtocolError"
+            assert json.loads(proxied_resp.error.details_json)["integration_code"] == expected_code
     finally:
-        rig.manager.close_all()
-        until(lambda: not rig.manager._closing_sessions)
-        rig.journal.close()
+        manager.close_all()
+        until(lambda: not manager._closing_sessions)
+        ctrl.shutdown()
+        ctrl.close()

@@ -15,8 +15,10 @@ import re
 from ..drivers.adalm_pluto.lockout_keys import ALL_LOCKOUT_KEYS, parse_lockouts
 from .contract import freeze_device_limits
 from .ownership import _unique_object
-from .payload import IntegrationError, object_data
+from .payload import IntegrationError, RESERVED_KEYS, object_data
 from .registry import Manifest, Registry
+
+_MAX_CONFIG_FILE_BYTES = 384 * 1024
 
 _PLUTO_HEX_SERIAL = re.compile(r'[0-9A-Fa-f]{1,64}')
 _PLUTO_BASE_INIT_KEYS = frozenset({'serial', 'poe', 'ip', 'poe_port', 'poe_switch', 'poe_user'})
@@ -87,6 +89,22 @@ def read_object(path):
         return object_data(json.loads(raw, object_pairs_hook=_unique_object))
     except (ValueError, UnicodeError, RecursionError) as exc:
         raise IntegrationError('invalid_configuration', 'invalid operator configuration') from exc
+
+
+def _read_config_object(path):
+    """Read integrations.json with room for 64 x 4096 B adapter_options plus 64 KiB base config."""
+    with Path(path).open('rb') as stream:
+        raw = stream.read(_MAX_CONFIG_FILE_BYTES + 1)
+    if len(raw) > _MAX_CONFIG_FILE_BYTES:
+        raise IntegrationError('payload_limit', 'operator configuration exceeds its budget')
+    try:
+        parsed = json.loads(raw, object_pairs_hook=_unique_object)
+    except (ValueError, UnicodeError, RecursionError) as exc:
+        raise IntegrationError('invalid_configuration', 'invalid operator configuration') from exc
+    if type(parsed) is not dict:
+        raise IntegrationError('invalid_payload', 'integration parameters must be an object')
+    raw_adapter_options = parsed.pop('adapter_options', {})
+    return object_data(parsed), raw_adapter_options
 
 
 def inventory_serial(record):
@@ -191,8 +209,8 @@ class Configuration:
         path = Path(path)
         if not path.exists():
             return cls()
-        raw = read_object(path)
-        if (set(raw) - {'version', 'enabled', 'manifests', 'devices', 'cgroup_root', 'limits', 'user_code', 'adapter_options'}
+        raw, raw_adapter_options = _read_config_object(path)
+        if (set(raw) - {'version', 'enabled', 'manifests', 'devices', 'cgroup_root', 'limits', 'user_code'}
                 or type(raw.get('version')) is not int or raw['version'] != 1
                 or type(raw.get('enabled', False)) is not bool):
             raise IntegrationError('invalid_configuration', 'invalid integration deployment configuration')
@@ -263,12 +281,13 @@ class Configuration:
             raise IntegrationError('invalid_configuration', 'invalid user_code integrations')
         if any(i not in declared for i in user_code):
             errors.append('adapter_metadata_unavailable')
-        raw_adapter_options = raw.get('adapter_options', {})
         if type(raw_adapter_options) is not dict or len(raw_adapter_options) > 64:
             raise IntegrationError('invalid_configuration', 'invalid adapter_options')
         adapter_options = {}
         for integration_id, row in raw_adapter_options.items():
-            if type(integration_id) is not str or not integration_id or type(row) is not dict:
+            if (type(integration_id) is not str or not integration_id
+                    or len(integration_id) > 128 or integration_id in RESERVED_KEYS
+                    or type(row) is not dict):
                 raise IntegrationError('invalid_configuration', 'invalid adapter_options')
             try:
                 validated_opts = object_data(row, max_bytes=4096)

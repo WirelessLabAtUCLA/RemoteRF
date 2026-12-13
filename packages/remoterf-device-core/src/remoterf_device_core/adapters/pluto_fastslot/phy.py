@@ -470,7 +470,7 @@ def demodulate(iq, sps: int, sample_rate: float) -> tuple[Frame | None, dict]:
     """
     try:
         arr = np.asarray(iq, dtype=np.complex128).ravel()
-    except (TypeError, ValueError):
+    except Exception:
         return None, {"energy_dbfs": MIN_ENERGY_DBFS}
 
     energy_dbfs, _, scaled = _safe_energy_dbfs(arr)
@@ -480,12 +480,20 @@ def demodulate(iq, sps: int, sample_rate: float) -> tuple[Frame | None, dict]:
     # Validate receiver parameters without raising.
     if isinstance(sps, bool) or not isinstance(sps, (int, np.integer)):
         return None, {"energy_dbfs": energy_dbfs}
-    sps_i = int(sps)
+    try:
+        sps_i = int(sps)
+    except Exception:
+        return None, {"energy_dbfs": energy_dbfs}
     if sps_i < MIN_SPS or sps_i > MAX_SPS:
         return None, {"energy_dbfs": energy_dbfs}
-    if isinstance(sample_rate, bool) or not isinstance(sample_rate, (int, float, np.number)):
+    if isinstance(sample_rate, (bool, complex, np.complexfloating)) or not isinstance(
+        sample_rate, (int, float, np.integer, np.floating)
+    ):
         return None, {"energy_dbfs": energy_dbfs}
-    fs = float(sample_rate)
+    try:
+        fs = float(sample_rate)
+    except (TypeError, ValueError, OverflowError):
+        return None, {"energy_dbfs": energy_dbfs}
     if not math.isfinite(fs) or fs <= 0.0:
         return None, {"energy_dbfs": energy_dbfs}
 

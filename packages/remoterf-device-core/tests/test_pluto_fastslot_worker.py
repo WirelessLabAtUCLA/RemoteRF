@@ -1297,3 +1297,118 @@ def test_start_at_unix_ms_aligns_and_stop_while_waiting_keeps_radio_quiet(tmp_pa
     assert all(val == MIN_TX_GAIN_DB for name, val in radio2.events if name == "tx_gain")
     assert radio2.tx_hardwaregain_chan0 == MIN_TX_GAIN_DB
     assert not (tmp_path / "artifacts2").exists() or not list((tmp_path / "artifacts2").iterdir())
+
+
+def test_start_alignment_two_stage_sleep_and_sub_500us_accuracy(tmp_path):
+    from remoterf_device_core.adapters.pluto_fastslot.worker import (
+        MAX_SLEEP_SLICE_S,
+        START_ALIGN_FINE_SLEEP_S,
+        _WorkerStopped,
+    )
+
+    # 1. Deterministic clock: coarse sleeps (<= 10 ms) down to ~3 ms before target, then short
+    # fine sleeps (<= 0.5 ms), landing well within < 500 us while radio stays quiet until target.
+    base_wall = 1_750_000_000.0
+    clock = FakeClock(step_s=0.00001)
+    start_clock = clock.now
+    wall = lambda: base_wall + (clock.now - start_clock)
+    target_ms = int((base_wall + 0.035) * 1000)
+
+    recorded_sleeps: list[tuple[float, float]] = []
+
+    def tracking_sleep(dt: float) -> None:
+        rem_before = (target_ms / 1000.0) - wall()
+        recorded_sleeps.append((rem_before, dt))
+        clock.sleep(dt)
+
+    job = _make_job(
+        channels=[915_000_000],
+        schedule="t0:p0",
+        repeat=1,
+        slot_period_us=1000,
+        start_at_unix_ms=target_ms,
+        wall_clock=wall,
+    )
+    radio = FakePluto(fastlock=True)
+    summary = run_plan(
+        job,
+        radio=radio,
+        artifacts_dir=tmp_path / "det_art",
+        clock=clock,
+        wall_clock=wall,
+        sleep=tracking_sleep,
+    )
+    assert summary["ok"] is True
+    assert summary["start_error_us"] is not None
+    assert abs(summary["start_error_us"]) < 500.0
+
+    # Verify coarse phase (>= 2 slices of ~10 ms) followed by fine phase (slices <= 0.5 ms inside last 3 ms).
+    wait_sleeps = [(rem, dt) for rem, dt in recorded_sleeps if rem > 0.0]
+    coarse = [dt for rem, dt in wait_sleeps if rem > 0.0031]
+    fine = [dt for rem, dt in wait_sleeps if 0.0 < rem <= 0.0031]
+    assert coarse and all(dt <= MAX_SLEEP_SLICE_S + 1e-9 for dt in coarse)
+    assert any(dt >= 0.009 for dt in coarse)
+    assert len(fine) >= 3
+    assert all(dt <= START_ALIGN_FINE_SLEEP_S + 1e-9 for dt in fine)
+
+    # 2. Real wall clock: coarse sleeps + fine sleeps + final spin achieve < 500 us error on FakePluto.
+    errors_us: list[float] = []
+    for idx in range(3):
+        real_target_ms = int((time.time() + 0.035) * 1000)
+        gain_wall: list[float] = []
+
+        class RealWallPluto(FakePluto):
+            @FakePluto.tx_hardwaregain_chan0.setter
+            def tx_hardwaregain_chan0(self, value):
+                FakePluto.tx_hardwaregain_chan0.fset(self, value)
+                if float(value) > MIN_TX_GAIN_DB:
+                    gain_wall.append(time.time())
+
+        real_radio = RealWallPluto(fastlock=True)
+        real_job = _make_job(
+            channels=[915_000_000],
+            schedule="t0:p0",
+            repeat=1,
+            slot_period_us=1000,
+            start_at_unix_ms=real_target_ms,
+        )
+        res = run_plan(real_job, radio=real_radio, artifacts_dir=tmp_path / f"real_art_{idx}")
+        assert res["ok"] is True
+        assert gain_wall and gain_wall[0] >= (real_target_ms / 1000.0) - 0.0001
+        assert res["start_error_us"] is not None
+        errors_us.append(abs(res["start_error_us"]))
+    assert float(np.median(errors_us)) < 500.0, f"median start error {errors_us} >= 500 us"
+
+    # 3. Stop triggered inside the final < 3 ms approach still aborts cleanly with radio quiet.
+    clock3 = FakeClock(step_s=0.00001)
+    start_clock3 = clock3.now
+    wall3 = lambda: base_wall + (clock3.now - start_clock3)
+    target_ms3 = int((base_wall + 0.025) * 1000)
+    stop_flag3 = [False]
+
+    def stop_in_fine_window(dt: float) -> None:
+        clock3.sleep(dt)
+        if (target_ms3 / 1000.0) - wall3() <= 0.002:
+            stop_flag3[0] = True
+
+    job3 = _make_job(
+        channels=[915_000_000],
+        schedule="t0:p0",
+        repeat=1,
+        slot_period_us=1000,
+        start_at_unix_ms=target_ms3,
+        wall_clock=wall3,
+    )
+    radio3 = FakePluto(fastlock=True)
+    with pytest.raises(_WorkerStopped):
+        run_plan(
+            job3,
+            radio=radio3,
+            artifacts_dir=tmp_path / "fine_stop",
+            clock=clock3,
+            wall_clock=wall3,
+            sleep=stop_in_fine_window,
+            stop_check=lambda: stop_flag3[0],
+        )
+    assert radio3.tx_calls == []
+    assert all(val == MIN_TX_GAIN_DB for name, val in radio3.events if name == "tx_gain")

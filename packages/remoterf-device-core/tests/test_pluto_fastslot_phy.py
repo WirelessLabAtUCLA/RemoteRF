@@ -495,8 +495,28 @@ def test_robustness_fuzz_never_raises() -> None:
         (4, float("nan")),
         (4, float("inf")),
         (4, None),
+        (4, 10**400),
+        (4, np.complex128(1.0 + 2.0j)),
     ]:
         frame, info = demodulate(valid_tx, bad_sps, bad_fs)  # type: ignore[arg-type]
+        assert frame is None
+        assert "energy_dbfs" in info and math.isfinite(info["energy_dbfs"])
+
+
+def test_demodulate_overflow_and_hostile_coercion_never_raises() -> None:
+    valid_tx = modulate(Frame(1, 2, 3, MCS_QPSK, b"payload"), 4)
+
+    class BoomArray:
+        def __array__(self, dtype=None):
+            raise RuntimeError("hostile __array__")
+
+    for bad_iq in ([10**400], [-(10**400)], BoomArray()):
+        frame, info = demodulate(bad_iq, 4, SAMPLE_RATE_HZ)
+        assert frame is None
+        assert info == {"energy_dbfs": MIN_ENERGY_DBFS}
+
+    for bad_fs in (10**400, -(10**400), np.complex128(2e6 + 1j)):
+        frame, info = demodulate(valid_tx, 4, bad_fs)  # type: ignore[arg-type]
         assert frame is None
         assert "energy_dbfs" in info and math.isfinite(info["energy_dbfs"])
 

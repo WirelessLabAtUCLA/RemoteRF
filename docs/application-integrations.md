@@ -368,9 +368,12 @@ read at startup and apply to scopes created afterwards.
 
 Optional top-level `adapter_options` maps integration IDs to arbitrary plain JSON
 objects (`<= 64` entries, each compact JSON encoding `<= 4096` bytes; invalid
-entries fail closed with `invalid_configuration`, and valid entries for
-undeclared integration IDs are ignored). The core framework does not interpret
-the contents; it passes a deeply read-only copy to the adapter as
+entries — including reserved protocol keys, excessive nesting, or over-budget
+entries — fail closed with `invalid_configuration`, and valid entries for
+undeclared integration IDs are ignored). `integrations.json` allows up to
+384 KiB on disk to accommodate up to `64 x 4096 B` of `adapter_options` while
+all other fields remain within the 64 KiB cap. The core framework does not
+interpret the contents; it passes a deeply read-only copy to the adapter as
 `Context.adapter_options` (`{}` when absent) on both lab and host paths.
 
 Optional top-level `user_code` lists integration IDs (default empty) whose
@@ -656,11 +659,16 @@ fail closed with `invalid_configuration`:
 | Option | Type / range | Default | Purpose |
 |---|---|---|---|
 | `tx_duty_max_per_100` | int `1..100` | `50` | Maximum TX slots allowed in any 100 consecutive slots across both profiles. |
-| `closed_loop_peers` | list of `<= 16` IPv4/IPv6 CIDR strings | `[]` | Allowed remote UDP controller CIDRs; empty refuses `closed_loop` with `closed_loop_disabled`. |
+| `closed_loop_peers` | list of `<= 16` IPv4/IPv6 CIDR strings | `[]` | Allowed remote UDP controller CIDRs; empty refuses `closed_loop` with `closed_loop_disabled`; non-unicast/dead CIDRs (multicast, unspecified `/32`/`/128`, `0.0.0.0/8`, IPv4 reserved, IPv6 link-local, IPv4-mapped IPv6) fail closed with `invalid_configuration`. |
 | `closed_loop_heartbeat_max_ms` | int `50..5000` | `1000` | Upper bound on run-configured `heartbeat_ms` dead-man timeout. |
 
-### Rolling TX duty cap, start alignment, and gain-first quiet
+### `run` action parameters, rolling TX duty cap, start alignment, and gain-first quiet
 
+- **`run` action parameters (per profile):** `run` accepts an optional parameter
+  object. In `slotted`, `run` accepts optional `repeat` and `start_at_unix_ms`
+  (`null` clears any pending startup timestamp). In `closed_loop`, `run` accepts
+  optional `max_slots` and `start_at_unix_ms` (`null` clears any pending startup
+  timestamp) and rejects `repeat`. `health` accepts no parameters.
 - **Rolling TX duty cap (both profiles):** Effective cap is
   `min(operator tx_duty_max_per_100, run config tx_duty_max_per_100 if given)`.
   In `slotted`, the validator checks every 100-slot window across `schedule x repeat`
@@ -668,11 +676,20 @@ fail closed with `invalid_configuration`:
   mentioning `tx_duty`. At runtime in both profiles, the worker enforces a 100-slot
   TX ring as defense in depth; any blocked TX becomes an idle slot with CSV reason
   `duty_blocked` and increments `duty_blocked`.
-- **Start alignment (`start_at_unix_ms`):** Optional integer Unix timestamp in
-  milliseconds for both profiles (also accepted as a `run` action parameter).
-  Refused if already passed or more than 60 s in the future. While waiting, TX gain
-  stays muted at `-89.75 dB` and stop/deadline/parent checks keep running at
-  `<= 10 ms` slices. Summary reports wall-clock `start_error_us`.
+- **Start alignment (`start_at_unix_ms`):** Optional positive integer Unix
+  timestamp in milliseconds for both profiles (also accepted as a `run` action
+  parameter, where `null` clears it). It is not re-checked against the wall clock
+  during `integration_start` or worker startup (avoiding races with cold PoE
+  boot); if supplied at `integration_start`, it is held once for the first `run`
+  and never persists across subsequent runs. At `run` admission it is refused if
+  already passed, more than 60 s in the future, or if the wait together with the
+  planned slots (and the 5 s `HELLO` handshake bound in `closed_loop`, taking
+  `max(5 s, start_wait_s)`) exceeds `action_timeout_s - 5 s`. While waiting, TX
+  gain stays muted at `-89.75 dB` and stop/deadline/parent (and heartbeat in
+  `closed_loop`) checks keep running; the worker uses coarse slices (`<= 10 ms`)
+  until ~3 ms before the target and then short sleeps (`<= 0.5 ms`) and a brief
+  spin so slot-0 alignment error is typically `< 0.5 ms`. Summary reports
+  wall-clock `start_error_us`.
 - **Gain-first quiet on every exit:** On stop request, deadline, parent exit,
   SIGTERM, hardware error, or controller loss, the worker writes
   `tx_hardwaregain_chan0 = -89.75 dB` first, then disables DDS and cyclic TX,
@@ -685,38 +702,52 @@ fail closed with `invalid_configuration`:
 `listen`, or `tx` using the built-in burst PHY `adapters/pluto_fastslot/phy.py`)
 is supplied by an authenticated remote UDP controller.
 
-- **Configuration keys:** `sample_rate`, `slot_samples`, `slot_period_us`,
-  `channels`, `tx_gain_db`, `rx_gain_db` (same rules and lockouts as `slotted`),
-  plus `rx_samples` (int `256..65536`, default `slot_samples`, RX capture window
-  for `listen` slots; `rx_samples / sample_rate` must fit in `slot_period_us`),
-  `tx_offset_us` (number `>= 0`, default `0`, TX burst start offset into the
-  slot so a short TX burst can sit inside a wider RX window across independently
-  clocked Plutos; `tx_offset_us + slot_samples / sample_rate` must fit in
-  `slot_period_us`, and stop/heartbeat checks continue during the wait), `sps`
-  (int `2..16`, default `4`), `power_levels_db` (1–4 floats in
-  `[-30, 0]`, default `[0]`, digital IQ scaling only so peak amplitude stays
-  `<= 16384 * 10^(p/20)`), `max_slots` (`1..200000`, bounded by `action_timeout_s`),
-  `controller` (`{"host": "<IPv4/IPv6 literal>", "port": 1024..65535, "key_b64": "<32 B base64>"}`),
-  `heartbeat_ms` (`50..closed_loop_heartbeat_max_ms`, default `250`),
-  `default_action` (`"listen"|"idle"`, default `"listen"`), and optional
-  `tx_duty_max_per_100` and `start_at_unix_ms`. Hosts outside `closed_loop_peers`
-  are refused with `closed_loop_peer_denied`; empty `closed_loop_peers` refuses
-  with `closed_loop_disabled`.
+- **Configuration keys:** `sample_rate`, `slot_samples`, `channels`, `tx_gain_db`,
+  `rx_gain_db` (same rules and lockouts as `slotted`), `slot_period_us` (exact
+  integer microseconds `1..2^32-1`, matching the wire `u32` in `HELLO`; auto-sized
+  if omitted), `sps` (int `2..16`, default `4`), `rx_samples` (int `256..65536`,
+  default `slot_samples`, RX capture window for `listen` slots), `tx_offset_us`
+  (number `>= 0`, default `0`, TX burst start offset into the slot so a short TX
+  burst can sit inside a wider RX window across independently clocked Plutos;
+  stop/heartbeat checks continue during the wait), `power_levels_db` (1–4 floats
+  in `[-30, 0]`, default `[0]`, digital IQ scaling only so peak amplitude stays
+  `<= 16384 * 10^(p/20)`), `max_slots` (`1..200000`, bounded together with
+  `max(5 s HELLO, start_wait_s)` by `action_timeout_s - 5 s`), `controller`
+  (`{"host": "<IPv4/IPv6 unicast literal>", "port": 1024..65535, "key_b64": "<32 B base64>"}`),
+  `heartbeat_ms` (`50..closed_loop_heartbeat_max_ms`, default
+  `min(250, closed_loop_heartbeat_max_ms)`), `default_action` (`"listen"|"idle"`,
+  default `"listen"`), and optional `tx_duty_max_per_100` and `start_at_unix_ms`.
+  - **Minimum burst fit:** Both `slot_samples` and `rx_samples` must be at least
+    `phy.frame_samples(0, MCS_16QAM, sps)` (`122 * sps`, the shortest 0-byte PHY
+    frame).
+  - **Measured network-Pluto slot-window limits:** On network-attached (`iiod`)
+    Plutos, FastLock channel hops cost ~1.3 ms per slot and RX captures beyond
+    half a slot overrun 10 ms slots. `closed_loop` therefore requires
+    `rx_samples / sample_rate <= 50%` of `slot_period_us` and
+    `tx_offset_us + slot_samples / sample_rate <= 70%` of `slot_period_us`.
+  - **Controller host validation:** `controller.host` must be a usable unicast IP
+    literal matching `closed_loop_peers`; unspecified, multicast, broadcast
+    (including the network and broadcast addresses of any matching IPv4 peer CIDR
+    with `prefixlen < 31`), `0.0.0.0/8`, reserved, IPv6 link-local, and
+    IPv4-mapped IPv6 addresses are refused even inside a broad operator CIDR.
+    Hosts outside `closed_loop_peers` are refused with `closed_loop_peer_denied`;
+    empty `closed_loop_peers` refuses with `closed_loop_disabled`.
 - **Wire protocol (`remoterf_device_core.adapters.pluto_fastslot.control`, stdlib only):**
   Little-endian UDP datagrams `<= 600` bytes framed as
   `b"RRFS" | version(1) | type | run_nonce(8 B) | body | HMAC-SHA256[:16]`.
   Messages: `HELLO` (type 1, sent every 100 ms up to 5 s; silence ends run with
-  `controller_unreachable` and zero RF), `OBS` (type 2, per-slot telemetry and
-  optional decoded frame; per-slot reason `missed_decision` flags slots that
-  started without a decision), `DECISION` (type 3, addressed to an explicit future
-  slot within `0..1024` slots ahead; valid `DECISION` datagrams arriving for an
-  already-started slot within the last 1024 slots are dropped and counted in
-  `late_decisions`), `KEEPALIVE` (type 4), and `END` (type 5,
+  `controller_unreachable` and zero RF), `OBS` (type 2, sent immediately after
+  each slot's radio operation before deferred CSV/bookkeeping; carries per-slot
+  telemetry and optional decoded frame; per-slot reason `missed_decision` flags
+  slots that started without a decision), `DECISION` (type 3, addressed to an
+  explicit future slot within `0..1024` slots ahead; valid `DECISION` datagrams
+  arriving for an already-started slot within the last 1024 slots are dropped and
+  counted in `late_decisions`), `KEEPALIVE` (type 4), and `END` (type 5,
   `{end_reason u8, slots u32, late_decisions u32}`).
-  Invalid source address, size, framing, nonce, or HMAC datagrams are dropped
-  and counted in `bad_datagrams`.
+  Invalid source address, size, framing, nonce, non-finite `inf` telemetry, or
+  HMAC datagrams are dropped and counted in `bad_datagrams`.
 - **Dead-man mute:** Before every TX (including during any `tx_offset_us` wait)
-  and at every slot/wait slice, if
+  and at every slot/wait slice — including the final slot's playout wait — if
   `now - last_valid_datagram > heartbeat_ms`, the worker immediately writes
   TX gain `-89.75 dB`, stops transmitting, runs `quiet_radio`, sends `END`, and
   publishes the CSV and summary with `end_reason: "controller_lost"`.
@@ -745,7 +776,7 @@ are rejected. Normal UHD codecs and streaming remain on their existing paths.
 | Full encoded protobuf Invoke request | 144 KiB (147,456 B), 75% of the 192 KiB Global relay request frame |
 | Plain object request / reply | 128 KiB request envelope; 64 KiB replies; exact built-in JSON types, signed 64-bit integers, finite floats, valid Unicode |
 | Payload shape | 16 levels, 4,096 value nodes; lists are allowed; no bytes, NumPy/native arrays, tuples or conversion hooks |
-| Manifest / registry / device declarations | 16 KiB per manifest; 64 entries each; operator files 64 KiB |
+| Manifest / registry / device declarations | 16 KiB per manifest; 64 entries each; operator files 64 KiB (`integrations.json` up to 384 KiB for `adapter_options`; non-`adapter_options` fields stay within 64 KiB) |
 | Discovery | At most 8 rows and 48 KiB before envelope headroom; cursor pagination |
 | Cached adapter status / action result | 48 KiB each; native refresh metadata 12 KiB |
 | Retained controller bindings / runtime operations / action records | 16 / 16 / 64; completed retry outcomes still count |
