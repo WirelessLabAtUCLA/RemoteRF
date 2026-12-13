@@ -390,7 +390,7 @@ def test_closed_loop_real_udp_decisions_rx_power_invalid_missed_and_bad_datagram
             "slot", "start_us", "action", "reason", "ch", "mcs", "pwr_idx",
             "payload_len", "energy_dbfs", "rx_ok", "snr_db", "decision_lead_us",
             "duty_in_window", "retune_us", "overrun",
-            "rx_us", "demod_us", "obs_sent_us", "rx_call_us", "frame_at_us", "cfo_hz",
+            "rx_us", "demod_us", "obs_sent_us", "call_us", "frame_at_us", "cfo_hz",
         ]
         rows = list(reader)
     assert len(rows) == 8
@@ -2114,7 +2114,7 @@ def test_p3_closed_loop_csv_and_summary_timing_columns(tmp_path, monkeypatch):
             "slot", "start_us", "action", "reason", "ch", "mcs", "pwr_idx",
             "payload_len", "energy_dbfs", "rx_ok", "snr_db", "decision_lead_us",
             "duty_in_window", "retune_us", "overrun",
-            "rx_us", "demod_us", "obs_sent_us", "rx_call_us", "frame_at_us", "cfo_hz",
+            "rx_us", "demod_us", "obs_sent_us", "call_us", "frame_at_us", "cfo_hz",
         ]
         rows = list(reader)
     assert len(rows) == 4
@@ -2133,9 +2133,11 @@ def test_p3_closed_loop_csv_and_summary_timing_columns(tmp_path, monkeypatch):
         assert demod_v >= 380.0
         assert obs_v >= ret_v + rx_v + demod_v
         # The capture call sits after the slot start (and any retune).
-        assert 0.0 <= float(rows[idx]["rx_call_us"]) < obs_v
+        assert 0.0 <= float(rows[idx]["call_us"]) < obs_v
+    assert float(rows[0]["call_us"]) >= 0.0  # TX: when tx() was called, relative to the slot start
+    assert rows[2]["call_us"] == ""  # IDLE
     for idx in (0, 2):
-        assert rows[idx]["rx_call_us"] == "" and rows[idx]["frame_at_us"] == "" and rows[idx]["cfo_hz"] == ""
+        assert rows[idx]["frame_at_us"] == "" and rows[idx]["cfo_hz"] == ""
 
     # Zero-LISTEN run produces 0.0 for rx_us_p50/p99 and demod_us_p50/p99 without error.
     clock2 = FakeClock(step_s=0.00001)
@@ -2914,7 +2916,7 @@ def test_closed_loop_listen_reports_frame_position_and_cfo(tmp_path, monkeypatch
     with open(next((tmp_path / "a").glob("*.csv")), newline="") as fh:
         row = next(_csv.DictReader(fh))
     assert row["rx_ok"] == "1"
-    rx_call = float(row["rx_call_us"])
+    rx_call = float(row["call_us"])
     sr = 2_000_000.0
     assert abs(float(row["frame_at_us"]) - (rx_call + lead * 1e6 / sr)) < 2 * 1e6 / sr
     assert abs(float(row["cfo_hz"])) < 1000.0
