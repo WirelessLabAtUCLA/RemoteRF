@@ -430,7 +430,8 @@ def test_hardware_bounds_mode_in_adapter_when_no_lockouts(tmp_path):
         )
         res = adapter.call("run", {})
         assert res["ok"] is True
-        assert radio.tx_calls[0]["tx_gain"] == 0.0
+        assert radio.tx_calls[0]["tx_gain"] == MIN_TX_GAIN_DB
+        assert radio.tx_calls[1]["tx_gain"] == 0.0
         adapter.stop()
 
 

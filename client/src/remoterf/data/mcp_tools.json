@@ -97,13 +97,13 @@
     {
       "name": "remoterf_example_script",
       "title": "Example script",
-      "description": "A runnable receive-only Python script for a device (recipes: connect, rx_once, rx_spectrum, sidecar_health, sidecar_rx_slots). sidecar_health and sidecar_rx_slots target sidecar-enabled PoE ADALM-Plutos via org.remoterf.pluto_fastslot. It reads the token from the REMOTERF_TOKEN environment variable and cleans up in finally. Returns filename, code and run instructions for the user to run locally.",
+      "description": "A runnable Python script with a receive-only schedule for a device (recipes: connect, rx_once, rx_spectrum, sidecar_health, sidecar_rx_slots). sidecar_health and sidecar_rx_slots target sidecar-enabled PoE ADALM-Plutos via org.remoterf.pluto_fastslot; starting a sidecar run may briefly emit AD9361 calibration energy (~0.75 s at the first channel, regardless of TX gain) when sample rate or RF bandwidth must change (the same as a native sample_rate change), so it needs the same approval as transmitting. It reads the token from the REMOTERF_TOKEN environment variable and cleans up in finally. Returns filename, code and run instructions for the user to run locally.",
       "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": true},
       "input_schema": {
         "type": "object",
         "properties": {
           "handle": {"type": "string", "description": "Device handle, Name@deployment."},
-          "recipe": {"type": "string", "enum": ["connect", "rx_once", "rx_spectrum", "sidecar_health", "sidecar_rx_slots"], "default": "rx_once", "description": "What the script does. Receive only."},
+          "recipe": {"type": "string", "enum": ["connect", "rx_once", "rx_spectrum", "sidecar_health", "sidecar_rx_slots"], "default": "rx_once", "description": "What the script does (receive-only schedule; a sidecar run may briefly emit AD9361 calibration energy if sample rate or RF bandwidth must change, needing the same approval as transmitting)."},
           "token_ref": {"type": "string", "description": "A reservation_id, used only to name the reservation in the run instructions."}
         },
         "required": ["handle"]

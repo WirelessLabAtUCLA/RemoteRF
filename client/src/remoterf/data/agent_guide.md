@@ -139,7 +139,7 @@ Tools:
 - `remoterf_cancel`: cancel by `reservation_id` after explicit user approval.
 - `remoterf_device_api`: import line, class, constructor and methods with docs, from the deployment's IDL (does not list
   configured sidecar integrations; see `sidecar` to discover `org.remoterf.pluto_fastslot`).
-- `remoterf_example_script`: a receive-only script (connect, rx_once, rx_spectrum, sidecar_health, sidecar_rx_slots).
+- `remoterf_example_script`: a receive-only-schedule script (connect, rx_once, rx_spectrum, sidecar_health, sidecar_rx_slots; sidecar runs may briefly emit AD9361 calibration energy when rate/bandwidth changes — see `sidecar`).
 - `remoterf_guide`: this guide, or one topic.
 
 Resources: `remoterf://guide`, `remoterf://devices/{handle}/api`, `remoterf://docs/{page}` (page is a guide topic).
@@ -262,14 +262,14 @@ Artifacts and diagnostics:
     slot start): no decision arrived before slot start so the worker ran `default_action`; pipeline decisions further ahead
     or widen `slot_period_us`.
 
-Minimal `slotted` example (receive-only, `r0`-only schedule; always `stop()` and `close()` in `finally`):
+Minimal `slotted` example (receive-only `r0` schedule — see Sidecar safety below for calibration emission; always `stop()` and `close()` in `finally`):
 
 ```python
 import os
 from remoterf.drivers.adalm_pluto import adi
 from remoterf.integrations import App
 
-sdr = adi.Pluto(token=os.environ.get("REMOTERF_TOKEN", "Pluto_05@ucla"))
+sdr = adi.Pluto(token=os.environ.get("REMOTERF_TOKEN", "Pluto_00@ucla"))
 app = App(
     sdr, "org.remoterf.pluto_fastslot", "slotted",
     channels=[915_000_000], sample_rate=2_000_000, slot_samples=4096,
@@ -295,7 +295,7 @@ import os
 from remoterf.drivers.adalm_pluto import adi
 from remoterf.integrations import App
 
-sdr = adi.Pluto(token=os.environ.get("REMOTERF_TOKEN", "Pluto_05@ucla"))
+sdr = adi.Pluto(token=os.environ.get("REMOTERF_TOKEN", "Pluto_00@ucla"))
 app = App(
     sdr, "org.remoterf.pluto_fastslot", "closed_loop",
     channels=[915_000_000, 916_000_000], sample_rate=2_000_000,
@@ -321,15 +321,19 @@ Sidecar safety:
   admin bypass in the sidecar), `tx_enabled`, `tx_allowed_channels`, and rolling `tx_duty_max_per_100` cap — the worker
   refuses violations before touching hardware, mutes TX gain (`-89.75 dB`) first on every exit, and PoE power is cut before
   releasing ownership.
-- Any schedule or closed-loop run that transmits requires the user's explicit approval in the current conversation, just like
-  a reservation. Agents never start TX on their own; MCP example scripts are always receive-only.
+- Starting a sidecar `run` may briefly emit AD9361 calibration energy (~0.75 s at the first channel, regardless of TX gain)
+  when the radio's sample rate or RF bandwidth must change — the same as a native `sample_rate` change — so any sidecar
+  `run` (even with a receive-only schedule such as `sidecar_rx_slots`) needs the user's explicit approval in the current
+  conversation, the same as transmitting or a reservation. Agents never start TX or a sidecar `run` on their own; MCP
+  example schedules are receive-only.
 
 ## safety
 
 - Reserve and cancel only after the user explicitly approves that device and time, or that reservation, in the
   current conversation. An earlier approval does not cover a new reservation.
-- Never start any RF transmit (including a sidecar TX schedule or closed-loop TX) without the user's explicit approval in
-  the current conversation.
+- Never start any RF transmit (including a sidecar TX schedule, closed-loop TX, or a sidecar `run` that may change sample
+  rate or RF bandwidth and emit brief AD9361 calibration energy) without the user's explicit approval in the current
+  conversation.
 - Running a script that uses a handle reserves the current slot when the account holds none on that device. Run
   scripts with `REMOTERF_AUTO_RESERVE=0` unless the user approved that reservation.
 - Never retry a reservation or a cancel automatically. Report the error, and `retry_after` when it is set.

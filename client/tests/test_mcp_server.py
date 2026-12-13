@@ -1,3 +1,4 @@
+import ast
 import json
 import re
 import sys
@@ -152,9 +153,12 @@ def test_guide_example_resources_and_prompts(fake, monkeypatch):
         script = _call(server, "remoterf_example_script", {"handle": "Pluto_00@ucla", "recipe": recipe})[1]
         assert API["import_line"] in script["code"]
         compile(script["code"], script["filename"], "exec")
-        assert not _TX.search(script["code"].lower())
+        tree = ast.parse(script["code"])
+        body = "\n".join(script["code"].splitlines()[tree.body[0].end_lineno:])
+        assert not _TX.search(body.lower())
         if recipe.startswith("sidecar_"):
             assert "org.remoterf.pluto_fastslot" in script["code"] and "app.stop()" in script["code"]
+            assert "calibration energy" in (ast.get_docstring(tree) or "")
 
     async def body(c):
         guide = await c.read_resource("remoterf://guide")

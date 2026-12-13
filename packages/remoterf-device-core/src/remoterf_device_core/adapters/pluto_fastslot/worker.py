@@ -546,15 +546,35 @@ def _setup_radio_and_fastlock(
     # attenuation (measured OTA). Each run reconnects, so compare against the hardware,
     # write only what differs, and park the TX LO on a validated channel first.
     rf_bw = min(int(sample_rate), MAX_RF_BANDWIDTH_HZ)
-    set_rate = not _already_set(radio, "sample_rate", sample_rate)
-    bw_attrs = [a for a in ("rx_rf_bandwidth", "tx_rf_bandwidth") if _has_attr(radio, a) and not _already_set(radio, a, rf_bw)]
-    if set_rate or bw_attrs:
+    park_hz = int(channels[0])
+    parked = False
+
+    def _park_tx_lo() -> None:
+        nonlocal parked
+        if parked:
+            return
         _refresh_lo_cache(radio)
-        radio.tx_lo = int(channels[0])
+        radio.tx_lo = park_hz
+        actual_lo = float(radio.tx_lo)
+        if not math.isfinite(actual_lo) or abs(actual_lo - float(park_hz)) > 1000.0:
+            raise RuntimeError("failed to park TX LO on validated channel before calibration")
+        parked = True
+
+    if not _already_set(radio, "sample_rate", sample_rate):
+        _park_tx_lo()
         check_stop()
-        if set_rate:
-            radio.sample_rate = int(sample_rate)
+        radio.sample_rate = int(sample_rate)
+        check_stop()
+
+    bw_attrs = [
+        a
+        for a in ("rx_rf_bandwidth", "tx_rf_bandwidth")
+        if _has_attr(radio, a) and not _already_set(radio, a, rf_bw)
+    ]
+    if bw_attrs:
+        _park_tx_lo()
         for attr in bw_attrs:
+            check_stop()
             setattr(radio, attr, rf_bw)
     check_stop()
 
@@ -1171,6 +1191,12 @@ def run_closed_loop(
                 tune_tx(0)
                 # Keep TX muted throughout handshake and optional start_at_unix_ms wait.
                 radio.tx_hardwaregain_chan0 = MIN_TX_GAIN_DB
+                # Prime the IIO TX buffer with one muted zero buffer so the first scheduled TX
+                # does not incur buffer-creation latency (~15-17 ms on PoE Plutos).
+                if tx_allowed:
+                    _check_stop_and_deadline()
+                    radio.tx(np.zeros(slot_samples, dtype=np.complex64))
+                    _check_stop_and_deadline()
 
                 csv_stream = _AtomicCsvStream(
                     out_dir,
@@ -1857,6 +1883,12 @@ def run_plan(
                 initial_chan = next((ch for _, ch, _ in parsed_tokens if ch is not None), 0)
                 tune_rx(initial_chan)
                 tune_tx(initial_chan)
+                # Prime the IIO TX buffer with one muted zero buffer so the first scheduled TX
+                # does not incur buffer-creation latency (~15-17 ms on PoE Plutos).
+                if has_tx:
+                    _check_stop_and_deadline()
+                    radio.tx(np.zeros(slot_samples, dtype=np.complex64))
+                    _check_stop_and_deadline()
 
                 csv_stream = _AtomicCsvStream(
                     out_dir,
@@ -2002,10 +2034,7 @@ def run_plan(
                 last_lbt_clear = False
                 while slot_idx < total_slots:
                     scheduled_s = t_run_start + slot_idx * period_s
-                    if slot_idx == 0:
-                        actual_s = t_run_start
-                    else:
-                        actual_s = _sleep_until(scheduled_s)
+                    actual_s = _sleep_until(scheduled_s)
 
                     # H3-3: if more than one full period late, skip ahead to the current slot index.
                     if actual_s > scheduled_s + period_s:

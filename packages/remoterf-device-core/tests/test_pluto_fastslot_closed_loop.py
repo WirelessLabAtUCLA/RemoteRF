@@ -364,11 +364,15 @@ def test_closed_loop_real_udp_decisions_rx_power_invalid_missed_and_bad_datagram
     assert summary["start_error_us"] is None
     assert radio.tx_hardwaregain_chan0 == MIN_TX_GAIN_DB
 
-    # Verify TX waveforms: padded to 4096, peak <= 16384 * 10^(p/20), and -6 dB is half of 0 dB.
-    assert len(radio.tx_calls) == 2
-    assert all(c["len"] == 4096 and c["tx_gain"] == -15.0 for c in radio.tx_calls)
-    peak0 = float(np.max(np.abs(radio.tx_calls[0]["samples"])))
-    peak1 = float(np.max(np.abs(radio.tx_calls[1]["samples"])))
+    # Verify TX waveforms: first call is muted zero-buffer setup prime; next 2 are padded to 4096,
+    # peak <= 16384 * 10^(p/20), and -6 dB is half of 0 dB.
+    assert len(radio.tx_calls) == 3
+    assert radio.tx_calls[0]["len"] == 4096 and radio.tx_calls[0]["tx_gain"] == MIN_TX_GAIN_DB
+    assert np.all(radio.tx_calls[0]["samples"] == 0)
+    sched_tx = radio.tx_calls[1:]
+    assert all(c["len"] == 4096 and c["tx_gain"] == -15.0 for c in sched_tx)
+    peak0 = float(np.max(np.abs(sched_tx[0]["samples"])))
+    peak1 = float(np.max(np.abs(sched_tx[1]["samples"])))
     assert peak0 <= MAX_IQ_AMPLITUDE + 1.0
     assert peak1 <= MAX_IQ_AMPLITUDE * (10.0 ** (-6.0 / 20.0)) + 1.0
     assert peak1 == pytest.approx(peak0 * (10.0 ** (-6.0 / 20.0)), rel=0.05)
@@ -463,7 +467,8 @@ def test_closed_loop_duty_blocking_and_default_idle_and_oversized_frame(tmp_path
     assert summary["decision_missed"] == 1
     assert summary["listen"] == 0
     assert summary["idle"] == 4
-    assert len(radio.tx_calls) == 2
+    assert len(radio.tx_calls) == 3  # muted setup prime + 2 scheduled TX
+    assert sum(c["tx_gain"] > MIN_TX_GAIN_DB for c in radio.tx_calls) == 2
 
     with (tmp_path / "artifacts" / "run-0001.csv").open(encoding="utf-8") as fh:
         rows = list(csv.DictReader(fh))
@@ -513,7 +518,8 @@ def test_closed_loop_controller_silent_at_start_ends_unreachable_with_no_tx(tmp_
     assert summary["slots"] == 0
     assert summary["tx"] == 0
     assert elapsed_sim >= 5.0
-    assert radio.tx_calls == []
+    assert len(radio.tx_calls) == 1
+    assert radio.tx_calls[0]["tx_gain"] == MIN_TX_GAIN_DB and np.all(radio.tx_calls[0]["samples"] == 0)
     # TX gain was NEVER raised above MIN_TX_GAIN_DB!
     assert all(val == MIN_TX_GAIN_DB for name, val in radio.events if name == "tx_gain")
     assert (tmp_path / "artifacts" / "run-0001.csv").is_file()
@@ -552,7 +558,8 @@ def test_closed_loop_controller_stops_mid_run_mutes_within_heartbeat_plus_slot(t
 
     class TimedDeadmanPluto(FakePluto):
         def tx(self, samples):
-            tx_times.append(time.monotonic())
+            if self._tx_gain > MIN_TX_GAIN_DB:
+                tx_times.append(time.monotonic())
             super().tx(samples)
 
         @FakePluto.tx_hardwaregain_chan0.setter
@@ -666,7 +673,8 @@ def test_closed_loop_start_at_unix_ms_and_stop_while_waiting(tmp_path, monkeypat
     finally:
         ctrl2.stop()
 
-    assert radio2.tx_calls == []
+    assert len(radio2.tx_calls) == 1
+    assert radio2.tx_calls[0]["tx_gain"] == MIN_TX_GAIN_DB and np.all(radio2.tx_calls[0]["samples"] == 0)
     assert all(val == MIN_TX_GAIN_DB for name, val in radio2.events if name == "tx_gain")
     assert not list((tmp_path / "artifacts2").iterdir())
 
@@ -850,7 +858,9 @@ def test_closed_loop_rx_only_radio_and_all_exit_paths_quiet_gain_first(tmp_path,
             ppid_now = [100]
             tx_mark = [0]
 
-            def on_tx(_idx):
+            def on_tx(idx):
+                if idx == 0:
+                    return  # muted setup prime
                 tx_mark[0] = len(radio_e.events)
                 if mode == "stop_check":
                     stop_now[0] = True
@@ -859,7 +869,7 @@ def test_closed_loop_rx_only_radio_and_all_exit_paths_quiet_gain_first(tmp_path,
 
             radio_e = FakePluto(
                 fastlock=True,
-                fail_on_tx_call=1 if mode == "tx_error" else None,
+                fail_on_tx_call=2 if mode == "tx_error" else None,
                 on_tx=on_tx,
             )
             job_e = _cl_job(
@@ -920,7 +930,8 @@ class ChannelLoopbackPluto(FakePluto):
 
     def tx(self, samples):
         super().tx(samples)
-        self._last_tx = np.asarray(samples, dtype=np.complex128).ravel().copy()
+        if self._tx_gain > MIN_TX_GAIN_DB:
+            self._last_tx = np.asarray(samples, dtype=np.complex128).ravel().copy()
 
     def rx(self):
         n_rx = int(self._rx_buffer_size)
@@ -1179,7 +1190,8 @@ def test_closed_loop_real_phy_oversized_frame_refused_as_invalid_decision(tmp_pa
     assert summary["tx"] == 1
     assert summary["listen"] == 1
     assert summary["rx_ok"] == 1
-    assert len(radio.tx_calls) == 1
+    assert len(radio.tx_calls) == 2  # muted setup prime + 1 scheduled TX
+    assert sum(c["tx_gain"] > MIN_TX_GAIN_DB for c in radio.tx_calls) == 1
 
     obs_by_slot = {o.slot: o for o in ctrl.obs}
     for s in range(3):
@@ -1338,7 +1350,8 @@ def test_closed_loop_rx_samples_and_tx_offset_us_wait_stop_and_heartbeat(tmp_pat
 
     class TimedOffsetPluto(FakePluto):
         def tx(self, samples):
-            tx_push_times.append(time.monotonic())
+            if self._tx_gain > MIN_TX_GAIN_DB:
+                tx_push_times.append(time.monotonic())
             super().tx(samples)
 
         @FakePluto.tx_hardwaregain_chan0.setter
@@ -1383,7 +1396,8 @@ def test_closed_loop_rx_samples_and_tx_offset_us_wait_stop_and_heartbeat(tmp_pat
     assert summary1["tx"] == 1 and summary1["listen"] == 1
     assert radio1.rx_buffer_size == 3072
     assert len(radio1.rx_calls) == 1 and radio1.rx_calls[0]["len"] == 3072
-    assert len(radio1.tx_calls) == 1 and radio1.tx_calls[0]["len"] == 1024
+    assert len(radio1.tx_calls) == 2 and all(c["len"] == 1024 for c in radio1.tx_calls)
+    assert radio1.tx_calls[0]["tx_gain"] == MIN_TX_GAIN_DB and np.all(radio1.tx_calls[0]["samples"] == 0)
     assert gain_raise_time and tx_push_times
     assert (tx_push_times[0] - gain_raise_time[0]) >= 0.013
 
@@ -1446,7 +1460,8 @@ def test_closed_loop_rx_samples_and_tx_offset_us_wait_stop_and_heartbeat(tmp_pat
     finally:
         ctrl2.stop()
 
-    assert radio2.tx_calls == []
+    assert len(radio2.tx_calls) == 1
+    assert radio2.tx_calls[0]["tx_gain"] == MIN_TX_GAIN_DB and np.all(radio2.tx_calls[0]["samples"] == 0)
     assert radio2.tx_hardwaregain_chan0 == MIN_TX_GAIN_DB
     assert stop_set_time and (stop_done_s - stop_set_time[0]) < 0.12
     # Gain -89.75 was written before disable_dds during teardown.
@@ -1507,7 +1522,8 @@ def test_closed_loop_rx_samples_and_tx_offset_us_wait_stop_and_heartbeat(tmp_pat
 
     assert summary3["end_reason"] == "controller_lost"
     assert summary3["tx"] == 0
-    assert radio3.tx_calls == []
+    assert len(radio3.tx_calls) == 1
+    assert radio3.tx_calls[0]["tx_gain"] == MIN_TX_GAIN_DB and np.all(radio3.tx_calls[0]["samples"] == 0)
     assert radio3.tx_hardwaregain_chan0 == MIN_TX_GAIN_DB
     assert last_ctrl_s and mute_during_wait_s
     # Muted well before the 200 ms tx_offset_us would have elapsed!
@@ -1736,9 +1752,10 @@ def test_closed_loop_obs_sent_before_csv_and_drain_right_before_decision_lookup(
 
     class OverrunPluto(FakePluto):
         def tx(self, samples):
-            timeline.append(("radio", slot_op_idx[0]))
-            slot_op_idx[0] += 1
-            clock.sleep(0.0105)
+            if self._tx_gain > MIN_TX_GAIN_DB:
+                timeline.append(("radio", slot_op_idx[0]))
+                slot_op_idx[0] += 1
+                clock.sleep(0.0105)
             super().tx(samples)
 
         def rx(self):
@@ -1919,7 +1936,7 @@ def test_p1_closed_loop_per_direction_fastlock_recalls_and_tx_order(tmp_path, mo
     assert summary["tx"] == 3 and summary["listen"] == 4 and summary["decision_missed"] == 1
     assert summary["retune_us_p50"] > 0.0
 
-    # Init tunes both RX and TX to validated channel 0 before raising TX gain.
+    # Init tunes both RX and TX to validated channel 0 and primes TX buffer muted before raising TX gain.
     # Slot 0 (LISTEN ch 1): ONLY rx_recall("1") -> rx (TX stays on validated ch 0).
     # Slot 1 (TX ch 2): ONLY tx_recall("2") -> tx on "2" (RX stays on ch 1).
     # Slot 2 (LISTEN ch 1): RX already on 1 -> 0 recalls -> rx.
@@ -1930,6 +1947,7 @@ def test_p1_closed_loop_per_direction_fastlock_recalls_and_tx_order(tmp_path, mo
     assert op_log == [
         ("rx_recall", "0"),
         ("tx_recall", "0"),
+        ("tx", "0"),
         ("rx_recall", "1"),
         ("rx", None),
         ("tx_recall", "2"),
@@ -1997,7 +2015,8 @@ def test_p2_closed_loop_gc_disabled_in_slot_loop_and_restored_on_all_exits(tmp_p
                 return super().rx()
 
             def tx(self, samples):
-                seen_normal.append(gc.isenabled())
+                if self._tx_gain > MIN_TX_GAIN_DB:
+                    seen_normal.append(gc.isenabled())
                 super().tx(samples)
 
         summary = _run_case("normal", NormalGcPluto)
@@ -2339,7 +2358,8 @@ def test_h3_1_closed_loop_persistent_duty_cap_across_back_to_back_runs(tmp_path,
     assert r1["ok"] is True and r1["tx"] == 3 and r1["duty_blocked"] == 0
     assert r2["ok"] is True and r2["tx"] == 0 and r2["duty_blocked"] == 3
     assert r3["ok"] is True and r3["tx"] == 3 and r3["duty_blocked"] == 0
-    assert len(radio.tx_calls) == 6
+    assert len(radio.tx_calls) == 9  # 3 muted setup primes + 6 scheduled TX
+    assert sum(c["tx_gain"] > MIN_TX_GAIN_DB for c in radio.tx_calls) == 6
 
 
 def test_h3_2_replayed_datagram_cannot_refresh_heartbeat(tmp_path, monkeypatch):
@@ -2436,7 +2456,8 @@ def test_h3_2_reordered_older_decision_cannot_replace_newer_decision(tmp_path, m
     assert res1["end_reason"] == "completed"
     assert res1["tx"] == 0 and res1["idle"] == 2
     assert res1["bad_datagrams"] == 2
-    assert radio1.tx_calls == []
+    assert len(radio1.tx_calls) == 1
+    assert radio1.tx_calls[0]["tx_gain"] == MIN_TX_GAIN_DB and np.all(radio1.tx_calls[0]["samples"] == 0)
 
     # 2. Positive case: newer TX (counter=5) arriving after older IDLE (counter=4) replaces slot 1.
     clock2 = FakeClock(step_s=0.00005)
@@ -2460,7 +2481,8 @@ def test_h3_2_reordered_older_decision_cannot_replace_newer_decision(tmp_path, m
     res2 = worker.run_plan(job, radio=radio2, artifacts_dir=tmp_path / "replace", clock=clock2, sleep=clock2.sleep)
     assert res2["end_reason"] == "completed"
     assert res2["tx"] == 1 and res2["idle"] == 1 and res2["bad_datagrams"] == 0
-    assert len(radio2.tx_calls) == 1
+    assert len(radio2.tx_calls) == 2  # muted setup prime + 1 scheduled TX
+    assert sum(c["tx_gain"] > MIN_TX_GAIN_DB for c in radio2.tx_calls) == 1
 
 
 def test_h3_2_stale_kernel_timestamp_datagram_dropped_and_cannot_refresh_heartbeat(tmp_path, monkeypatch):
@@ -2498,7 +2520,7 @@ def test_h3_2_stale_kernel_timestamp_datagram_dropped_and_cannot_refresh_heartbe
     monkeypatch.setattr(worker.socket, "socket", lambda *a, **kw: sock1)
 
     def stall_and_queue_stale_ka(idx: int) -> None:
-        if idx == 0:
+        if idx == 1:
             # Controller sent a keepalive 10 ms into the stall, then died; worker stalls 80 ms total.
             arrival_wall = wall1() + 0.010
             clock1.sleep(0.080)
@@ -2522,7 +2544,8 @@ def test_h3_2_stale_kernel_timestamp_datagram_dropped_and_cannot_refresh_heartbe
     assert res1["end_reason"] == "controller_lost"
     assert res1["tx"] == 1
     assert res1["bad_datagrams"] >= 1
-    assert len(radio1.tx_calls) == 1  # slot 1 NEVER transmitted!
+    assert len(radio1.tx_calls) == 2  # muted setup prime + slot 0 TX; slot 1 NEVER transmitted!
+    assert sum(c["tx_gain"] > MIN_TX_GAIN_DB for c in radio1.tx_calls) == 1
 
     # 2. Fresh queued KEEPALIVE (arrived 10 ms before drain <= 60 ms) IS accepted, refreshes heartbeat
     # anchored to kernel arrival time (now - 10 ms), so slot 1 runs and heartbeat expires ~50 ms later.
@@ -2548,7 +2571,7 @@ def test_h3_2_stale_kernel_timestamp_datagram_dropped_and_cannot_refresh_heartbe
     monkeypatch.setattr(worker.socket, "socket", lambda *a, **kw: sock2)
 
     def stall_and_queue_fresh_ka(idx: int) -> None:
-        if idx == 0:
+        if idx == 1:
             # Stall 80 ms, but keepalive arrived only 10 ms ago (fresh!).
             clock2.sleep(0.080)
             sock2.inject(control.encode_keepalive(key, nonce2[0], 10), rx_wall_s=wall2() - 0.010)
@@ -2597,10 +2620,12 @@ def test_h3_3_closed_loop_stalled_loop_skips_late_slots_and_drops_skipped_decisi
     tx_seqs: list[int] = []
 
     def stall_first_tx(idx: int) -> None:
+        if idx == 0:
+            return  # muted setup prime
         frame, _ = FakePhy.demodulate(radio.tx_calls[idx]["samples"], 4, 2_000_000.0)
         assert frame is not None
         tx_seqs.append(frame.seq)
-        if idx == 0:
+        if idx == 1:
             # Stall 35 ms in a 10 ms slot loop -> slots 1 and 2 are >1 full period late.
             clock.sleep(0.035)
 
@@ -2920,3 +2945,208 @@ def test_closed_loop_listen_reports_frame_position_and_cfo(tmp_path, monkeypatch
     sr = 2_000_000.0
     assert abs(float(row["frame_at_us"]) - (rx_call + lead * 1e6 / sr)) < 2 * 1e6 / sr
     assert abs(float(row["cfo_hz"])) < 1000.0
+
+
+def test_f1_closed_loop_tx_buffer_prime_order_and_rx_only_no_tx(tmp_path, monkeypatch):
+    """F1 (closed_loop): TX-capable runs push one muted zero buffer during setup; RX-only never calls tx()."""
+    monkeypatch.setattr(worker, "_phy", lambda: FakePhy)
+    key, key_b64 = _key_pair()
+
+    # 1. TX-capable closed_loop run: muted zero prime happens after FastLock setup and before gain raise & TX.
+    call_log: list[tuple] = []
+
+    class OrderClPluto(FakePluto):
+        @FakePluto.tx_hardwaregain_chan0.setter
+        def tx_hardwaregain_chan0(self, value):
+            FakePluto.tx_hardwaregain_chan0.fset(self, value)
+            call_log.append(("tx_gain", float(value)))
+
+        def tx(self, samples):
+            call_log.append((
+                "tx",
+                len(samples),
+                samples.dtype,
+                bool(np.all(samples == 0)),
+                self._tx_gain,
+            ))
+            super().tx(samples)
+
+    sent = [False]
+
+    def on_hello_tx(sock: _InMemoryUdpSocket, nonce: bytes, _hello: control.Hello):
+        if not sent[0]:
+            sent[0] = True
+            sock.inject(
+                control.encode_decision(
+                    key,
+                    nonce,
+                    control.Decision(for_slot=0, act=control.ACT_TX, ch=0, mcs=FakePhy.MCS_16QAM, payload=b"ok", counter=1),
+                )
+            )
+
+    sock = _InMemoryUdpSocket(key, ("127.0.0.1", 9999), on_hello=on_hello_tx)
+    monkeypatch.setattr(worker.socket, "socket", lambda *a, **kw: sock)
+    clock = FakeClock(step_s=0.00001)
+    radio = OrderClPluto(fastlock=True)
+    job = _cl_job(
+        port=9999,
+        key_b64=key_b64,
+        max_slots=1,
+        slot_samples=1024,
+        slot_period_us=10_000,
+        heartbeat_ms=500,
+        operator_duty=100,
+    )
+    res = worker.run_plan(job, radio=radio, artifacts_dir=tmp_path / "f1_cl_tx", clock=clock, sleep=clock.sleep)
+    assert res["ok"] is True and res["tx"] == 1
+    assert len(radio.tx_calls) == 2
+
+    prime_ev = ("tx", 1024, np.dtype(np.complex64), True, MIN_TX_GAIN_DB)
+    gain_raise_ev = ("tx_gain", -15.0)
+    sched_tx_ev = ("tx", 1024, np.dtype(np.complex64), False, -15.0)
+    assert call_log.index(prime_ev) < call_log.index(gain_raise_ev) < call_log.index(sched_tx_ev)
+    last_fl_lo_idx = max(i for i, ev in enumerate(radio.events) if ev[0] == "tx_lo")
+    first_tx_idx = next(i for i, ev in enumerate(radio.events) if ev[0] == "tx")
+    first_gain_raise_idx = radio.events.index(("tx_gain", -15.0))
+    assert last_fl_lo_idx < first_tx_idx < first_gain_raise_idx
+
+    # 2. Stop triggered during setup prime aborts before raising TX gain or sending HELLO.
+    stop_flag = [False]
+    sock_stop = _InMemoryUdpSocket(key, ("127.0.0.1", 9999), on_hello=on_hello_tx)
+    monkeypatch.setattr(worker.socket, "socket", lambda *a, **kw: sock_stop)
+    radio_stop = FakePluto(fastlock=True, on_tx=lambda _idx: stop_flag.__setitem__(0, True))
+    with pytest.raises(worker._WorkerStopped):
+        worker.run_plan(
+            job,
+            radio=radio_stop,
+            artifacts_dir=tmp_path / "f1_cl_stop",
+            clock=FakeClock(step_s=0.00001),
+            sleep=lambda _: None,
+            stop_check=lambda: stop_flag[0],
+        )
+    assert len(radio_stop.tx_calls) == 1
+    assert sock_stop.hellos == []
+    assert all(val == MIN_TX_GAIN_DB for name, val in radio_stop.events if name == "tx_gain")
+
+    # 3. RX-only closed_loop (tx_enabled=False) makes NO tx() call.
+    sent_rx = [False]
+
+    def on_hello_rx(s: _InMemoryUdpSocket, nonce: bytes, _hello: control.Hello):
+        if not sent_rx[0]:
+            sent_rx[0] = True
+            s.inject(control.encode_decision(key, nonce, control.Decision(for_slot=0, act=control.ACT_LISTEN, ch=0, counter=1)))
+
+    sock_rx = _InMemoryUdpSocket(key, ("127.0.0.1", 9999), on_hello=on_hello_rx)
+    monkeypatch.setattr(worker.socket, "socket", lambda *a, **kw: sock_rx)
+    radio_rx = FakePluto(fastlock=True)
+    job_rx = _cl_job(
+        port=9999,
+        key_b64=key_b64,
+        max_slots=1,
+        slot_samples=1024,
+        slot_period_us=10_000,
+        heartbeat_ms=500,
+        limits_override={"tx_enabled": False},
+    )
+    res_rx = worker.run_plan(
+        job_rx,
+        radio=radio_rx,
+        artifacts_dir=tmp_path / "f1_cl_rx",
+        clock=FakeClock(step_s=0.00001),
+        sleep=lambda _: None,
+    )
+    assert res_rx["ok"] is True and res_rx["listen"] == 1
+    assert radio_rx.tx_calls == []
+
+
+def test_r7_closed_loop_start_at_anchors_slot_grid_and_obs_timestamps_despite_slow_gain_write(tmp_path, monkeypatch):
+    """R7(a): slow TX gain write must not shift the closed_loop slot grid or double-shift OBS slot_start_unix_us."""
+    monkeypatch.setattr(worker, "_phy", lambda: FakePhy)
+    key, key_b64 = _key_pair()
+    base_wall = 1_750_000_000.0
+    clock = FakeClock(step_s=0.00001)
+    start_clock = clock.now
+    wall = lambda: base_wall + (clock.now - start_clock)
+    target_ms = int((base_wall + 0.15) * 1000)
+
+    sent = [False]
+
+    def on_hello(sock: _InMemoryUdpSocket, nonce: bytes, _hello: control.Hello):
+        if not sent[0]:
+            sent[0] = True
+            for s in range(3):
+                sock.inject(
+                    control.encode_decision(
+                        key,
+                        nonce,
+                        control.Decision(
+                            for_slot=s,
+                            act=control.ACT_TX,
+                            ch=0,
+                            mcs=FakePhy.MCS_16QAM,
+                            payload=b"ok",
+                            counter=s + 1,
+                        ),
+                    )
+                )
+
+    sock = _InMemoryUdpSocket(key, ("127.0.0.1", 9999), on_hello=on_hello)
+    monkeypatch.setattr(worker.socket, "socket", lambda *a, **kw: sock)
+
+    tx_wall_times: list[float] = []
+
+    class SlowGainGridClPluto(FakePluto):
+        @FakePluto.tx_hardwaregain_chan0.setter
+        def tx_hardwaregain_chan0(self, value):
+            FakePluto.tx_hardwaregain_chan0.fset(self, value)
+            if float(value) > MIN_TX_GAIN_DB:
+                clock.now += 0.003  # 3 ms TX gain write
+
+        def tx(self, samples):
+            if self._tx_gain > MIN_TX_GAIN_DB:
+                tx_wall_times.append(wall())
+            super().tx(samples)
+
+    radio = SlowGainGridClPluto(fastlock=True)
+    job = _cl_job(
+        port=9999,
+        key_b64=key_b64,
+        max_slots=3,
+        slot_samples=1024,
+        slot_period_us=10_000,
+        heartbeat_ms=500,
+        operator_duty=100,
+        start_at_unix_ms=target_ms,
+        wall_clock=wall,
+    )
+    summary = worker.run_plan(
+        job,
+        radio=radio,
+        artifacts_dir=tmp_path / "r7_cl_anchor",
+        clock=clock,
+        wall_clock=wall,
+        sleep=clock.sleep,
+    )
+    assert summary["ok"] is True
+    assert summary["end_reason"] == "completed"
+    assert summary["start_error_us"] >= 3000.0
+
+    start_s = target_ms / 1000.0
+    # Slots 1 and 2 transmit on the shared grid (+10 ms, +20 ms), NOT shifted by the 3 ms gain write.
+    assert len(tx_wall_times) == 3
+    assert [(t - start_s) * 1000.0 for t in tx_wall_times[1:]] == pytest.approx([10.0, 20.0], abs=0.2)
+
+    # CSV start_us reflects real slot-0 lateness (~3000 us) and on-grid slots 1 and 2.
+    with (tmp_path / "r7_cl_anchor" / "run-0001.csv").open(encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    assert len(rows) == 3
+    assert float(rows[0]["start_us"]) >= 2900.0
+    assert float(rows[1]["start_us"]) == pytest.approx(10_000.0, abs=200.0)
+    assert float(rows[2]["start_us"]) == pytest.approx(20_000.0, abs=200.0)
+
+    # OBS slot_start_unix_us is anchored to start_at_unix_ms (t_run_wall_s = start_s), not double-shifted.
+    obs_by_slot = {o.slot: o for o in sock.obs}
+    start_unix_us = target_ms * 1000
+    assert obs_by_slot[0].slot_start_unix_us == pytest.approx(start_unix_us + summary["start_error_us"], abs=200)
+    assert obs_by_slot[1].slot_start_unix_us == pytest.approx(start_unix_us + 10_000, abs=200)
+    assert obs_by_slot[2].slot_start_unix_us == pytest.approx(start_unix_us + 20_000, abs=200)

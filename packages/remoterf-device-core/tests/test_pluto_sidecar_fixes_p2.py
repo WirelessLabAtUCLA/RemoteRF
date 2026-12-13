@@ -364,7 +364,9 @@ def test_h2_worker_parent_death_aborts_and_quiets_in_sleep_check_and_idle_loop(t
             sleep=sleep_then_kill_parent,
             getppid=lambda: ppid[0],
         )
-    assert radio.tx_calls == []
+    # Only the muted zero-buffer setup prime ran; parent death aborted before any scheduled TX.
+    assert len(radio.tx_calls) == 1
+    assert radio.tx_calls[0]["tx_gain"] == MIN_TX_GAIN_DB and (radio.tx_calls[0]["samples"] == 0).all()
     assert radio.tx_hardwaregain_chan0 == MIN_TX_GAIN_DB
     assert not list((tmp_path / "art1").iterdir())
 
@@ -372,7 +374,7 @@ def test_h2_worker_parent_death_aborts_and_quiets_in_sleep_check_and_idle_loop(t
     ppid2 = [5000]
 
     def kill_parent_after_first_tx(idx):
-        if idx == 0:
+        if idx == 1:
             ppid2[0] = 1
 
     radio2 = FakePluto(serial=SERIAL_A, fastlock=True, on_tx=kill_parent_after_first_tx)
@@ -386,7 +388,7 @@ def test_h2_worker_parent_death_aborts_and_quiets_in_sleep_check_and_idle_loop(t
             sleep=lambda _: None,
             getppid=lambda: ppid2[0],
         )
-    assert len(radio2.tx_calls) == 1
+    assert len(radio2.tx_calls) == 2  # muted setup prime + slot 0 TX
     assert radio2.tx_hardwaregain_chan0 == MIN_TX_GAIN_DB
     assert not list((tmp_path / "art2").iterdir())
 

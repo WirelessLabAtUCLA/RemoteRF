@@ -16,6 +16,12 @@ _TX = re.compile(r"\btx\b|tx_|_tx|transmit|send_waveform|dds")
 _TX_SCHEDULE = re.compile(r"\b[tl][0-7]:")
 
 
+def _body_without_docstring(code: str) -> str:
+    tree = ast.parse(code)
+    assert tree.body and isinstance(tree.body[0], ast.Expr) and isinstance(tree.body[0].value, ast.Constant)
+    return "\n".join(code.splitlines()[tree.body[0].end_lineno:])
+
+
 def test_guide_topics_and_sections():
     whole = guide()
     assert whole["topic"] is None and whole["topics"] == [
@@ -56,8 +62,11 @@ def test_guide_sidecar_section_and_cross_references():
         "missed_decision",
         "app.stop()",
         "explicit approval",
+        "calibration energy",
+        "0.75 s",
     ):
         assert token in sidecar, f"missing {token!r} in sidecar guide"
+    assert "Pluto_00@ucla" in sidecar and "Pluto_05@ucla" not in sidecar
     blocks = re.findall(r"```python\n(.*?)```", sidecar, re.S)
     assert len(blocks) == 2
     for idx, block in enumerate(blocks):
@@ -82,7 +91,7 @@ def test_examples_compile_receive_only(device_type, class_name, import_line, cto
     compile(code, ex["filename"], "exec")
     assert import_line in code and ctor in code and "finally:" in code
     assert """os.environ.get("REMOTERF_TOKEN", "Dev'\\n1@ucla")""" in code
-    assert not _TX.search(code.lower())
+    assert not _TX.search(_body_without_docstring(code).lower())
     assert ("ensure_driver(token=TOKEN)" in code) == (device_type not in ("pluto", "usrp"))
     assert ex["filename"].endswith(".py") and "REMOTERF_TOKEN" in ex["run_instructions"]
 
@@ -179,7 +188,7 @@ def test_api_text_strips_terminal_escapes(monkeypatch, capsys):
 @pytest.mark.parametrize("device_type", ["pluto", "adalm_pluto"])
 def test_sidecar_recipes_render_and_execute_receive_only(device_type, monkeypatch, capsys):
     for recipe in ("sidecar_health", "sidecar_rx_slots"):
-        ex = example_script(device_type, "Pluto", "Pluto_05@ucla", recipe, token_ref="99")
+        ex = example_script(device_type, "Pluto", "Pluto_00@ucla", recipe, token_ref="99")
         code = ex["code"]
         compile(code, ex["filename"], "exec")
         assert ex["filename"] == f"{device_type}_{recipe}.py"
@@ -187,9 +196,12 @@ def test_sidecar_recipes_render_and_execute_receive_only(device_type, monkeypatc
         assert "from remoterf.integrations import App" in code
         assert '"org.remoterf.pluto_fastslot"' in code and '"slotted"' in code
         assert "app.start()" in code and "app.stop()" in code and "app.close()" in code
-        assert not _TX.search(code.lower())
+        assert not _TX.search(_body_without_docstring(code).lower())
         assert not _TX_SCHEDULE.search(code)
+        docstring = ast.get_docstring(ast.parse(code)) or ""
+        assert "calibration energy" in docstring and "0.75 s" in docstring and "approval" in docstring
         assert "reservation 99" in ex["run_instructions"] and "+SIDECAR" in ex["run_instructions"]
+        assert "calibration energy" in ex["run_instructions"] and "approval" in ex["run_instructions"]
 
         events = []
 
@@ -237,7 +249,7 @@ def test_sidecar_recipes_render_and_execute_receive_only(device_type, monkeypatc
 
         exec(compile(code, ex["filename"], "exec"), {})
         out = capsys.readouterr().out
-        assert events[0] == ("pluto", "Pluto_05@ucla")
+        assert events[0] == ("pluto", "Pluto_00@ucla")
         assert events[1][0:3] == ("app_init", "org.remoterf.pluto_fastslot", "slotted")
         assert events[-2:] == [("stop",), ("close",)]
         if recipe == "sidecar_health":
@@ -265,6 +277,7 @@ def test_sidecar_recipes_fall_back_on_non_pluto(device_type, recipe):
 def test_mcp_catalogue_and_server_consistency_without_mcp_extra():
     catalogue = {spec["name"]: spec for spec in mcp_server.tool_catalogue()}
     assert "sidecar" in mcp_server._INSTRUCTIONS
+    assert "calibration energy" in mcp_server._INSTRUCTIONS and "approval" in mcp_server._INSTRUCTIONS
 
     ex_spec = catalogue["remoterf_example_script"]
     recipe_prop = ex_spec["input_schema"]["properties"]["recipe"]
@@ -272,6 +285,8 @@ def test_mcp_catalogue_and_server_consistency_without_mcp_extra():
     for name in RECIPES:
         assert name in ex_spec["description"]
     assert "receive-only" in ex_spec["description"].lower()
+    assert "calibration energy" in ex_spec["description"] and "approval" in ex_spec["description"]
+    assert "calibration energy" in recipe_prop["description"] and "approval" in recipe_prop["description"]
 
     api_desc = catalogue["remoterf_device_api"]["description"]
     assert "org.remoterf.pluto_fastslot" in api_desc

@@ -51,7 +51,7 @@ def guide(topic=None) -> dict:
 
 
 def example_script(device_type, class_name, handle, recipe, token_ref=None, import_line=None, methods=()) -> dict:
-    """A receive-only script for one device. Stdlib only and self-contained:
+    """A receive-only-schedule script for one device. Stdlib only and self-contained:
     remoterf-vps-global keeps a copy. Lab-supplied names are validated before
     they reach code; the handle goes in only as a string literal."""
     if recipe not in RECIPES:
@@ -103,9 +103,26 @@ def example_script(device_type, class_name, handle, recipe, token_ref=None, impo
             "sidecar_health": "start the Pluto sidecar (slotted profile), print health, and stop",
             "sidecar_rx_slots": "run a receive-only slotted schedule across two channels and summarize the CSV"}[recipe]
 
-    lines = [f'"""RemoteRF {recipe} script, device type {device_type}: {what}. Receive only.',
-             "", "Run it inside the reservation window. TOKEN defaults to the device handle,",
-             "which needs a saved RemoteRF login; set REMOTERF_TOKEN to use a token instead.", '"""']
+    if recipe == "sidecar_rx_slots":
+        lines = [f'"""RemoteRF {recipe} script, device type {device_type}: {what}.',
+                 "", "Receive-only schedule, but starting a sidecar run may briefly emit AD9361",
+                 "calibration energy (~0.75 s at the first channel, regardless of TX gain) when",
+                 "sample rate or RF bandwidth must change (same as a native sample_rate change),",
+                 "so it needs the same approval as transmitting.",
+                 "", "Run it inside the reservation window. TOKEN defaults to the device handle,",
+                 "which needs a saved RemoteRF login; set REMOTERF_TOKEN to use a token instead.", '"""']
+    elif recipe == "sidecar_health":
+        lines = [f'"""RemoteRF {recipe} script, device type {device_type}: {what}.',
+                 "", "Health probe only (does not call run()). Starting a sidecar run may briefly",
+                 "emit AD9361 calibration energy (~0.75 s at the first channel, regardless of TX",
+                 "gain) when sample rate or RF bandwidth must change (same as a native sample_rate",
+                 "change), so a sidecar run needs the same approval as transmitting.",
+                 "", "Run it inside the reservation window. TOKEN defaults to the device handle,",
+                 "which needs a saved RemoteRF login; set REMOTERF_TOKEN to use a token instead.", '"""']
+    else:
+        lines = [f'"""RemoteRF {recipe} script, device type {device_type}: {what}. Receive only.',
+                 "", "Run it inside the reservation window. TOKEN defaults to the device handle,",
+                 "which needs a saved RemoteRF login; set REMOTERF_TOKEN to use a token instead.", '"""']
     if recipe == "sidecar_rx_slots":
         lines += ["import csv", "import io", "import os", ""]
     else:
@@ -114,7 +131,11 @@ def example_script(device_type, class_name, handle, recipe, token_ref=None, impo
         lines.append("import numpy as np")
     if sidecar:
         note = ("Requires a sidecar-enabled PoE ADALM-Pluto and +SIDECAR access "
-                "(other devices refuse start(); see `remoterf guide sidecar`). ")
+                "(other devices refuse start(); see `remoterf guide sidecar`). "
+                "Starting a sidecar run may briefly emit AD9361 calibration energy (~0.75 s at "
+                "the first channel, regardless of TX gain) when sample rate or RF bandwidth must "
+                "change (same as a native sample_rate change), so it needs the same approval as "
+                "transmitting. ")
         lines += [import_line, "from remoterf.integrations import App", "",
                   f'TOKEN = os.environ.get("REMOTERF_TOKEN", {str(handle)!r})']
         if recipe == "sidecar_health":
@@ -293,7 +314,7 @@ def main(argv) -> int:
     p = sub.add_parser("api", help="a device's Python API; needs no reservation")
     p.add_argument("handle")
     p.add_argument("--json", action="store_true")
-    p = sub.add_parser("example", help="a receive-only example script for a device")
+    p = sub.add_parser("example", help="an example script (receive-only schedule) for a device")
     p.add_argument("handle")
     p.add_argument("--recipe", choices=RECIPES, default="rx_once")
     p.add_argument("-o", dest="out", metavar="FILE")
