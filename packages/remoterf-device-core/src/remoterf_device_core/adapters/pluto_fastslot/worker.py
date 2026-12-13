@@ -734,6 +734,9 @@ def _closed_loop_csv_header() -> list[str]:
         "rx_us",
         "demod_us",
         "obs_sent_us",
+        "rx_call_us",
+        "frame_at_us",
+        "cfo_hz",
     ]
 
 
@@ -1016,6 +1019,9 @@ def run_closed_loop(
             row_rx_us,
             row_demod_us,
             row_obs_sent_us,
+            row_rx_call_us,
+            row_frame_at_us,
+            row_cfo_hz,
         ) in pending_csv_rows:
             writer([
                 row_s,
@@ -1036,6 +1042,9 @@ def run_closed_loop(
                 "" if row_rx_us is None else f"{row_rx_us:.3f}",
                 "" if row_demod_us is None else f"{row_demod_us:.3f}",
                 "" if row_obs_sent_us is None else f"{row_obs_sent_us:.3f}",
+                "" if row_rx_call_us is None else f"{row_rx_call_us:.3f}",
+                "" if row_frame_at_us is None else f"{row_frame_at_us:.3f}",
+                "" if row_cfo_hz is None else f"{row_cfo_hz:.1f}",
             ])
         pending_csv_rows.clear()
 
@@ -1291,6 +1300,9 @@ def run_closed_loop(
                                         None,
                                         None,
                                         None,
+                                        None,
+                                        None,
+                                        None,
                                     ))
                                     if len(pending_csv_rows) >= _CLOSED_LOOP_CSV_FLUSH_BATCH:
                                         _flush_csv_rows()
@@ -1365,6 +1377,7 @@ def run_closed_loop(
                             demod_us: float | None = None
                             energy_dbfs: float | None = None
                             snr_db = float("nan")
+                            rx_call_us = frame_at_us = cfo_hz = None
                             rx_ok_flag = False
                             rx_frame = None
                             controller_lost_mid_slot = False
@@ -1431,6 +1444,7 @@ def run_closed_loop(
                                 retune_us = tune_rx(chosen_ch)
                                 _check_stop_and_deadline()
                                 t_rx0 = clock()
+                                rx_call_us = (t_rx0 - scheduled_s) * 1_000_000.0
                                 raw_rx = radio.rx()
                                 t_rx1 = clock()
                                 rx_us = max(0.0, (t_rx1 - t_rx0) * 1_000_000.0)
@@ -1468,6 +1482,14 @@ def run_closed_loop(
                                     raw_snr = rx_info.get("snr_db")
                                     if type(raw_snr) in (int, float) and math.isfinite(raw_snr):
                                         snr_db = float(raw_snr)
+                                    # Where the preamble sat, relative to the scheduled slot start (even
+                                    # when the CRC fails): what an operator needs to place tx_offset_us.
+                                    raw_start = rx_info.get("start_index")
+                                    if type(raw_start) is int and raw_start >= 0:
+                                        frame_at_us = rx_call_us + raw_start * 1_000_000.0 / sample_rate_f
+                                    raw_cfo = rx_info.get("cfo_hz")
+                                    if type(raw_cfo) in (int, float) and math.isfinite(raw_cfo):
+                                        cfo_hz = float(raw_cfo)
                                 if rx_frame is not None:
                                     rx_ok_flag = True
 
@@ -1551,6 +1573,9 @@ def run_closed_loop(
                                 rx_us,
                                 demod_us,
                                 obs_sent_us,
+                                rx_call_us,
+                                frame_at_us,
+                                cfo_hz,
                             ))
                             if len(pending_csv_rows) >= _CLOSED_LOOP_CSV_FLUSH_BATCH:
                                 _flush_csv_rows()

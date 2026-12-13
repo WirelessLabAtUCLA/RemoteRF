@@ -390,7 +390,7 @@ def test_closed_loop_real_udp_decisions_rx_power_invalid_missed_and_bad_datagram
             "slot", "start_us", "action", "reason", "ch", "mcs", "pwr_idx",
             "payload_len", "energy_dbfs", "rx_ok", "snr_db", "decision_lead_us",
             "duty_in_window", "retune_us", "overrun",
-            "rx_us", "demod_us", "obs_sent_us",
+            "rx_us", "demod_us", "obs_sent_us", "rx_call_us", "frame_at_us", "cfo_hz",
         ]
         rows = list(reader)
     assert len(rows) == 8
@@ -2114,7 +2114,7 @@ def test_p3_closed_loop_csv_and_summary_timing_columns(tmp_path, monkeypatch):
             "slot", "start_us", "action", "reason", "ch", "mcs", "pwr_idx",
             "payload_len", "energy_dbfs", "rx_ok", "snr_db", "decision_lead_us",
             "duty_in_window", "retune_us", "overrun",
-            "rx_us", "demod_us", "obs_sent_us",
+            "rx_us", "demod_us", "obs_sent_us", "rx_call_us", "frame_at_us", "cfo_hz",
         ]
         rows = list(reader)
     assert len(rows) == 4
@@ -2132,6 +2132,10 @@ def test_p3_closed_loop_csv_and_summary_timing_columns(tmp_path, monkeypatch):
         assert rx_v >= 1150.0
         assert demod_v >= 380.0
         assert obs_v >= ret_v + rx_v + demod_v
+        # The capture call sits after the slot start (and any retune).
+        assert 0.0 <= float(rows[idx]["rx_call_us"]) < obs_v
+    for idx in (0, 2):
+        assert rows[idx]["rx_call_us"] == "" and rows[idx]["frame_at_us"] == "" and rows[idx]["cfo_hz"] == ""
 
     # Zero-LISTEN run produces 0.0 for rx_us_p50/p99 and demod_us_p50/p99 without error.
     clock2 = FakeClock(step_s=0.00001)
@@ -2623,7 +2627,7 @@ def test_h3_3_closed_loop_stalled_loop_skips_late_slots_and_drops_skipped_decisi
         raw_rows = list(csv.reader(fh))
     assert len(raw_rows) == 9
     expected_cols = len(raw_rows[0])
-    assert expected_cols == 18
+    assert expected_cols == 21
     assert all(len(r) == expected_cols for r in raw_rows[1:])
 
     with (tmp_path / "cl_skip" / "run-0001.csv").open(encoding="utf-8") as fh:
@@ -2879,3 +2883,38 @@ def test_new2_final_wait_rechecks_heartbeat_and_stop_after_slow_csv_flush(tmp_pa
         )
     assert radio2.tx_hardwaregain_chan0 == MIN_TX_GAIN_DB
     assert sock2.ends and sock2.ends[0].end_reason == control.END_STOPPED
+
+
+def test_closed_loop_listen_reports_frame_position_and_cfo(tmp_path, monkeypatch):
+    """A received frame's preamble position (relative to the scheduled slot start) and CFO land in
+    the CSV, so operators can place tx_offset_us from data."""
+    import csv as _csv
+
+    from remoterf_device_core.adapters.pluto_fastslot import phy
+
+    key = bytes(range(32))
+    key_b64 = base64.b64encode(key).decode()
+    lead = 3000
+    frame = phy.Frame(link_id=1, kind=1, seq=7, mcs=phy.MCS_QPSK, payload=b"hello sidecar")
+    iq = phy.modulate(frame, 4)
+    capture = np.zeros(8000, dtype=np.complex128)
+    capture[lead: lead + iq.size] = 0.5 * iq / np.max(np.abs(iq))
+    capture += 1e-3 * (np.random.default_rng(1).standard_normal(8000) + 1j * np.random.default_rng(2).standard_normal(8000))
+
+    def on_hello(s: _InMemoryUdpSocket, nonce: bytes, _hello: control.Hello):
+        s.inject(control.encode_decision(key, nonce, control.Decision(for_slot=0, act=control.ACT_LISTEN, ch=0, counter=s.next_ctr())))
+
+    sock = _InMemoryUdpSocket(key, ("127.0.0.1", 9999), on_hello=on_hello)
+    monkeypatch.setattr(worker.socket, "socket", lambda *a, **kw: sock)
+    clock = FakeClock(step_s=0.00001)
+    job = _cl_job(port=9999, key_b64=key_b64, max_slots=1, slot_period_us=20_000, heartbeat_ms=500)
+    summary = worker.run_plan(job, radio=FakePluto(fastlock=True, rx_queue=[capture]),
+                              artifacts_dir=tmp_path / "a", clock=clock, sleep=clock.sleep)
+    assert summary["ok"] is True
+    with open(next((tmp_path / "a").glob("*.csv")), newline="") as fh:
+        row = next(_csv.DictReader(fh))
+    assert row["rx_ok"] == "1"
+    rx_call = float(row["rx_call_us"])
+    sr = 2_000_000.0
+    assert abs(float(row["frame_at_us"]) - (rx_call + lead * 1e6 / sr)) < 2 * 1e6 / sr
+    assert abs(float(row["cfo_hz"])) < 1000.0
