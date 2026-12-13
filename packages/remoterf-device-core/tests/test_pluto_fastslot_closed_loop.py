@@ -384,6 +384,7 @@ def test_closed_loop_real_udp_decisions_rx_power_invalid_missed_and_bad_datagram
             "slot", "start_us", "action", "reason", "ch", "mcs", "pwr_idx",
             "payload_len", "energy_dbfs", "rx_ok", "snr_db", "decision_lead_us",
             "duty_in_window", "retune_us", "overrun",
+            "rx_us", "demod_us", "obs_sent_us",
         ]
         rows = list(reader)
     assert len(rows) == 8
@@ -1799,3 +1800,384 @@ def test_closed_loop_start_alignment_sub_500us_and_quiet_while_waiting(tmp_path,
         errors_us.append(abs(summary["start_error_us"]))
 
     assert float(np.median(errors_us)) < 500.0, f"closed_loop median start error {errors_us} >= 500 us"
+
+
+def test_p1_closed_loop_per_direction_fastlock_recalls_and_tx_order(tmp_path, monkeypatch):
+    """P1 regression (closed_loop): LISTEN recalls RX only, TX recalls TX only before tx()."""
+    monkeypatch.setattr(worker, "_phy", lambda: FakePhy)
+    key, key_b64 = _key_pair()
+    clock = FakeClock(step_s=0.00005)
+    channels = [910_000_000, 914_000_000, 918_000_000, 922_000_000]
+
+    op_log: list[tuple[str, object]] = []
+    cur_tx_profile = [None]
+
+    class OrderedFastLockPluto(FakePluto):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            rx_ch = self._ctrl.find_channel("altvoltage0", True)
+            tx_ch = self._ctrl.find_channel("altvoltage1", True)
+            orig_rx = rx_ch.attrs["fastlock_recall"]
+            orig_tx = tx_ch.attrs["fastlock_recall"]
+
+            class LoggingRecall:
+                def __init__(self, orig, label, is_tx):
+                    self._orig = orig
+                    self._label = label
+                    self._is_tx = is_tx
+
+                @property
+                def value(self):
+                    return self._orig.value
+
+                @value.setter
+                def value(self, val):
+                    self._orig.value = val
+                    if self._is_tx:
+                        cur_tx_profile[0] = str(val)
+                    op_log.append((self._label, str(val)))
+
+            rx_ch.attrs["fastlock_recall"] = LoggingRecall(orig_rx, "rx_recall", False)
+            tx_ch.attrs["fastlock_recall"] = LoggingRecall(orig_tx, "tx_recall", True)
+
+        def rx(self):
+            op_log.append(("rx", None))
+            return super().rx()
+
+        def tx(self, samples):
+            op_log.append(("tx", cur_tx_profile[0]))
+            super().tx(samples)
+
+    hello_done = [False]
+
+    def on_hello(sock: _InMemoryUdpSocket, nonce: bytes, _hello: control.Hello):
+        if hello_done[0]:
+            return
+        hello_done[0] = True
+        plan = [
+            control.Decision(for_slot=0, act=control.ACT_LISTEN, ch=1),
+            control.Decision(for_slot=1, act=control.ACT_TX, ch=2, mcs=FakePhy.MCS_16QAM, payload=b"t1"),
+            control.Decision(for_slot=2, act=control.ACT_LISTEN, ch=1),
+            control.Decision(for_slot=3, act=control.ACT_TX, ch=2, mcs=FakePhy.MCS_16QAM, payload=b"t3"),
+            control.Decision(for_slot=4, act=control.ACT_LISTEN, ch=3),
+            control.Decision(for_slot=5, act=control.ACT_TX, ch=3, mcs=FakePhy.MCS_16QAM, payload=b"t5"),
+            # Slot 6 intentionally omitted -> missed_decision -> default_action="listen" on current RX ch 3 (0 recalls)
+        ]
+        for dec in plan:
+            sock.inject(control.encode_decision(key, nonce, dec))
+
+    def on_obs(sock: _InMemoryUdpSocket, nonce: bytes, _obs: control.Obs):
+        sock.inject(control.encode_keepalive(key, nonce))
+
+    sock = _InMemoryUdpSocket(key, ("127.0.0.1", 9999), on_hello=on_hello, on_obs=on_obs)
+    monkeypatch.setattr(worker.socket, "socket", lambda *a, **kw: sock)
+
+    radio = OrderedFastLockPluto(fastlock=True)
+    job = _cl_job(
+        port=9999,
+        key_b64=key_b64,
+        channels=channels,
+        max_slots=7,
+        slot_period_us=10_000,
+        heartbeat_ms=500,
+        default_action="listen",
+        operator_duty=100,
+    )
+    summary = worker.run_plan(job, radio=radio, artifacts_dir=tmp_path / "p1_art", clock=clock, sleep=clock.sleep)
+
+    assert summary["ok"] is True
+    assert summary["end_reason"] == "completed"
+    assert summary["tx"] == 3 and summary["listen"] == 4 and summary["decision_missed"] == 1
+    assert summary["retune_us_p50"] > 0.0
+
+    # Init tunes both RX and TX to validated channel 0 before raising TX gain.
+    # Slot 0 (LISTEN ch 1): ONLY rx_recall("1") -> rx (TX stays on validated ch 0).
+    # Slot 1 (TX ch 2): ONLY tx_recall("2") -> tx on "2" (RX stays on ch 1).
+    # Slot 2 (LISTEN ch 1): RX already on 1 -> 0 recalls -> rx.
+    # Slot 3 (TX ch 2): TX already on 2 -> 0 recalls -> tx on "2".
+    # Slot 4 (LISTEN ch 3): ONLY rx_recall("3") -> rx.
+    # Slot 5 (TX ch 3): ONLY tx_recall("3") -> tx on "3".
+    # Slot 6 (missed -> default listen on current RX ch 3): 0 recalls -> rx.
+    assert op_log == [
+        ("rx_recall", "0"),
+        ("tx_recall", "0"),
+        ("rx_recall", "1"),
+        ("rx", None),
+        ("tx_recall", "2"),
+        ("tx", "2"),
+        ("rx", None),
+        ("tx", "2"),
+        ("rx_recall", "3"),
+        ("rx", None),
+        ("tx_recall", "3"),
+        ("tx", "3"),
+        ("rx", None),
+    ]
+
+    with (tmp_path / "p1_art" / "run-0001.csv").open(encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    assert [float(r["retune_us"]) > 0.0 for r in rows] == [True, True, False, False, True, True, False]
+    assert rows[6]["reason"] == "missed_decision" and rows[6]["ch"] == "3"
+
+
+def test_p2_closed_loop_gc_disabled_in_slot_loop_and_restored_on_all_exits(tmp_path, monkeypatch):
+    """P2 regression (closed_loop): GC off in slot loop, restored on normal/error/stop/already-off exits."""
+    import gc
+
+    monkeypatch.setattr(worker, "_phy", lambda: FakePhy)
+    key, key_b64 = _key_pair()
+    was_enabled = gc.isenabled()
+    gc.enable()
+    try:
+        def _run_case(name: str, radio_cls, *, stop_check=None, fail_on_rx=None):
+            clock = FakeClock(step_s=0.00005)
+            hello_done = [False]
+
+            def on_hello(sock: _InMemoryUdpSocket, nonce: bytes, _hello: control.Hello):
+                if not hello_done[0]:
+                    hello_done[0] = True
+                    sock.inject(control.encode_decision(key, nonce, control.Decision(for_slot=0, act=control.ACT_LISTEN, ch=0)))
+                    sock.inject(control.encode_decision(key, nonce, control.Decision(for_slot=1, act=control.ACT_TX, ch=0, payload=b"a")))
+
+            sock = _InMemoryUdpSocket(key, ("127.0.0.1", 9999), on_hello=on_hello)
+            monkeypatch.setattr(worker.socket, "socket", lambda *a, **kw: sock)
+            radio = radio_cls(fastlock=True, fail_on_rx_call=fail_on_rx)
+            job = _cl_job(
+                port=9999,
+                key_b64=key_b64,
+                max_slots=2,
+                slot_period_us=10_000,
+                heartbeat_ms=500,
+                operator_duty=100,
+            )
+            return worker.run_plan(
+                job,
+                radio=radio,
+                artifacts_dir=tmp_path / name,
+                clock=clock,
+                sleep=clock.sleep,
+                stop_check=stop_check,
+            )
+
+        # 1. Normal completion: GC disabled inside slot loop, re-enabled after return.
+        seen_normal: list[bool] = []
+
+        class NormalGcPluto(FakePluto):
+            def rx(self):
+                seen_normal.append(gc.isenabled())
+                return super().rx()
+
+            def tx(self, samples):
+                seen_normal.append(gc.isenabled())
+                super().tx(samples)
+
+        summary = _run_case("normal", NormalGcPluto)
+        assert summary["end_reason"] == "completed"
+        assert seen_normal == [False, False]
+        assert gc.isenabled() is True
+
+        # 2. Hardware error inside slot loop: GC disabled at fault, restored on exception exit.
+        seen_err: list[bool] = []
+
+        class ErrGcPluto(FakePluto):
+            def rx(self):
+                seen_err.append(gc.isenabled())
+                return super().rx()
+
+        with pytest.raises(OSError, match="injected RX hardware fault"):
+            _run_case("rx_err", ErrGcPluto, fail_on_rx=0)
+        assert seen_err == [False]
+        assert gc.isenabled() is True
+
+        # 3. Stop request mid-loop: GC restored on _WorkerStopped exit.
+        stop_flag = [False]
+        seen_stop: list[bool] = []
+
+        class StopGcPluto(FakePluto):
+            def rx(self):
+                seen_stop.append(gc.isenabled())
+                stop_flag[0] = True
+                return super().rx()
+
+        with pytest.raises(worker._WorkerStopped):
+            _run_case("stop", StopGcPluto, stop_check=lambda: stop_flag[0])
+        assert seen_stop == [False]
+        assert gc.isenabled() is True
+
+        # 4. Caller already had GC disabled: previous disabled state preserved after return.
+        gc.disable()
+        summary_off = _run_case("already_off", FakePluto)
+        assert summary_off["end_reason"] == "completed"
+        assert gc.isenabled() is False
+    finally:
+        if was_enabled:
+            gc.enable()
+        else:
+            gc.disable()
+
+
+def test_p3_closed_loop_csv_and_summary_timing_columns(tmp_path, monkeypatch):
+    """P3 regression: closed_loop CSV adds rx_us/demod_us/obs_sent_us and summary adds p50/p99."""
+    key, key_b64 = _key_pair()
+    clock = FakeClock(step_s=0.00001)
+
+    class TimedPhy(FakePhy):
+        @classmethod
+        def demodulate(cls, iq, sps: int, sample_rate: float):
+            clock.sleep(0.0004)  # 400 us demod
+            return super().demodulate(iq, sps, sample_rate)
+
+    monkeypatch.setattr(worker, "_phy", lambda: TimedPhy)
+
+    class TimedRxPluto(FakePluto):
+        def rx(self):
+            clock.sleep(0.0012)  # 1200 us capture
+            return super().rx()
+
+    hello_done = [False]
+
+    def on_hello(sock: _InMemoryUdpSocket, nonce: bytes, _hello: control.Hello):
+        if not hello_done[0]:
+            hello_done[0] = True
+            for s, dec in enumerate([
+                control.Decision(for_slot=0, act=control.ACT_TX, ch=1, mcs=FakePhy.MCS_16QAM, payload=b"tx"),
+                control.Decision(for_slot=1, act=control.ACT_LISTEN, ch=1),
+                control.Decision(for_slot=2, act=control.ACT_IDLE),
+                control.Decision(for_slot=3, act=control.ACT_LISTEN, ch=0),
+            ]):
+                sock.inject(control.encode_decision(key, nonce, dec))
+
+    sock = _InMemoryUdpSocket(key, ("127.0.0.1", 9999), on_hello=on_hello)
+    monkeypatch.setattr(worker.socket, "socket", lambda *a, **kw: sock)
+
+    job = _cl_job(
+        port=9999,
+        key_b64=key_b64,
+        max_slots=4,
+        slot_period_us=10_000,
+        heartbeat_ms=500,
+        operator_duty=100,
+    )
+    summary = worker.run_plan(
+        job,
+        radio=TimedRxPluto(fastlock=True),
+        artifacts_dir=tmp_path / "p3_art",
+        clock=clock,
+        sleep=clock.sleep,
+    )
+
+    assert summary["ok"] is True
+    for key_name in (
+        "rx_us_p50", "rx_us_p99",
+        "demod_us_p50", "demod_us_p99",
+        "obs_sent_us_p50", "obs_sent_us_p99",
+    ):
+        assert key_name in summary
+        assert isinstance(summary[key_name], float) and math.isfinite(summary[key_name]) and summary[key_name] >= 0.0
+    assert 1150.0 <= summary["rx_us_p50"] <= summary["rx_us_p99"]
+    assert 380.0 <= summary["demod_us_p50"] <= summary["demod_us_p99"]
+    assert summary["obs_sent_us_p50"] <= summary["obs_sent_us_p99"]
+    assert summary["obs_sent_us_p99"] >= 1600.0
+
+    with (tmp_path / "p3_art" / "run-0001.csv").open(encoding="utf-8") as fh:
+        reader = csv.DictReader(fh)
+        assert reader.fieldnames == [
+            "slot", "start_us", "action", "reason", "ch", "mcs", "pwr_idx",
+            "payload_len", "energy_dbfs", "rx_ok", "snr_db", "decision_lead_us",
+            "duty_in_window", "retune_us", "overrun",
+            "rx_us", "demod_us", "obs_sent_us",
+        ]
+        rows = list(reader)
+    assert len(rows) == 4
+    # TX (slot 0) and IDLE (slot 2): rx_us and demod_us empty; obs_sent_us present and >= retune_us.
+    for idx in (0, 2):
+        assert rows[idx]["rx_us"] == ""
+        assert rows[idx]["demod_us"] == ""
+        assert float(rows[idx]["obs_sent_us"]) >= float(rows[idx]["retune_us"])
+    # LISTEN (slots 1, 3): rx_us ~ 1200 us, demod_us ~ 400 us, obs_sent_us >= retune + rx + demod.
+    for idx in (1, 3):
+        rx_v = float(rows[idx]["rx_us"])
+        demod_v = float(rows[idx]["demod_us"])
+        obs_v = float(rows[idx]["obs_sent_us"])
+        ret_v = float(rows[idx]["retune_us"])
+        assert rx_v >= 1150.0
+        assert demod_v >= 380.0
+        assert obs_v >= ret_v + rx_v + demod_v
+
+    # Zero-LISTEN run produces 0.0 for rx_us_p50/p99 and demod_us_p50/p99 without error.
+    clock2 = FakeClock(step_s=0.00001)
+    hello_done2 = [False]
+
+    def on_hello_idle(s2: _InMemoryUdpSocket, nonce: bytes, _hello: control.Hello):
+        if not hello_done2[0]:
+            hello_done2[0] = True
+            s2.inject(control.encode_decision(key, nonce, control.Decision(for_slot=0, act=control.ACT_IDLE)))
+
+    sock2 = _InMemoryUdpSocket(key, ("127.0.0.1", 9999), on_hello=on_hello_idle)
+    monkeypatch.setattr(worker.socket, "socket", lambda *a, **kw: sock2)
+    job2 = _cl_job(port=9999, key_b64=key_b64, max_slots=1, slot_period_us=10_000, heartbeat_ms=500)
+    summary2 = worker.run_plan(
+        job2, radio=FakePluto(fastlock=True), artifacts_dir=tmp_path / "p3_idle", clock=clock2, sleep=clock2.sleep
+    )
+    assert summary2["rx_us_p50"] == 0.0 and summary2["rx_us_p99"] == 0.0
+    assert summary2["demod_us_p50"] == 0.0 and summary2["demod_us_p99"] == 0.0
+    assert summary2["obs_sent_us_p50"] >= 0.0
+
+
+def test_p4_listen_critical_path_no_redundant_copy_or_extra_drain(tmp_path, monkeypatch):
+    """P4 regression: C-contiguous complex128 RX passes zero-copy to demodulate; no duplicate slot-start drain."""
+    key, key_b64 = _key_pair()
+    clock = FakeClock(step_s=0.00001)
+
+    rx_bufs = [np.zeros(4096, dtype=np.complex128) for _ in range(3)]
+    received_objs: list[object] = []
+
+    class IdentityCheckPhy(FakePhy):
+        @classmethod
+        def demodulate(cls, iq, sps: int, sample_rate: float):
+            received_objs.append(iq)
+            return super().demodulate(iq, sps, sample_rate)
+
+    monkeypatch.setattr(worker, "_phy", lambda: IdentityCheckPhy)
+
+    empty_recv_per_slot: list[int] = []
+    empty_recvs = [0]
+
+    class CountingSocket(_InMemoryUdpSocket):
+        def recvfrom(self, bufsize: int):
+            if not self.rx_queue:
+                empty_recvs[0] += 1
+                raise BlockingIOError
+            return super().recvfrom(bufsize)
+
+    hello_done = [False]
+
+    def on_hello(s: _InMemoryUdpSocket, nonce: bytes, _hello: control.Hello):
+        if not hello_done[0]:
+            hello_done[0] = True
+            for slot in range(3):
+                s.inject(control.encode_decision(key, nonce, control.Decision(for_slot=slot, act=control.ACT_LISTEN, ch=0)))
+
+    def on_obs(s: _InMemoryUdpSocket, nonce: bytes, _obs: control.Obs):
+        empty_recv_per_slot.append(empty_recvs[0])
+        empty_recvs[0] = 0
+        s.inject(control.encode_keepalive(key, nonce))
+
+    sock = CountingSocket(key, ("127.0.0.1", 9999), on_hello=on_hello, on_obs=on_obs)
+    monkeypatch.setattr(worker.socket, "socket", lambda *a, **kw: sock)
+
+    radio = FakePluto(fastlock=True, rx_queue=list(rx_bufs))
+    job = _cl_job(port=9999, key_b64=key_b64, max_slots=3, slot_period_us=10_000, heartbeat_ms=500)
+    summary = worker.run_plan(job, radio=radio, artifacts_dir=tmp_path / "p4_art", clock=clock, sleep=clock.sleep)
+
+    assert summary["ok"] is True
+    assert summary["listen"] == 3
+    # Zero-copy / no redundant view or conversion before demodulate for C-contiguous complex128 RX.
+    assert len(received_objs) == 3
+    for sent_buf, got_buf in zip(rx_bufs, received_objs):
+        assert got_buf is sent_buf
+    # rx_buffer_size written only once during setup, never inside the slot loop.
+    assert sum(1 for name, _ in radio.events if name == "rx_buffer_size") == 1
+    # On slots 1 and 2 (each with one inter-slot wait step), no duplicate slot-start drain after wait returns:
+    # 1 empty recv before sleeping + 1 empty recv right after waking = 2 (would be 3 with duplicate drain).
+    assert empty_recv_per_slot[1] <= 2 and empty_recv_per_slot[2] <= 2

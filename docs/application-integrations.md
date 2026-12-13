@@ -751,11 +751,14 @@ is supplied by an authenticated remote UDP controller.
   `now - last_valid_datagram > heartbeat_ms`, the worker immediately writes
   TX gain `-89.75 dB`, stops transmitting, runs `quiet_radio`, sends `END`, and
   publishes the CSV and summary with `end_reason: "controller_lost"`.
-- **Artifacts and summary:** CSV columns are `slot,start_us,action,reason,ch,mcs,pwr_idx,payload_len,energy_dbfs,rx_ok,snr_db,decision_lead_us,duty_in_window,retune_us,overrun`.
+- **Artifacts and summary:** CSV columns are `slot,start_us,action,reason,ch,mcs,pwr_idx,payload_len,energy_dbfs,rx_ok,snr_db,decision_lead_us,duty_in_window,retune_us,overrun,rx_us,demod_us,obs_sent_us`
+  (`rx_us` records the `radio.rx()` capture duration and `demod_us` records `phy.demodulate()` duration on `listen` slots, empty on `tx`/`idle`; `obs_sent_us` records slot start to OBS send on every slot; `retune_us` records per-direction LO/FastLock retune time).
   Summary includes `slots`, `tx`, `listen`, `idle`, `decision_missed`,
   `late_decisions`, `duty_blocked`, `invalid_decisions`, `rx_ok`, `bad_datagrams`, `end_reason`,
   `slot_period_us_p50`, `slot_period_us_p99`, `slot_period_us_max`, `overruns`,
-  `retune_us_p50`, `retune_us_p99`, `fastlock`, `start_error_us`, and `artifacts`.
+  `retune_us_p50`, `retune_us_p99`, `rx_us_p50`, `rx_us_p99`,
+  `demod_us_p50`, `demod_us_p99`, `obs_sent_us_p50`, `obs_sent_us_p99`,
+  `fastlock`, `start_error_us`, and `artifacts`.
 
 Adding the `closed_loop` profile updates only the adapter manifest
 (`integration.json`); neither the v1 nor v2 `adalm_pluto` schema hash in

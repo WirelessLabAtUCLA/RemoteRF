@@ -562,3 +562,101 @@ def test_demodulate_performance_4096_samples() -> None:
     print(f"PHY_TIMING_4096: burst_median={med_burst:.3f} ms, noise_median={med_noise:.3f} ms")
     assert med_burst < 20.0
     assert med_noise < 20.0
+
+
+def test_p5_demodulate_fast_path_early_return_and_exact_equivalence(monkeypatch) -> None:
+    """P5 regression: no-candidate noise returns early without slow-path scaling or Stage 2; vectors unchanged."""
+    from remoterf_device_core.adapters.pluto_fastslot import phy
+
+    slow_calls = {"safe_energy": 0, "sample_symbols": 0, "fine_cfo": 0}
+    orig_safe_energy = phy._safe_energy_dbfs
+    orig_sample_symbols = phy._sample_symbols
+    orig_fine_cfo = phy._fine_cfo_ml
+
+    def spy_safe_energy(arr):
+        slow_calls["safe_energy"] += 1
+        return orig_safe_energy(arr)
+
+    def spy_sample_symbols(sig, t_first, step, count):
+        slow_calls["sample_symbols"] += 1
+        return orig_sample_symbols(sig, t_first, step, count)
+
+    def spy_fine_cfo(u):
+        slow_calls["fine_cfo"] += 1
+        return orig_fine_cfo(u)
+
+    monkeypatch.setattr(phy, "_safe_energy_dbfs", spy_safe_energy)
+    monkeypatch.setattr(phy, "_sample_symbols", spy_sample_symbols)
+    monkeypatch.setattr(phy, "_fine_cfo_ml", spy_fine_cfo)
+
+    rng = np.random.default_rng(202612)
+    # 1. Pure white noise (normal scale) below the Schmidl-Cox threshold and all-zeros
+    # must take the fast path (no _safe_energy_dbfs, no Stage 2).
+    h = phy._RRC_FILTERS[4]
+    d_lag, w_len = 16, 96
+    n_m = SLOT_SAMPLES - d_lag - w_len + 1
+    checked_below = 0
+    for _ in range(50):
+        scale = float(10.0 ** rng.uniform(-2.0, 3.3))
+        noise = (rng.standard_normal(SLOT_SAMPLES) + 1j * rng.standard_normal(SLOT_SAMPLES)) * scale
+        # Check whether this noise realization truly has no Schmidl-Cox candidate >= threshold.
+        y_ref = np.convolve(noise / np.max(np.abs(noise)), h, mode="same")
+        prod_ref = y_ref[d_lag:] * np.conj(y_ref[:-d_lag])
+        cs_p_ref = np.concatenate([[0.0j], np.cumsum(prod_ref)])
+        pw_ref = cs_p_ref[w_len : w_len + n_m] - cs_p_ref[:n_m]
+        cs_e_ref = np.concatenate([[0.0], np.cumsum(y_ref.real**2 + y_ref.imag**2)])
+        r_ref = 0.5 * (
+            (cs_e_ref[w_len : w_len + n_m] - cs_e_ref[:n_m])
+            + (cs_e_ref[d_lag + w_len : d_lag + w_len + n_m] - cs_e_ref[d_lag : d_lag + n_m])
+        )
+        max_m = float(np.max((pw_ref.real**2 + pw_ref.imag**2) / np.maximum(r_ref**2, 1e-30)))
+        before_stage2 = slow_calls["sample_symbols"]
+
+        frame, info = demodulate(noise, 4, SAMPLE_RATE_HZ)
+        assert frame is None
+        assert set(info.keys()) == {"energy_dbfs"}
+        expected_db = max(MIN_ENERGY_DBFS, 10.0 * math.log10(float(np.mean(noise.real**2 + noise.imag**2))))
+        assert info["energy_dbfs"] == pytest.approx(expected_db, abs=1e-9)
+        if max_m < phy._SC_METRIC_THRESH:
+            checked_below += 1
+            assert slow_calls["sample_symbols"] == before_stage2
+
+    assert checked_below >= 45
+    z_frame, z_info = demodulate(np.zeros(SLOT_SAMPLES, dtype=np.complex128), 4, SAMPLE_RATE_HZ)
+    assert z_frame is None and z_info == {"energy_dbfs": MIN_ENERGY_DBFS}
+    assert slow_calls["safe_energy"] == 0
+
+    # 2. Restored helpers still decode every MCS / extreme scale / impaired vector identically.
+    monkeypatch.undo()
+    vectors = [
+        (MCS_BPSK, 4, 64, 10.0, -7200.0, 211, 0.23, 0.7, 2048.0),
+        (MCS_QPSK, 4, 128, 14.0, 8400.0, 505, -0.37, 2.1, 1.0),
+        (MCS_16QAM, 4, MAX_PAYLOAD, 22.0, -9100.0, 333, 0.19, 4.3, 1e-6),
+        (MCS_16QAM, 4, 96, 24.0, 6100.0, 120, -0.11, 1.5, 1e-200),
+        (MCS_QPSK, 8, 48, 18.0, -4500.0, 64, 0.41, 3.2, 1e200),
+        (MCS_BPSK, 2, 32, 12.0, 5000.0, 18, 0.0, 0.4, 512.0),
+    ]
+    for idx, (mcs, sps, plen, snr_db, cfo_hz, offset, frac, phase, scale) in enumerate(vectors):
+        f_tx = Frame(link_id=idx + 1, kind=mcs, seq=100 + idx, mcs=mcs, payload=rng.bytes(plen))
+        tx = modulate(f_tx, sps)
+        buf_len = max(SLOT_SAMPLES, offset + tx.size + 64)
+        rx = _apply_channel(
+            tx,
+            buf_len=buf_len,
+            sps=sps,
+            sample_rate=SAMPLE_RATE_HZ,
+            snr_occ_db=snr_db,
+            cfo_hz=cfo_hz,
+            offset_int=offset,
+            frac_delay=frac,
+            phase_rad=phase,
+            scale=scale,
+            rng=rng,
+        )
+        decoded, info = demodulate(rx, sps, SAMPLE_RATE_HZ)
+        assert decoded == f_tx
+        assert set(info.keys()) == {"energy_dbfs", "snr_db", "cfo_hz", "start_index"}
+        assert abs(info["start_index"] - offset) <= 1
+        cfo_tol_hz = (SAMPLE_RATE_HZ / sps) * 0.0015  # 0.15% of symbol rate at 10-24 dB SNR
+        assert abs(info["cfo_hz"] - cfo_hz) < cfo_tol_hz
+        assert math.isfinite(info["snr_db"]) and info["snr_db"] > snr_db - 4.0

@@ -459,7 +459,7 @@ def test_fastlock_path_safety_and_atomic_csv(tmp_path, monkeypatch):
 
 
 def test_fallback_plain_lo_writes_when_fastlock_missing(tmp_path):
-    job = _make_job(channels=[912_000_000, 918_000_000], schedule="t0:p0 r1 t0:p0", repeat=1)
+    job = _make_job(channels=[912_000_000, 918_000_000], schedule="t0:p0 r1 t0:p0 t1:p0", repeat=1)
     radio = FakePluto(fastlock=False)
     clock = FakeClock(step_s=0.00005)
     summary = run_plan(job, radio=radio, artifacts_dir=tmp_path / "artifacts", clock=clock, sleep=clock.sleep)
@@ -472,8 +472,6 @@ def test_fallback_plain_lo_writes_when_fastlock_missing(tmp_path):
         ("tx", 912_000_000),
         ("rx", 918_000_000),
         ("tx", 918_000_000),
-        ("rx", 912_000_000),
-        ("tx", 912_000_000),
     ]
     assert radio.tx_hardwaregain_chan0 == MIN_TX_GAIN_DB
 
@@ -804,7 +802,7 @@ def test_fastlock_store_error_falls_back_to_plain_lo(tmp_path):
     assert summary["ok"] is True
     assert summary["fastlock"] is False
     assert ("rx", 918_000_000) in radio.lo_writes
-    assert ("tx", 918_000_000) in radio.lo_writes
+    assert ("tx", 918_000_000) not in radio.lo_writes
 
 
 def test_rx_only_plan_never_raises_tx_gain_or_transmits(tmp_path):
@@ -1412,3 +1410,160 @@ def test_start_alignment_two_stage_sleep_and_sub_500us_accuracy(tmp_path):
         )
     assert radio3.tx_calls == []
     assert all(val == MIN_TX_GAIN_DB for name, val in radio3.events if name == "tx_gain")
+
+
+def test_p1_slotted_per_direction_fastlock_recalls_r_t_l_and_safety(tmp_path):
+    """P1 regression (slotted): r/t/l tokens recall only the direction used; LBT recalls RX then TX."""
+    quiet_rx = np.zeros(512, dtype=np.complex128)
+    loud_rx = np.full(512, 200.0 + 0j, dtype=np.complex128)
+    channels = [910_000_000, 914_000_000, 918_000_000, 922_000_000]
+    job = _make_job(
+        channels=channels,
+        schedule="r1 t2:p0 r1 l3:p0 l0:p0",
+        repeat=1,
+        lbt_threshold_db=-60.0,
+        adapter_options={"tx_duty_max_per_100": 100},
+    )
+
+    op_log: list[tuple[str, object]] = []
+    cur_tx_profile = [None]
+
+    class OrderedFastLockPluto(FakePluto):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            rx_ch = self._ctrl.find_channel("altvoltage0", True)
+            tx_ch = self._ctrl.find_channel("altvoltage1", True)
+            orig_rx = rx_ch.attrs["fastlock_recall"]
+            orig_tx = tx_ch.attrs["fastlock_recall"]
+
+            class LoggingRecall:
+                def __init__(self, orig, label, is_tx):
+                    self._orig = orig
+                    self._label = label
+                    self._is_tx = is_tx
+
+                @property
+                def value(self):
+                    return self._orig.value
+
+                @value.setter
+                def value(self, val):
+                    self._orig.value = val
+                    if self._is_tx:
+                        cur_tx_profile[0] = str(val)
+                    op_log.append((self._label, str(val)))
+
+            rx_ch.attrs["fastlock_recall"] = LoggingRecall(orig_rx, "rx_recall", False)
+            tx_ch.attrs["fastlock_recall"] = LoggingRecall(orig_tx, "tx_recall", True)
+
+        def rx(self):
+            op_log.append(("rx", None))
+            return super().rx()
+
+        def tx(self, samples):
+            op_log.append(("tx", cur_tx_profile[0]))
+            super().tx(samples)
+
+    radio = OrderedFastLockPluto(fastlock=True, rx_queue=[quiet_rx, quiet_rx, quiet_rx, loud_rx])
+    clock = FakeClock(step_s=0.00005)
+    summary = run_plan(job, radio=radio, artifacts_dir=tmp_path / "artifacts", clock=clock, sleep=clock.sleep)
+
+    assert summary["ok"] is True
+    assert summary["fastlock"] is True
+    assert summary["tx_slots"] == 2
+    assert summary["rx_slots"] == 4
+    assert summary["lbt_deferrals"] == 1
+
+    # Startup tunes both RX and TX to initial channel 1 before TX gain is raised.
+    # Slot 0 (r1): RX already on 1 -> 0 recalls -> rx
+    # Slot 1 (t2:p0): ONLY tx_recall("2") -> tx on profile "2"
+    # Slot 2 (r1): RX STILL on 1 -> 0 recalls -> rx
+    # Slot 3 (l3:p0 quiet): lbt_rx ONLY rx_recall("3") -> rx; then lbt_tx ONLY tx_recall("3") -> tx on "3"
+    # Slot 5 (l0:p0 loud): lbt_rx ONLY rx_recall("0") -> rx; lbt_defer -> NO tx_recall!
+    assert op_log == [
+        ("rx_recall", "1"),
+        ("tx_recall", "1"),
+        ("rx", None),
+        ("tx_recall", "2"),
+        ("tx", "2"),
+        ("rx", None),
+        ("rx_recall", "3"),
+        ("rx", None),
+        ("tx_recall", "3"),
+        ("tx", "3"),
+        ("rx_recall", "0"),
+        ("rx", None),
+    ]
+
+    with (tmp_path / "artifacts" / "run-0001.csv").open(encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    assert [r["kind"] for r in rows] == ["rx", "tx", "rx", "lbt_rx", "lbt_tx", "lbt_rx", "lbt_defer"]
+    assert float(rows[0]["retune_us"]) == 0.0
+    assert float(rows[1]["retune_us"]) > 0.0
+    assert float(rows[2]["retune_us"]) == 0.0
+    assert float(rows[3]["retune_us"]) > 0.0
+    assert float(rows[4]["retune_us"]) > 0.0
+    assert float(rows[5]["retune_us"]) > 0.0
+    assert float(rows[6]["retune_us"]) == 0.0
+
+
+def test_p2_slotted_gc_disabled_in_slot_loop_and_restored_on_error(tmp_path):
+    """P2 regression (slotted): GC disabled inside slot loop and restored on normal/error exits."""
+    import gc
+
+    was_enabled = gc.isenabled()
+    gc.enable()
+    try:
+        observed_normal: list[bool] = []
+
+        class GcCheckPluto(FakePluto):
+            def tx(self, samples):
+                observed_normal.append(gc.isenabled())
+                super().tx(samples)
+
+            def rx(self):
+                observed_normal.append(gc.isenabled())
+                return super().rx()
+
+        job = _make_job(schedule="t0:p0 r1", repeat=1)
+        clock = FakeClock(step_s=0.00005)
+        res = run_plan(job, radio=GcCheckPluto(fastlock=True), artifacts_dir=tmp_path / "ok", clock=clock, sleep=clock.sleep)
+        assert res["ok"] is True
+        assert observed_normal == [False, False]
+        assert gc.isenabled() is True
+
+        # Injected hardware error inside slot loop must still restore GC.
+        observed_err: list[bool] = []
+
+        class GcErrPluto(FakePluto):
+            def tx(self, samples):
+                observed_err.append(gc.isenabled())
+                super().tx(samples)
+
+        with pytest.raises(OSError, match="injected TX hardware fault"):
+            run_plan(
+                job,
+                radio=GcErrPluto(fastlock=True, fail_on_tx_call=0),
+                artifacts_dir=tmp_path / "err",
+                clock=FakeClock(step_s=0.00005),
+                sleep=lambda _: None,
+            )
+        assert observed_err == [False]
+        assert gc.isenabled() is True
+
+        # Caller with GC already disabled keeps GC disabled on return.
+        gc.disable()
+        res_off = run_plan(
+            job,
+            radio=FakePluto(fastlock=True),
+            artifacts_dir=tmp_path / "off",
+            clock=FakeClock(step_s=0.00005),
+            sleep=lambda _: None,
+        )
+        assert res_off["ok"] is True
+        assert gc.isenabled() is False
+    finally:
+        if was_enabled:
+            gc.enable()
+        else:
+            gc.disable()

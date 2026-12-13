@@ -12,6 +12,7 @@ import math
 import struct
 
 import numpy as np
+from numpy.lib.stride_tricks import as_strided
 
 __all__ = [
     "MCS_BPSK",
@@ -72,6 +73,8 @@ _LTS = np.array(
     dtype=np.float64,
 )
 _LTS.setflags(write=False)
+_LTS_C128 = np.ascontiguousarray(_LTS, dtype=np.complex128)
+_LTS_C128.setflags(write=False)
 _PREAMBLE = np.concatenate([_STS, _LTS])
 _PREAMBLE.setflags(write=False)
 
@@ -84,8 +87,15 @@ _K_PRE = np.arange(_N_PRE, dtype=np.float64)
 _K_PRE.setflags(write=False)
 _K_PRE_SQ = _K_PRE * _K_PRE
 _K_PRE_SQ.setflags(write=False)
+_K_PRE_MAT = np.ascontiguousarray(
+    np.vstack([np.ones(_N_PRE, dtype=np.complex128), _K_PRE, _K_PRE_SQ]),
+    dtype=np.complex128,
+)
+_K_PRE_MAT.setflags(write=False)
 
 _SC_METRIC_THRESH = 0.30
+# Prefilter factor for |P|^2 >= 0.25 * thresh * (E0 + E1)^2 (1e-12 slack avoids boundary rounding mismatch).
+_SC_PREFILTER_SCALE = 0.25 * _SC_METRIC_THRESH * (1.0 - 1e-12)
 _PRE_RHO_THRESH = 0.35
 _MAX_CANDIDATES = 6
 
@@ -159,6 +169,25 @@ def _build_rrc_filter(sps: int) -> np.ndarray:
 
 _RRC_FILTERS: tuple[np.ndarray | None, ...] = tuple(
     _build_rrc_filter(sps) if MIN_SPS <= sps <= MAX_SPS else None
+    for sps in range(MAX_SPS + 1)
+)
+
+
+def _as_readonly_c128(arr: np.ndarray | None) -> np.ndarray | None:
+    if arr is None:
+        return None
+    out = np.ascontiguousarray(arr, dtype=np.complex128)
+    out.setflags(write=False)
+    return out
+
+
+_RRC_FILTERS_C128: tuple[np.ndarray | None, ...] = tuple(
+    _as_readonly_c128(h) for h in _RRC_FILTERS
+)
+_MIN_FRAME_SAMPLES: tuple[int, ...] = tuple(
+    (_N_PRE + _N_HDR_BITS + ((_N_CRC_BYTES * 8) // _BITS_PER_SYM[MCS_16QAM]) + _RRC_SPAN) * sps
+    if MIN_SPS <= sps <= MAX_SPS
+    else 0
     for sps in range(MAX_SPS + 1)
 )
 
@@ -304,14 +333,34 @@ def _sample_symbols(sig: np.ndarray, t_first: float, step: int, count: int) -> n
     delta = t_first - base
     n = sig.size
     if delta < 1e-4:
+        if base >= 0 and base + (count - 1) * step < n:
+            return sig[base : base + count * step : step]
         idx = np.clip(base + np.arange(count, dtype=np.intp) * step, 0, n - 1)
         return sig[idx]
     if delta > 1.0 - 1e-4:
-        idx = np.clip((base + 1) + np.arange(count, dtype=np.intp) * step, 0, n - 1)
+        b1 = base + 1
+        if b1 >= 0 and b1 + (count - 1) * step < n:
+            return sig[b1 : b1 + count * step : step]
+        idx = np.clip(b1 + np.arange(count, dtype=np.intp) * step, 0, n - 1)
         return sig[idx]
-    x = delta - _INTERP_M_FLOAT
-    w = np.sinc(x) * (0.5 * (1.0 + np.cos(math.pi * x * 0.25)))
-    w /= float(np.sum(w))
+    pi = math.pi
+    sin = math.sin
+    cos = math.cos
+    w_list = [0.0] * 8
+    w_sum = 0.0
+    for i in range(8):
+        px = pi * (delta - (i - 3))
+        val = (sin(px) / px) * (0.5 * (1.0 + cos(0.25 * px)))
+        w_list[i] = val
+        w_sum += val
+    inv_sum = 1.0 / w_sum
+    w = np.array([v * inv_sum for v in w_list], dtype=np.complex128)
+    lo = base - 3
+    hi = base + (count - 1) * step + 4
+    if lo >= 0 and hi < n:
+        s0 = sig.strides[0]
+        view = as_strided(sig[lo:], shape=(count, 8), strides=(step * s0, s0))
+        return view @ w
     centers = base + np.arange(count, dtype=np.intp) * step
     tap_idx = np.clip(centers[:, None] + _INTERP_M_INT[None, :], 0, n - 1)
     return sig[tap_idx] @ w
@@ -323,12 +372,10 @@ def _fine_cfo_ml(u: np.ndarray) -> float:
     p_half = np.vdot(u[:half], u[half:])
     w = math.atan2(p_half.imag, p_half.real) / half
     k = _K_PRE
-    k2 = _K_PRE_SQ
+    k_mat = _K_PRE_MAT
     for _ in range(3):
         e = u * np.exp(-1j * w * k)
-        s0 = np.sum(e)
-        s1 = np.sum(k * e)
-        s2 = np.sum(k2 * e)
+        s0, s1, s2 = k_mat @ e
         # F(w) = |s0(w)|^2, ds0/dw = -j*s1, d2s0/dw2 = -s2
         g1 = 2.0 * (s0.real * s1.imag - s0.imag * s1.real)
         g2 = 2.0 * (
@@ -347,20 +394,24 @@ def _demod_dd_pll(
 ) -> tuple[np.ndarray, float, float]:
     """2nd-order decision-directed PLL with Gray demapping."""
     n = syms.size
+    re_list = syms.real.tolist()
+    im_list = syms.imag.tolist()
+    cos = math.cos
+    sin = math.sin
     if mcs == MCS_BPSK:
-        bits = np.empty(n, dtype=np.uint8)
+        bits = bytearray(n)
         alpha, beta = 0.04, 0.0008
         for k in range(n):
-            c = math.cos(phase)
-            s = math.sin(phase)
-            v = syms[k]
-            re = v.real * c + v.imag * s
-            im = v.imag * c - v.real * s
+            c = cos(phase)
+            s = sin(phase)
+            vr = re_list[k]
+            vi = im_list[k]
+            re = vr * c + vi * s
+            im = vi * c - vr * s
             if re >= 0.0:
                 bits[k] = 1
                 err = im
             else:
-                bits[k] = 0
                 err = -im
             if err > 0.7:
                 err = 0.7
@@ -368,31 +419,31 @@ def _demod_dd_pll(
                 err = -0.7
             freq += beta * err
             phase += freq + alpha * err
-        return bits, phase, freq
+        return np.frombuffer(bits, dtype=np.uint8), phase, freq
 
     if mcs == MCS_QPSK:
-        bits = np.empty(2 * n, dtype=np.uint8)
+        bits = bytearray(2 * n)
         alpha, beta = 0.04, 0.0008
         inv_s2 = _INV_SQRT2
+        idx2 = 0
         for k in range(n):
-            c = math.cos(phase)
-            s = math.sin(phase)
-            v = syms[k]
-            re = v.real * c + v.imag * s
-            im = v.imag * c - v.real * s
-            idx2 = 2 * k
+            c = cos(phase)
+            s = sin(phase)
+            vr = re_list[k]
+            vi = im_list[k]
+            re = vr * c + vi * s
+            im = vi * c - vr * s
             if re >= 0.0:
                 bits[idx2] = 1
                 di = inv_s2
             else:
-                bits[idx2] = 0
                 di = -inv_s2
             if im >= 0.0:
                 bits[idx2 + 1] = 1
                 dq = inv_s2
             else:
-                bits[idx2 + 1] = 0
                 dq = -inv_s2
+            idx2 += 2
             err = im * di - re * dq
             if err > 0.7:
                 err = 0.7
@@ -400,25 +451,24 @@ def _demod_dd_pll(
                 err = -0.7
             freq += beta * err
             phase += freq + alpha * err
-        return bits, phase, freq
+        return np.frombuffer(bits, dtype=np.uint8), phase, freq
 
     # MCS_16QAM
-    bits = np.empty(4 * n, dtype=np.uint8)
+    bits = bytearray(4 * n)
     alpha, beta = 0.035, 0.0007
     thresh = 2.0 * _INV_SQRT10
     l1 = _INV_SQRT10
     l3 = 3.0 * _INV_SQRT10
+    idx4 = 0
     for k in range(n):
-        c = math.cos(phase)
-        s = math.sin(phase)
-        v = syms[k]
-        re = v.real * c + v.imag * s
-        im = v.imag * c - v.real * s
-        idx4 = 4 * k
+        c = cos(phase)
+        s = sin(phase)
+        vr = re_list[k]
+        vi = im_list[k]
+        re = vr * c + vi * s
+        im = vi * c - vr * s
         if re < 0.0:
-            bits[idx4] = 0
             if re < -thresh:
-                bits[idx4 + 1] = 0
                 di = -l3
             else:
                 bits[idx4 + 1] = 1
@@ -426,16 +476,13 @@ def _demod_dd_pll(
         else:
             bits[idx4] = 1
             if re > thresh:
-                bits[idx4 + 1] = 0
                 di = l3
             else:
                 bits[idx4 + 1] = 1
                 di = l1
 
         if im < 0.0:
-            bits[idx4 + 2] = 0
             if im < -thresh:
-                bits[idx4 + 3] = 0
                 dq = -l3
             else:
                 bits[idx4 + 3] = 1
@@ -443,11 +490,11 @@ def _demod_dd_pll(
         else:
             bits[idx4 + 2] = 1
             if im > thresh:
-                bits[idx4 + 3] = 0
                 dq = l3
             else:
                 bits[idx4 + 3] = 1
                 dq = l1
+        idx4 += 4
 
         err = im * di - re * dq
         if err > 0.5:
@@ -456,7 +503,7 @@ def _demod_dd_pll(
             err = -0.5
         freq += beta * err
         phase += freq + alpha * err
-    return bits, phase, freq
+    return np.frombuffer(bits, dtype=np.uint8), phase, freq
 
 
 def demodulate(iq, sps: int, sample_rate: float) -> tuple[Frame | None, dict]:
@@ -468,91 +515,159 @@ def demodulate(iq, sps: int, sample_rate: float) -> tuple[Frame | None, dict]:
     A ``Frame`` is returned only when CRC-16 passes; otherwise ``None`` is
     returned without leaking header fields.
     """
-    try:
-        arr = np.asarray(iq, dtype=np.complex128).ravel()
-    except Exception:
+    if (
+        type(iq) is np.ndarray
+        and iq.dtype == np.complex128
+        and iq.ndim == 1
+        and iq.flags.c_contiguous
+    ):
+        arr = iq
+    else:
+        try:
+            arr = np.ascontiguousarray(iq, dtype=np.complex128).ravel()
+        except Exception:
+            return None, {"energy_dbfs": MIN_ENERGY_DBFS}
+
+    n = arr.size
+    if n == 0:
         return None, {"energy_dbfs": MIN_ENERGY_DBFS}
 
-    energy_dbfs, _, scaled = _safe_energy_dbfs(arr)
-    if scaled is None:
-        return None, {"energy_dbfs": energy_dbfs}
+    # Fast single-pass energy + finiteness check for normal finite scales; avoids
+    # extra passes and peak-normalization copy on the no-candidate fast path.
+    f_arr = arr.view(np.float64)
+    total_p = float(np.dot(f_arr, f_arr))
+    if 1e-80 < total_p < 1e80:
+        energy_dbfs = max(MIN_ENERGY_DBFS, 10.0 * math.log10(total_p / n))
+        scaled: np.ndarray | None = None
+        work_sig = arr
+    elif total_p == 0.0 and float(f_arr.max()) == 0.0 and float(f_arr.min()) == 0.0:
+        return None, {"energy_dbfs": MIN_ENERGY_DBFS}
+    else:
+        energy_dbfs, _, scaled = _safe_energy_dbfs(arr)
+        if scaled is None:
+            return None, {"energy_dbfs": energy_dbfs}
+        work_sig = scaled
 
     # Validate receiver parameters without raising.
-    if isinstance(sps, bool) or not isinstance(sps, (int, np.integer)):
+    if type(sps) is int:
+        sps_i = sps
+    elif isinstance(sps, bool) or not isinstance(sps, (int, np.integer)):
         return None, {"energy_dbfs": energy_dbfs}
-    try:
-        sps_i = int(sps)
-    except Exception:
-        return None, {"energy_dbfs": energy_dbfs}
+    else:
+        try:
+            sps_i = int(sps)
+        except Exception:
+            return None, {"energy_dbfs": energy_dbfs}
     if sps_i < MIN_SPS or sps_i > MAX_SPS:
         return None, {"energy_dbfs": energy_dbfs}
-    if isinstance(sample_rate, (bool, complex, np.complexfloating)) or not isinstance(
+
+    if type(sample_rate) is float:
+        fs = sample_rate
+    elif type(sample_rate) is int:
+        try:
+            fs = float(sample_rate)
+        except OverflowError:
+            return None, {"energy_dbfs": energy_dbfs}
+    elif isinstance(sample_rate, (bool, complex, np.complexfloating)) or not isinstance(
         sample_rate, (int, float, np.integer, np.floating)
     ):
         return None, {"energy_dbfs": energy_dbfs}
-    try:
-        fs = float(sample_rate)
-    except (TypeError, ValueError, OverflowError):
-        return None, {"energy_dbfs": energy_dbfs}
+    else:
+        try:
+            fs = float(sample_rate)
+        except (TypeError, ValueError, OverflowError):
+            return None, {"energy_dbfs": energy_dbfs}
     if not math.isfinite(fs) or fs <= 0.0:
         return None, {"energy_dbfs": energy_dbfs}
 
-    n = scaled.size
-    min_len = frame_samples(0, MCS_16QAM, sps_i)
-    if n < min_len:
+    if n < _MIN_FRAME_SAMPLES[sps_i]:
         return None, {"energy_dbfs": energy_dbfs}
 
-    h = _RRC_FILTERS[sps_i]
-    assert h is not None
+    h_c128 = _RRC_FILTERS_C128[sps_i]
+    assert h_c128 is not None
     half_len = (_RRC_SPAN // 2) * sps_i
 
-    # Stage 1: RRC matched filter + CFO-invariant Schmidl-Cox STS detection.
-    y = np.convolve(scaled, h, mode="same")
+    # Stage 1: RRC matched filter (symmetric real filter -> correlate == convolve) +
+    # CFO-invariant Schmidl-Cox STS detection with division-free early exit.
+    y = np.correlate(work_sig, h_c128, mode="same")
     d_lag = 4 * sps_i
     w_len = 24 * sps_i
     n_m = n - d_lag - w_len + 1
     if n_m <= 0:
         return None, {"energy_dbfs": energy_dbfs}
 
-    prod = y[d_lag:] * np.conj(y[:-d_lag])
-    cs_p = np.empty(prod.size + 1, dtype=np.complex128)
-    cs_p[0] = 0.0
-    np.cumsum(prod, out=cs_p[1:])
-    p_win = cs_p[w_len : w_len + n_m] - cs_p[:n_m]
-
-    pwr = y.real * y.real + y.imag * y.imag
+    yf = y.view(np.float64).reshape(n, 2)
+    sq = yf * yf
     cs_e = np.empty(n + 1, dtype=np.float64)
     cs_e[0] = 0.0
-    np.cumsum(pwr, out=cs_e[1:])
+    np.add(sq[:, 0], sq[:, 1], out=cs_e[1:])
+    np.cumsum(cs_e[1:], out=cs_e[1:])
+
+    cs_p = np.empty(n - d_lag + 1, dtype=np.complex128)
+    cs_p[0] = 0.0
+    np.conjugate(y[:-d_lag], out=cs_p[1:])
+    cs_p[1:] *= y[d_lag:]
+    np.cumsum(cs_p[1:], out=cs_p[1:])
+    p_win = cs_p[w_len : w_len + n_m] - cs_p[:n_m]
+
     e0 = cs_e[w_len : w_len + n_m] - cs_e[:n_m]
     e1 = cs_e[d_lag + w_len : d_lag + w_len + n_m] - cs_e[d_lag : d_lag + n_m]
-    r_win = 0.5 * (e0 + e1)
+    rhs = e0 + e1
+    rhs *= rhs
+    rhs *= _SC_PREFILTER_SCALE
 
-    r_floor = max(1e-12, 1e-11 * float(cs_e[-1]))
-    valid_e = (e0 >= r_floor) & (e1 >= r_floor)
-    metric = np.zeros(n_m, dtype=np.float64)
-    if bool(np.any(valid_e)):
-        pv = p_win[valid_e]
-        rv = r_win[valid_e]
-        metric[valid_e] = (pv.real * pv.real + pv.imag * pv.imag) / (rv * rv)
+    pf = p_win.view(np.float64).reshape(n_m, 2)
+    psq2 = sq[:n_m]
+    np.multiply(pf, pf, out=psq2)
+    p_sq = np.add(psq2[:, 0], psq2[:, 1])
 
-    if float(np.max(metric)) < _SC_METRIC_THRESH:
+    above = p_sq >= rhs
+    if not bool(above.any()):
         return None, {"energy_dbfs": energy_dbfs}
 
-    # Select top non-overlapping peaks above threshold.
-    work = metric.copy()
+    total_e = float(cs_e[-1])
+    if scaled is not None:
+        r_floor = max(1e-12, 1e-11 * total_e)
+    elif total_e >= 0.1 * total_p:
+        r_floor = 1e-11 * total_e
+    else:
+        max_abs = max(abs(float(f_arr.min())), abs(float(f_arr.max())))
+        r_floor = max(1e-12 * max_abs * max_abs, 1e-11 * total_e)
+
+    above &= e0 >= r_floor
+    above &= e1 >= r_floor
+    if not bool(above.any()):
+        return None, {"energy_dbfs": energy_dbfs}
+
+    hit_idx = np.flatnonzero(above)
+    r_hit = 0.5 * (e0[hit_idx] + e1[hit_idx])
+    m_hit = p_sq[hit_idx] / (r_hit * r_hit)
+    keep = m_hit >= _SC_METRIC_THRESH
+    if not bool(keep.any()):
+        return None, {"energy_dbfs": energy_dbfs}
+    if not bool(keep.all()):
+        hit_idx = hit_idx[keep]
+        m_hit = m_hit[keep]
+
+    # Select top non-overlapping peaks above threshold (exact tie-break by lowest index).
     candidates: list[int] = []
     suppress = 24 * sps_i
+    work_m = m_hit.copy()
     for _ in range(_MAX_CANDIDATES):
-        idx = int(np.argmax(work))
-        if float(work[idx]) < _SC_METRIC_THRESH:
+        pos = int(np.argmax(work_m))
+        if float(work_m[pos]) < _SC_METRIC_THRESH:
             break
+        idx = int(hit_idx[pos])
         candidates.append(idx)
-        work[max(0, idx - suppress) : min(n_m, idx + suppress + 1)] = 0.0
+        work_m[np.abs(hit_idx - idx) <= suppress] = 0.0
+
+    # Normalize only after at least one preamble candidate crosses threshold.
+    if scaled is None:
+        max_abs = max(abs(float(f_arr.min())), abs(float(f_arr.max())))
+        scaled = arr * (1.0 / max_abs)
 
     best_pre_info: dict | None = None
     best_rho = -1.0
-    lts_k = np.arange(_N_LTS, dtype=np.intp) * sps_i
     d16 = 16 * sps_i
 
     for n_peak in candidates:
@@ -586,10 +701,15 @@ def demodulate(iq, sps: int, sample_rate: float) -> tuple[Frame | None, dict]:
         s_hi = min(n, win_hi + (_N_LTS - 1) * sps_i + half_len + 5)
         seg = scaled[s_lo:s_hi]
         idx_rel = np.arange(s_hi - s_lo, dtype=np.float64)
-        z = np.convolve(seg * np.exp(-1j * w_coarse * idx_rel), h, mode="same")
+        z = np.correlate(seg * np.exp(-1j * w_coarse * idx_rel), h_c128, mode="same")
 
-        offsets = np.arange(win_lo - s_lo, win_hi - s_lo + 1, dtype=np.intp)
-        corr = z[offsets[:, None] + lts_k[None, :]] @ _LTS
+        n_off = win_hi - win_lo + 1
+        z_lts = as_strided(
+            z[win_lo - s_lo :],
+            shape=(n_off, _N_LTS),
+            strides=(z.strides[0], sps_i * z.strides[0]),
+        )
+        corr = z_lts @ _LTS_C128
         abs_corr = np.abs(corr)
         m_pk = int(np.argmax(abs_corr))
         if 0 < m_pk < abs_corr.size - 1:
@@ -653,7 +773,7 @@ def demodulate(iq, sps: int, sample_rate: float) -> tuple[Frame | None, dict]:
         )
         h_seg = scaled[hdr_s_lo:hdr_s_hi]
         h_idx = np.arange(hdr_s_lo, hdr_s_hi, dtype=np.float64) - t_sym0
-        h_z = np.convolve(h_seg * np.exp(-1j * w_total * h_idx), h, mode="same")
+        h_z = np.correlate(h_seg * np.exp(-1j * w_total * h_idx), h_c128, mode="same")
 
         pre_hdr_syms = _sample_symbols(h_z, t_sym0 - hdr_s_lo, sps_i, _N_PRE + _N_HDR_BITS)
         h_exact = np.mean(pre_hdr_syms[:_N_PRE] * _PREAMBLE)
@@ -681,7 +801,7 @@ def demodulate(iq, sps: int, sample_rate: float) -> tuple[Frame | None, dict]:
         p_s_hi = min(n, int(math.ceil(p_t_last)) + half_len + 5)
         p_seg = scaled[p_s_lo:p_s_hi]
         p_idx = np.arange(p_s_lo, p_s_hi, dtype=np.float64) - t_sym0
-        p_z = np.convolve(p_seg * np.exp(-1j * w_total * p_idx), h, mode="same")
+        p_z = np.correlate(p_seg * np.exp(-1j * w_total * p_idx), h_c128, mode="same")
 
         p_syms = _sample_symbols(p_z, p_t_first - p_s_lo, sps_i, n_pay_syms) * inv_h
         pay_bits_scr, _, _ = _demod_dd_pll(p_syms, mcs, pll_phase, pll_freq)
