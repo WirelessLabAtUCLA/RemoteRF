@@ -112,6 +112,7 @@ def _extract_run_summary(result: dict, artifact_name: str, *, profile: str = PRO
             "rx_ok",
             "bad_datagrams",
             "overruns",
+            "late_skipped",
         )
         end_reason = result.get("end_reason")
         if type(end_reason) is not str or end_reason not in _CLOSED_LOOP_END_REASONS:
@@ -119,11 +120,12 @@ def _extract_run_summary(result: dict, artifact_name: str, *, profile: str = PRO
         summary["end_reason"] = end_reason
     else:
         int_fields = ("slots", "overruns", "tx_slots", "rx_slots", "lbt_deferrals")
-        if "duty_blocked" in result:
-            db_val = result["duty_blocked"]
-            if type(db_val) is not int or db_val < 0:
-                raise ValueError("invalid worker summary field duty_blocked")
-            summary["duty_blocked"] = db_val
+        for opt_int_key in ("duty_blocked", "late_skipped"):
+            if opt_int_key in result:
+                opt_val = result[opt_int_key]
+                if type(opt_val) is not int or opt_val < 0:
+                    raise ValueError(f"invalid worker summary field {opt_int_key}")
+                summary[opt_int_key] = opt_val
 
     for key in int_fields:
         val = result.get(key)
@@ -135,6 +137,15 @@ def _extract_run_summary(result: dict, artifact_name: str, *, profile: str = PRO
         if type(val) not in (int, float) or not math.isfinite(val) or val < 0:
             raise ValueError(f"invalid worker summary field {key}")
         summary[key] = float(val)
+    if profile == CLOSED_LOOP_PROFILE:
+        # Optional per-slot timing percentiles (absent or None when no slot of that kind ran).
+        for key in ("rx_us_p50", "rx_us_p99", "demod_us_p50", "demod_us_p99", "obs_sent_us_p50", "obs_sent_us_p99"):
+            val = result.get(key)
+            if val is None:
+                continue
+            if type(val) not in (int, float) or not math.isfinite(val) or val < 0:
+                raise ValueError(f"invalid worker summary field {key}")
+            summary[key] = float(val)
     if "start_error_us" in result:
         se_val = result["start_error_us"]
         if se_val is not None and (type(se_val) not in (int, float) or not math.isfinite(se_val)):

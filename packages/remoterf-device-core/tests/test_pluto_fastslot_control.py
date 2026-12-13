@@ -96,16 +96,22 @@ def test_roundtrip_all_message_types():
         kind=34,
         seq=5678,
         payload=b"hello-closed-loop",
+        counter=42,
     )
     pkt_dec = control.encode_decision(KEY, NONCE, decision)
     mtype, nonce, dec_dec = control.decode_datagram(pkt_dec, KEY, expected_nonce=NONCE)
     assert mtype == control.MSG_DECISION
     assert dec_dec == decision
+    assert dec_dec.counter == 42
 
-    pkt_ka = control.encode_keepalive(KEY, NONCE)
+    keepalive = control.Keepalive(counter=43)
+    pkt_ka = control.encode_keepalive(KEY, NONCE, keepalive)
+    assert control.encode_keepalive(KEY, NONCE, 43) == pkt_ka
+    assert control.encode_keepalive(KEY, NONCE, counter=43) == pkt_ka
     mtype, nonce, dec_ka = control.decode_datagram(pkt_ka, KEY, expected_nonce=NONCE)
     assert mtype == control.MSG_KEEPALIVE
-    assert dec_ka == control.Keepalive()
+    assert dec_ka == keepalive
+    assert dec_ka.counter == 43
 
     end = control.End(end_reason=control.END_CONTROLLER_LOST, slots=999, late_decisions=17)
     pkt_end = control.encode_end(KEY, NONCE, end)
@@ -133,10 +139,11 @@ def test_roundtrip_all_message_types():
         (obs_no_rx, pkt_obs0),
         (obs_rx, pkt_obs1),
         (decision, pkt_dec),
-        (control.Keepalive(), pkt_ka),
+        (keepalive, pkt_ka),
         (end, pkt_end),
     ):
         assert control.encode_message(KEY, NONCE, msg) == expected_pkt
+    assert control.REASON_NAMES[control.REASON_LATE_SKIP] == "late_skip"
 
 
 def _sign_raw(key: bytes, prefix: bytes) -> bytes:
@@ -171,10 +178,13 @@ def test_hmac_magic_version_nonce_type_size_and_source_rejection():
     assert control.decode_datagram(b"RRFS" + b"\x00" * 25, KEY, expected_nonce=NONCE) is None
 
     # Valid HMAC with bad magic, bad version, unknown msg_type, trailing bytes, or bad rx_ok rejected.
-    bad_magic = _sign_raw(KEY, struct.pack("<4sBB8s", b"XXXX", 1, control.MSG_KEEPALIVE, NONCE))
-    bad_ver = _sign_raw(KEY, struct.pack("<4sBB8s", control.MAGIC, 2, control.MSG_KEEPALIVE, NONCE))
+    bad_magic = _sign_raw(KEY, struct.pack("<4sBB8s", b"XXXX", 1, control.MSG_KEEPALIVE, NONCE) + struct.pack("<Q", 1))
+    bad_ver = _sign_raw(KEY, struct.pack("<4sBB8s", control.MAGIC, 2, control.MSG_KEEPALIVE, NONCE) + struct.pack("<Q", 1))
     bad_type = _sign_raw(KEY, struct.pack("<4sBB8s", control.MAGIC, 1, 99, NONCE))
-    ka_extra = _sign_raw(KEY, struct.pack("<4sBB8s", control.MAGIC, 1, control.MSG_KEEPALIVE, NONCE) + b"\x00")
+    ka_empty_legacy = _sign_raw(KEY, struct.pack("<4sBB8s", control.MAGIC, 1, control.MSG_KEEPALIVE, NONCE))
+    ka_extra = _sign_raw(
+        KEY, struct.pack("<4sBB8s", control.MAGIC, 1, control.MSG_KEEPALIVE, NONCE) + struct.pack("<Q", 1) + b"\x00"
+    )
     end_short = _sign_raw(KEY, struct.pack("<4sBB8s", control.MAGIC, 1, control.MSG_END, NONCE) + b"\x00\x01")
     end_legacy_5b = _sign_raw(
         KEY, struct.pack("<4sBB8s", control.MAGIC, 1, control.MSG_END, NONCE) + struct.pack("<BI", 0, 10)
@@ -190,11 +200,18 @@ def test_hmac_magic_version_nonce_type_size_and_source_rejection():
     dec_mismatch_len = _sign_raw(
         KEY,
         struct.pack("<4sBB8s", control.MAGIC, 1, control.MSG_DECISION, NONCE)
-        + struct.pack("<IBBBBBBHB", 1, 2, 0, 0, 0, 0, 0, 0, 5)
+        + struct.pack("<QIBBBBBBHB", 1, 1, 2, 0, 0, 0, 0, 0, 0, 5)
+        + b"abc",
+    )
+    dec_legacy_no_ctr = _sign_raw(
+        KEY,
+        struct.pack("<4sBB8s", control.MAGIC, 1, control.MSG_DECISION, NONCE)
+        + struct.pack("<IBBBBBBHB", 1, 2, 0, 0, 0, 0, 0, 0, 3)
         + b"abc",
     )
     for bad in (
-        bad_magic, bad_ver, bad_type, ka_extra, end_short, end_legacy_5b, end_extra, obs_bad_rx, dec_mismatch_len
+        bad_magic, bad_ver, bad_type, ka_empty_legacy, ka_extra,
+        end_short, end_legacy_5b, end_extra, obs_bad_rx, dec_mismatch_len, dec_legacy_no_ctr,
     ):
         assert control.decode_datagram(bad, KEY, expected_nonce=NONCE) is None
 
@@ -311,3 +328,41 @@ def test_obs_float32_overflow_raises_value_error_and_inf_decode_rejected():
     decoded = control.decode_datagram(control.encode_obs(KEY, NONCE, nan_obs), KEY, expected_nonce=NONCE)
     assert decoded is not None
     assert math.isnan(decoded[2].energy_dbfs) and math.isnan(decoded[2].snr_db)
+
+
+def test_h3_2_counter_u64_bounds_hmac_coverage_and_validation():
+    # u64 boundary values 0 and 2^64-1 round-trip cleanly on both Decision and Keepalive.
+    for ctr in (0, 1, (1 << 63) + 7, (1 << 64) - 1):
+        dec = control.Decision(for_slot=3, act=control.ACT_TX, ch=1, payload=b"ctr", counter=ctr)
+        pkt_d = control.encode_decision(KEY, NONCE, dec)
+        assert len(pkt_d) <= control.MAX_DATAGRAM_BYTES
+        res_d = control.decode_datagram(pkt_d, KEY, expected_nonce=NONCE)
+        assert res_d == (control.MSG_DECISION, NONCE, dec)
+
+        ka = control.Keepalive(counter=ctr)
+        pkt_k = control.encode_keepalive(KEY, NONCE, ka)
+        assert len(pkt_k) == 14 + 8 + 16
+        res_k = control.decode_datagram(pkt_k, KEY, expected_nonce=NONCE)
+        assert res_k == (control.MSG_KEEPALIVE, NONCE, ka)
+
+        # Flipping any byte of the 8-byte counter invalidates the HMAC.
+        for offset in range(14, 22):
+            tampered_d = bytearray(pkt_d)
+            tampered_d[offset] ^= 0x01
+            assert control.decode_datagram(bytes(tampered_d), KEY, expected_nonce=NONCE) is None
+            tampered_k = bytearray(pkt_k)
+            tampered_k[offset] ^= 0x01
+            assert control.decode_datagram(bytes(tampered_k), KEY, expected_nonce=NONCE) is None
+
+    # Missing or invalid counters raise ValueError.
+    with pytest.raises(ValueError, match="counter"):
+        control.encode_keepalive(KEY, NONCE)
+    with pytest.raises(ValueError, match="both"):
+        control.encode_keepalive(KEY, NONCE, 1, counter=1)
+    for bad_ctr in (-1, 1 << 64, True, False, 1.5, "1"):
+        with pytest.raises(ValueError, match="counter"):
+            control.encode_keepalive(KEY, NONCE, bad_ctr)
+        with pytest.raises(ValueError, match="counter"):
+            control.encode_decision(
+                KEY, NONCE, control.Decision(for_slot=0, act=control.ACT_IDLE, counter=bad_ctr)
+            )

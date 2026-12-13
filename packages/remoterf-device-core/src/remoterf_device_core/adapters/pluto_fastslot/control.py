@@ -42,12 +42,14 @@ REASON_MISSED_DECISION = 1
 REASON_DUTY_BLOCKED = 2
 REASON_INVALID_DECISION = 3
 REASON_HEARTBEAT_STALE = 4
+REASON_LATE_SKIP = 5
 REASON_NAMES = {
     REASON_OK: "ok",
     REASON_MISSED_DECISION: "missed_decision",
     REASON_DUTY_BLOCKED: "duty_blocked",
     REASON_INVALID_DECISION: "invalid_decision",
     REASON_HEARTBEAT_STALE: "heartbeat_stale",
+    REASON_LATE_SKIP: "late_skip",
 }
 
 END_COMPLETED = 0
@@ -70,7 +72,8 @@ _HEADER_STRUCT = struct.Struct("<4sBB8s")
 _HELLO_STRUCT = struct.Struct("<IBBBQ")
 _OBS_BASE_STRUCT = struct.Struct("<IQBBBffB")
 _OBS_RX_STRUCT = struct.Struct("<BBHBB")
-_DECISION_STRUCT = struct.Struct("<IBBBBBBHB")
+_DECISION_STRUCT = struct.Struct("<QIBBBBBBHB")
+_KEEPALIVE_STRUCT = struct.Struct("<Q")
 _END_STRUCT = struct.Struct("<BII")
 _MIN_DATAGRAM_BYTES = _HEADER_STRUCT.size + HMAC_BYTES
 
@@ -112,11 +115,12 @@ class Decision:
     kind: int = 0
     seq: int = 0
     payload: bytes = b""
+    counter: int = 0
 
 
 @dataclass(frozen=True)
 class Keepalive:
-    pass
+    counter: int = 0
 
 
 @dataclass(frozen=True)
@@ -222,6 +226,7 @@ def encode_obs(key: bytes, run_nonce: bytes, msg: Obs) -> bytes:
 def encode_decision(key: bytes, run_nonce: bytes, msg: Decision) -> bytes:
     payload = _check_payload(msg.payload)
     hdr = _DECISION_STRUCT.pack(
+        _check_uint(msg.counter, 64, "counter"),
         _check_uint(msg.for_slot, 32, "for_slot"),
         _check_uint(msg.act, 8, "act"),
         _check_uint(msg.ch, 8, "ch"),
@@ -235,8 +240,25 @@ def encode_decision(key: bytes, run_nonce: bytes, msg: Decision) -> bytes:
     return _frame(key, run_nonce, MSG_DECISION, hdr + payload)
 
 
-def encode_keepalive(key: bytes, run_nonce: bytes) -> bytes:
-    return _frame(key, run_nonce, MSG_KEEPALIVE, b"")
+def encode_keepalive(
+    key: bytes,
+    run_nonce: bytes,
+    msg: Keepalive | int | None = None,
+    *,
+    counter: int | None = None,
+) -> bytes:
+    if msg is not None and counter is not None:
+        raise ValueError("specify either msg or counter, not both")
+    if isinstance(msg, Keepalive):
+        ctr = msg.counter
+    elif msg is not None:
+        ctr = msg
+    elif counter is not None:
+        ctr = counter
+    else:
+        raise ValueError("keepalive requires a counter")
+    body = _KEEPALIVE_STRUCT.pack(_check_uint(ctr, 64, "counter"))
+    return _frame(key, run_nonce, MSG_KEEPALIVE, body)
 
 
 def encode_end(key: bytes, run_nonce: bytes, msg: End) -> bytes:
@@ -260,7 +282,7 @@ def encode_message(
     if isinstance(msg, Decision):
         return encode_decision(key, run_nonce, msg)
     if isinstance(msg, Keepalive):
-        return encode_keepalive(key, run_nonce)
+        return encode_keepalive(key, run_nonce, msg)
     if isinstance(msg, End):
         return encode_end(key, run_nonce, msg)
     raise ValueError(f"unsupported control message type: {type(msg).__name__}")
@@ -368,7 +390,7 @@ def decode_datagram(
         if msg_type == MSG_DECISION:
             if body_len < _DECISION_STRUCT.size:
                 return None
-            for_slot, act, ch, mcs, pwr_idx, link_id, kind, seq, plen = _DECISION_STRUCT.unpack_from(body, 0)
+            counter, for_slot, act, ch, mcs, pwr_idx, link_id, kind, seq, plen = _DECISION_STRUCT.unpack_from(body, 0)
             if body_len != _DECISION_STRUCT.size + plen:
                 return None
             return msg_type, run_nonce, Decision(
@@ -381,12 +403,14 @@ def decode_datagram(
                 kind=kind,
                 seq=seq,
                 payload=body[_DECISION_STRUCT.size :],
+                counter=counter,
             )
 
         if msg_type == MSG_KEEPALIVE:
-            if body_len != 0:
+            if body_len != _KEEPALIVE_STRUCT.size:
                 return None
-            return msg_type, run_nonce, Keepalive()
+            (counter,) = _KEEPALIVE_STRUCT.unpack(body)
+            return msg_type, run_nonce, Keepalive(counter=counter)
 
         if msg_type == MSG_END:
             if body_len != _END_STRUCT.size:
@@ -450,6 +474,7 @@ __all__ = [
     "REASON_DUTY_BLOCKED",
     "REASON_HEARTBEAT_STALE",
     "REASON_INVALID_DECISION",
+    "REASON_LATE_SKIP",
     "REASON_MISSED_DECISION",
     "REASON_NAMES",
     "REASON_OK",

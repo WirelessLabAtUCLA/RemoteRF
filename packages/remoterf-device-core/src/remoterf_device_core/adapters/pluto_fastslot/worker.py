@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 from array import array
 import base64
+from collections import deque
 from collections.abc import Mapping
 import csv
 import gc
@@ -23,6 +24,7 @@ import re
 import signal
 import socket
 import stat
+import struct
 import sys
 import threading
 import time
@@ -94,28 +96,47 @@ class _QuietRadioError(RuntimeError):
 
 
 class _RollingDutyTracker:
-    """100-slot sliding window tracker enforcing at most cap TX slots per window."""
+    """Process-wide time-based TX duty tracker (at most cap bursts per 100 * slot_period)."""
 
-    def __init__(self, cap: int, window: int = DUTY_WINDOW_SLOTS) -> None:
-        self.cap = int(cap)
-        self.window = int(window)
-        self._ring = [0] * self.window
-        self._pos = 0
-        self._count = 0
+    def __init__(self, max_history: int = DUTY_WINDOW_SLOTS) -> None:
+        self._tx_times: deque[float] = deque(maxlen=max(DUTY_WINDOW_SLOTS, int(max_history)))
 
-    @property
-    def current_count(self) -> int:
-        return self._count
+    def count_in_window(self, now_s: float, window_s: float) -> int:
+        # Small ULP-scale tolerance so exact 100 * period boundaries are not misclassified
+        # due to IEEE-754 subtraction rounding without weakening the time window.
+        eps = 16.0 * sys.float_info.epsilon * max(1.0, abs(now_s))
+        cutoff = now_s - window_s + eps
+        count = 0
+        for ts in self._tx_times:
+            if ts > cutoff:
+                count += 1
+        return count
 
-    def can_tx(self) -> bool:
-        return (self._count - self._ring[self._pos] + 1) <= self.cap
+    def can_tx(self, now_s: float, window_s: float, cap: int) -> bool:
+        return self.count_in_window(now_s, window_s) < cap
 
-    def record(self, transmitted: bool) -> int:
-        flag = 1 if transmitted else 0
-        self._count += flag - self._ring[self._pos]
-        self._ring[self._pos] = flag
-        self._pos = (self._pos + 1) % self.window
-        return self._count
+    def record_tx(self, tx_start_s: float, window_s: float) -> int:
+        self._tx_times.append(tx_start_s)
+        return self.count_in_window(tx_start_s, window_s)
+
+
+_TIMESPEC_NATIVE = struct.Struct("@ll")
+_TIMESPEC_64 = struct.Struct("@qq")
+
+
+def _parse_timestampns_ancdata(ancdata, scm_timestampns: int) -> float | None:
+    """Extract kernel receive timestamp (seconds, CLOCK_REALTIME) from recvmsg ancdata."""
+    for cmsg_level, cmsg_type, cmsg_data in ancdata:
+        if cmsg_level == socket.SOL_SOCKET and cmsg_type == scm_timestampns:
+            if len(cmsg_data) == _TIMESPEC_NATIVE.size:
+                sec, nsec = _TIMESPEC_NATIVE.unpack(cmsg_data)
+            elif len(cmsg_data) == _TIMESPEC_64.size:
+                sec, nsec = _TIMESPEC_64.unpack(cmsg_data)
+            else:
+                continue
+            if sec >= 0 and 0 <= nsec < 1_000_000_000:
+                return float(sec) + float(nsec) * 1e-9
+    return None
 
 
 def sanitize_error(text: str) -> str:
@@ -804,6 +825,7 @@ def run_closed_loop(
     stop_check=None,
     getppid=None,
     parent_pid: int | None = None,
+    duty_tracker: _RollingDutyTracker | None = None,
 ) -> dict:
     """Re-validate job, run UDP closed-loop slot loop with dead-man mute, publish CSV."""
     selector, limits, adapter_opts, cfg, action_timeout_s = _validate_job_common(
@@ -846,7 +868,9 @@ def run_closed_loop(
         if cfg_duty is not None
         else adapter_opts.tx_duty_max_per_100
     )
-    duty = _RollingDutyTracker(effective_duty_cap)
+    duty = duty_tracker if duty_tracker is not None else _RollingDutyTracker()
+    period_s = float(slot_period_us) / 1_000_000.0
+    window_s = DUTY_WINDOW_SLOTS * period_s
 
     tx_allowed = limits.tx_enabled and (
         limits.tx_allowed_channels is None or 0 in limits.tx_allowed_channels
@@ -872,6 +896,17 @@ def run_closed_loop(
     if _parent_dead():
         raise _WorkerTerminated("parent process exited")
 
+    owned = radio is None
+    if owned:
+        radio = _connect_pluto(selector["uri"])
+    try:
+        # Verify hw_serial before opening the UDP socket or entering the quiet-on-error scope.
+        _verify_serial(radio, selector["serial"])
+    except BaseException:
+        if owned:
+            _close_radio(radio)
+        raise
+
     run_nonce = control.generate_nonce()
     ctrl_ip = ipaddress.ip_address(ctrl_host)
     sock_family = socket.AF_INET6 if ctrl_ip.version == 6 else socket.AF_INET
@@ -879,8 +914,32 @@ def run_closed_loop(
     ctrl_addr = (ctrl_host, ctrl_port)
 
     sock = socket.socket(sock_family, socket.SOCK_DGRAM)
-    sock.bind((bind_host, 0))
-    sock.setblocking(False)
+    try:
+        sock.bind((bind_host, 0))
+        sock.setblocking(False)
+    except BaseException:
+        sock.close()
+        if owned:
+            _close_radio(radio)
+        raise
+
+    so_timestampns = getattr(socket, "SO_TIMESTAMPNS", None)
+    scm_timestampns = getattr(socket, "SCM_TIMESTAMPNS", so_timestampns)
+    cmsg_space = getattr(socket, "CMSG_SPACE", None)
+    msg_trunc_flag = getattr(socket, "MSG_TRUNC", 0)
+    ancbufsize = max(128, cmsg_space(32)) if callable(cmsg_space) else 128
+    use_rx_timestamp = False
+    if (
+        so_timestampns is not None
+        and scm_timestampns is not None
+        and hasattr(sock, "setsockopt")
+        and hasattr(sock, "recvmsg")
+    ):
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, so_timestampns, 1)
+            use_rx_timestamp = True
+        except OSError:
+            use_rx_timestamp = False
 
     def _send_udp(pkt: bytes) -> None:
         try:
@@ -902,14 +961,6 @@ def run_closed_loop(
         for _ in range(END_REPEAT_COUNT):
             _send_udp(pkt)
 
-    owned = radio is None
-    if owned:
-        try:
-            radio = _connect_pluto(selector["uri"])
-        except BaseException:
-            sock.close()
-            raise
-
     achieved_periods_us = array("d")
     retune_samples_us = array("d")
     rx_samples_us = array("d")
@@ -919,6 +970,7 @@ def run_closed_loop(
     prev_slot_start_s: float | None = None
     slot_idx = 0
     overruns = 0
+    late_skipped = 0
     tx_count = 0
     listen_count = 0
     idle_count = 0
@@ -936,6 +988,7 @@ def run_closed_loop(
     gc_restore = False
 
     last_valid_rx_s: float | None = None
+    highest_rx_counter: int | None = None
     pending_decisions: dict[int, tuple[control.Decision, float]] = {}
     pending_csv_rows: list[tuple] = []
     power_scales = [float(MAX_IQ_AMPLITUDE) * (10.0 ** (p / 20.0)) for p in power_levels_db]
@@ -987,20 +1040,36 @@ def run_closed_loop(
                 row_overrun,
                 "" if row_rx_us is None else f"{row_rx_us:.3f}",
                 "" if row_demod_us is None else f"{row_demod_us:.3f}",
-                f"{row_obs_sent_us:.3f}",
+                "" if row_obs_sent_us is None else f"{row_obs_sent_us:.3f}",
             ])
         pending_csv_rows.clear()
 
+    def _recv_datagram() -> tuple[bytes, object, float | None, bool]:
+        if use_rx_timestamp:
+            pkt, ancdata, msg_flags, addr = sock.recvmsg(
+                control.MAX_DATAGRAM_BYTES + 1,
+                ancbufsize,
+            )
+            truncated = bool(msg_flags & msg_trunc_flag)
+            rx_wall_s = _parse_timestampns_ancdata(ancdata, scm_timestampns)
+            return pkt, addr, rx_wall_s, truncated
+        pkt, addr = sock.recvfrom(control.MAX_DATAGRAM_BYTES + 1)
+        return pkt, addr, None, False
+
     def _drain_socket(min_slot: int) -> None:
-        nonlocal last_valid_rx_s, bad_datagrams, late_decisions
+        nonlocal last_valid_rx_s, highest_rx_counter, bad_datagrams, late_decisions
         for _ in range(MAX_DRAIN_PER_CALL):
             try:
-                pkt, addr = sock.recvfrom(control.MAX_DATAGRAM_BYTES + 1)
+                pkt, addr, rx_wall_s, truncated = _recv_datagram()
             except BlockingIOError:
                 break
             except OSError:
                 break
-            if len(pkt) > control.MAX_DATAGRAM_BYTES or not control.source_matches(addr, ctrl_host, ctrl_port):
+            if (
+                truncated
+                or len(pkt) > control.MAX_DATAGRAM_BYTES
+                or not control.source_matches(addr, ctrl_host, ctrl_port)
+            ):
                 bad_datagrams += 1
                 continue
             decoded = control.decode_datagram(
@@ -1013,11 +1082,27 @@ def run_closed_loop(
                 bad_datagrams += 1
                 continue
             rx_now = clock()
-            last_valid_rx_s = rx_now
+            age_s = 0.0
+            if rx_wall_s is not None:
+                raw_age = float(wall_clock()) - rx_wall_s
+                if raw_age > heartbeat_s:
+                    bad_datagrams += 1
+                    continue
+                if raw_age > 0.0:
+                    age_s = raw_age
             msg_type, _nonce, msg = decoded
+            if highest_rx_counter is not None and msg.counter <= highest_rx_counter:
+                bad_datagrams += 1
+                continue
+            highest_rx_counter = msg.counter
+            effective_rx_s = rx_now - age_s
+            if last_valid_rx_s is None or effective_rx_s > last_valid_rx_s:
+                last_valid_rx_s = effective_rx_s
             if msg_type == control.MSG_DECISION:
                 if min_slot <= msg.for_slot <= min_slot + MAX_DECISION_LEAD_SLOTS:
-                    pending_decisions[msg.for_slot] = (msg, rx_now)
+                    existing = pending_decisions.get(msg.for_slot)
+                    if existing is None or msg.counter > existing[0].counter:
+                        pending_decisions[msg.for_slot] = (msg, effective_rx_s)
                 elif msg.for_slot < min_slot and (min_slot - msg.for_slot) <= MAX_DECISION_LEAD_SLOTS:
                     late_decisions += 1
 
@@ -1050,13 +1135,15 @@ def run_closed_loop(
                 remaining = target_s - now
                 if remaining <= 0.0:
                     continue
+                _check_stop_and_deadline()
+                if check_heartbeat and _heartbeat_stale(now):
+                    continue
             step = min(remaining, MAX_SLEEP_SLICE_S, max(0.0, job_deadline_s - now))
             if step > 0.0:
                 sleep(step)
 
     try:
         try:
-            _verify_serial(radio, selector["serial"])
             try:
                 (
                     use_fastlock,
@@ -1152,23 +1239,20 @@ def run_closed_loop(
                         _mute_now()
                         end_reason = "controller_lost"
                     else:
-                        period_s = float(slot_period_us) / 1_000_000.0
+                        if tx_allowed and float(tx_gain_db) > MIN_TX_GAIN_DB:
+                            radio.tx_hardwaregain_chan0 = float(tx_gain_db)
                         t_run_start = clock()
                         t_run_wall_s = float(wall_clock())
                         if start_at_unix_ms is not None:
                             start_error_us = round(
                                 (t_run_wall_s - (float(start_at_unix_ms) / 1000.0)) * 1_000_000.0, 3
                             )
-                        if tx_allowed:
-                            radio.tx_hardwaregain_chan0 = float(tx_gain_db)
-                        else:
-                            radio.tx_hardwaregain_chan0 = MIN_TX_GAIN_DB
 
                         if gc.isenabled():
                             gc.disable()
                             gc_restore = True
 
-                        for _ in range(max_slots):
+                        while slot_idx < max_slots:
                             s = slot_idx
                             scheduled_s = t_run_start + s * period_s
                             actual_s, lost = _wait_for_target_monotone(
@@ -1178,6 +1262,48 @@ def run_closed_loop(
                                 end_reason = "controller_lost"
                                 break
 
+                            # _wait_for_target_monotone just drained for s and checked heartbeat.
+                            # H3-3: if more than one full period late, skip ahead to the current slot index
+                            # (continue re-enters _wait_for_target_monotone to drain/check for the new slot_idx).
+                            if actual_s > scheduled_s + period_s:
+                                current_slot = int((actual_s - t_run_start) // period_s)
+                                target_slot = min(max(s + 1, current_slot), max_slots)
+                                skip_start_us = max(0.0, (actual_s - t_run_start) * 1_000_000.0)
+                                skip_duty = duty.count_in_window(actual_s, window_s)
+                                while slot_idx < target_slot:
+                                    if (slot_idx & 63) == 0:
+                                        _check_stop_and_deadline()
+                                    pending_csv_rows.append((
+                                        slot_idx,
+                                        skip_start_us,
+                                        control.ACT_IDLE,
+                                        control.REASON_LATE_SKIP,
+                                        None,
+                                        "",
+                                        "",
+                                        "",
+                                        None,
+                                        False,
+                                        float("nan"),
+                                        None,
+                                        skip_duty,
+                                        0.0,
+                                        1,
+                                        None,
+                                        None,
+                                        None,
+                                    ))
+                                    if len(pending_csv_rows) >= _CLOSED_LOOP_CSV_FLUSH_BATCH:
+                                        _flush_csv_rows()
+                                    idle_count += 1
+                                    late_skipped += 1
+                                    overruns += 1
+                                    slot_idx += 1
+                                if pending_decisions:
+                                    for skipped_k in [k for k in pending_decisions if k < target_slot]:
+                                        del pending_decisions[skipped_k]
+                                prev_slot_start_s = None
+                                continue
                             dec_entry = pending_decisions.pop(s, None)
 
                             dec: control.Decision | None = None
@@ -1222,7 +1348,7 @@ def run_closed_loop(
                                         invalid_decisions += 1
                                         chosen_act = control.ACT_IDLE
                                         chosen_reason = control.REASON_INVALID_DECISION
-                                    elif not duty.can_tx():
+                                    elif not duty.can_tx(actual_s + 0.9 * period_s, window_s, effective_duty_cap):
                                         duty_blocked += 1
                                         chosen_act = control.ACT_IDLE
                                         chosen_reason = control.REASON_DUTY_BLOCKED
@@ -1243,6 +1369,7 @@ def run_closed_loop(
                             rx_ok_flag = False
                             rx_frame = None
                             controller_lost_mid_slot = False
+                            duty_in_win: int | None = None
 
                             if chosen_act == control.ACT_TX:
                                 assert dec is not None and chosen_ch is not None
@@ -1279,10 +1406,12 @@ def run_closed_loop(
                                         check_heartbeat=True,
                                         min_slot=s + 1,
                                     )
+                                tx_now = 0.0
                                 if not lost_before_tx:
                                     _drain_socket(s + 1)
                                     _check_stop_and_deadline()
-                                    if _heartbeat_stale(clock()):
+                                    tx_now = clock()
+                                    if _heartbeat_stale(tx_now):
                                         _mute_now()
                                         lost_before_tx = True
                                 if lost_before_tx:
@@ -1290,7 +1419,13 @@ def run_closed_loop(
                                     chosen_reason = control.REASON_HEARTBEAT_STALE
                                     chosen_ch = None
                                     controller_lost_mid_slot = True
+                                elif not duty.can_tx(tx_now, window_s, effective_duty_cap):
+                                    duty_blocked += 1
+                                    chosen_act = control.ACT_IDLE
+                                    chosen_reason = control.REASON_DUTY_BLOCKED
+                                    chosen_ch = None
                                 else:
+                                    duty_in_win = duty.record_tx(tx_now, window_s)
                                     radio.tx(tx_buf)
                             elif chosen_act == control.ACT_LISTEN:
                                 assert chosen_ch is not None
@@ -1367,20 +1502,21 @@ def run_closed_loop(
                             csv_payload_len: int | str = ""
                             if chosen_act == control.ACT_TX:
                                 assert dec is not None
-                                duty_in_win = duty.record(True)
+                                if duty_in_win is None:
+                                    duty_in_win = duty.count_in_window(actual_s, window_s)
                                 tx_count += 1
                                 csv_mcs = dec.mcs
                                 csv_pwr_idx = dec.pwr_idx
                                 csv_payload_len = len(dec.payload)
                             elif chosen_act == control.ACT_LISTEN:
-                                duty_in_win = duty.record(False)
+                                duty_in_win = duty.count_in_window(actual_s, window_s)
                                 listen_count += 1
                                 if rx_frame is not None:
                                     rx_ok_count += 1
                                     csv_mcs = int(rx_frame.mcs)
                                     csv_payload_len = len(rx_frame.payload)
                             else:
-                                duty_in_win = duty.record(False)
+                                duty_in_win = duty.count_in_window(actual_s, window_s)
                                 idle_count += 1
 
                             if prev_slot_start_s is not None:
@@ -1514,6 +1650,7 @@ def run_closed_loop(
         "slot_period_us_p99": p99_us,
         "slot_period_us_max": max_us,
         "overruns": overruns,
+        "late_skipped": late_skipped,
         "fastlock": bool(use_fastlock),
         "retune_us_p50": retune_p50_us,
         "retune_us_p99": retune_p99_us,
@@ -1539,6 +1676,7 @@ def run_plan(
     stop_check=None,
     getppid=None,
     parent_pid: int | None = None,
+    duty_tracker: _RollingDutyTracker | None = None,
 ) -> dict:
     """Re-validate job, execute slotted or closed_loop run on Pluto, publish CSV artifact."""
     if isinstance(job, Mapping) and job.get("profile") == CLOSED_LOOP_PROFILE:
@@ -1552,6 +1690,7 @@ def run_plan(
             stop_check=stop_check,
             getppid=getppid,
             parent_pid=parent_pid,
+            duty_tracker=duty_tracker,
         )
 
     selector, limits, adapter_opts, cfg, action_timeout_s = _validate_job_common(
@@ -1582,7 +1721,9 @@ def run_plan(
         if cfg_duty is not None
         else adapter_opts.tx_duty_max_per_100
     )
-    duty = _RollingDutyTracker(effective_duty_cap)
+    duty = duty_tracker if duty_tracker is not None else _RollingDutyTracker()
+    period_s = float(slot_period_us) / 1_000_000.0
+    window_s = DUTY_WINDOW_SLOTS * period_s
 
     raw_waveforms: dict[str, np.ndarray] = {}
     tx_waveforms: dict[str, np.ndarray] = {}
@@ -1652,6 +1793,7 @@ def run_plan(
     prev_slot_start_s: float | None = None
     slot_idx = 0
     overruns = 0
+    late_skipped = 0
     tx_slots = 0
     rx_slots = 0
     lbt_deferrals = 0
@@ -1708,28 +1850,25 @@ def run_plan(
                         check_stop_and_deadline=_check_stop_and_deadline,
                     )
 
-                # Anchor slot-0 start time immediately after the start wait, then raise TX gain.
+                # Raise TX gain (if transmitting) before anchoring slot-0 start time and start_error_us.
                 _check_stop_and_deadline()
-                period_s = float(slot_period_us) / 1_000_000.0
+                if has_tx and float(tx_gain_db) > MIN_TX_GAIN_DB:
+                    radio.tx_hardwaregain_chan0 = float(tx_gain_db)
                 t_run_start = clock()
                 if start_at_unix_ms is not None:
                     start_error_us = round(
                         (float(wall_clock()) - (float(start_at_unix_ms) / 1000.0)) * 1_000_000.0, 3
                     )
-                if has_tx:
-                    radio.tx_hardwaregain_chan0 = float(tx_gain_db)
-                else:
-                    radio.tx_hardwaregain_chan0 = MIN_TX_GAIN_DB
 
-                def begin_slot() -> tuple[float, float, float]:
-                    nonlocal prev_slot_start_s
-                    scheduled_s = t_run_start + slot_idx * period_s
-                    actual_s = _sleep_until(scheduled_s)
-                    if prev_slot_start_s is not None:
-                        achieved_periods_us.append(max(0.0, (actual_s - prev_slot_start_s) * 1_000_000.0))
-                    prev_slot_start_s = actual_s
-                    start_us = max(0.0, (actual_s - t_run_start) * 1_000_000.0)
-                    return scheduled_s, actual_s, start_us
+                repeat_slots: list[tuple[str, int | None, str | None]] = []
+                for tok_kind, chan_idx, wf_name in parsed_tokens:
+                    if tok_kind == "l":
+                        repeat_slots.append(("l_rx", chan_idx, wf_name))
+                        repeat_slots.append(("l_tx", chan_idx, wf_name))
+                    else:
+                        repeat_slots.append((tok_kind, chan_idx, wf_name))
+                slots_per_repeat = len(repeat_slots)
+                total_slots = slots_per_repeat * repeat
 
                 def finish_row(
                     scheduled_s: float,
@@ -1744,9 +1883,11 @@ def run_plan(
                     per_wf: dict[str, tuple[float, int]] | None,
                     retune_us: float,
                     reason: str = "",
+                    *,
+                    end_s_override: float | None = None,
                 ) -> None:
                     nonlocal slot_idx, overruns
-                    end_s = clock()
+                    end_s = clock() if end_s_override is None else end_s_override
                     overrun = 1 if end_s > (scheduled_s + period_s) else 0
                     overruns += overrun
                     row = [
@@ -1773,16 +1914,16 @@ def run_plan(
                     csv_stream.writerow(row)
                     slot_idx += 1
 
-                def do_rx_slot(kind: str, chan_idx: int, wf_label: str) -> float:
+                def do_rx_slot(
+                    scheduled_s: float, start_us: float, kind: str, chan_idx: int, wf_label: str
+                ) -> float:
                     nonlocal rx_slots
-                    scheduled_s, _actual_s, start_us = begin_slot()
                     retune_us = tune_rx(chan_idx)
                     _check_stop_and_deadline()
                     samples = np.asarray(radio.rx(), dtype=np.complex128).ravel()
                     if samples.size == 0 or not np.isfinite(samples).all():
                         raise RuntimeError("radio returned invalid RX samples")
                     rx_slots += 1
-                    duty.record(False)
                     energy = compute_energy_dbfs(samples)
                     det_peak = None
                     det_offset = None
@@ -1796,12 +1937,12 @@ def run_plan(
                     )
                     return energy
 
-                def do_tx_slot(kind: str, chan_idx: int, wf_name: str) -> None:
+                def do_tx_slot(
+                    scheduled_s: float, actual_s: float, start_us: float, kind: str, chan_idx: int, wf_name: str
+                ) -> None:
                     nonlocal tx_slots, duty_blocked
-                    scheduled_s, _actual_s, start_us = begin_slot()
-                    if not duty.can_tx():
+                    if not duty.can_tx(actual_s + 0.9 * period_s, window_s, effective_duty_cap):
                         duty_blocked += 1
-                        duty.record(False)
                         finish_row(
                             scheduled_s, start_us, "idle", chan_idx, wf_name,
                             None, None, None, "", None, 0.0, reason="duty_blocked",
@@ -1809,41 +1950,95 @@ def run_plan(
                         return
                     retune_us = tune_tx(chan_idx)
                     _check_stop_and_deadline()
+                    tx_now = clock()
+                    if not duty.can_tx(tx_now, window_s, effective_duty_cap):
+                        duty_blocked += 1
+                        finish_row(
+                            scheduled_s, start_us, "idle", chan_idx, wf_name,
+                            None, None, None, "", None, retune_us, reason="duty_blocked",
+                        )
+                        return
+                    duty.record_tx(tx_now, window_s)
                     radio.tx(tx_waveforms[wf_name])
-                    duty.record(True)
                     tx_slots += 1
                     finish_row(
                         scheduled_s, start_us, kind, chan_idx, wf_name,
                         None, None, None, "", None, retune_us,
                     )
 
-                def do_idle_slot(kind: str, chan_idx, wf_label: str) -> None:
-                    scheduled_s, _actual_s, start_us = begin_slot()
-                    duty.record(False)
-                    finish_row(
-                        scheduled_s, start_us, kind, chan_idx, wf_label,
-                        None, None, None, "", None, 0.0,
-                    )
-
                 if gc.isenabled():
                     gc.disable()
                     gc_restore = True
 
-                for _rep in range(repeat):
-                    for tok_kind, chan_idx, wf_name in parsed_tokens:
-                        if tok_kind == "i":
-                            do_idle_slot("idle", None, "")
-                        elif tok_kind == "r":
-                            do_rx_slot("rx", chan_idx, "")
-                        elif tok_kind == "t":
-                            do_tx_slot("tx", chan_idx, wf_name)
-                        elif tok_kind == "l":
-                            energy = do_rx_slot("lbt_rx", chan_idx, wf_name)
-                            if energy < lbt_threshold_db:
-                                do_tx_slot("lbt_tx", chan_idx, wf_name)
-                            else:
-                                lbt_deferrals += 1
-                                do_idle_slot("lbt_defer", chan_idx, wf_name)
+                last_lbt_clear = False
+                while slot_idx < total_slots:
+                    scheduled_s = t_run_start + slot_idx * period_s
+                    if slot_idx == 0:
+                        actual_s = t_run_start
+                    else:
+                        actual_s = _sleep_until(scheduled_s)
+
+                    # H3-3: if more than one full period late, skip ahead to the current slot index.
+                    if actual_s > scheduled_s + period_s:
+                        current_slot = int((actual_s - t_run_start) // period_s)
+                        target_slot = min(max(slot_idx + 1, current_slot), total_slots)
+                        skip_start_us = max(0.0, (actual_s - t_run_start) * 1_000_000.0)
+                        while slot_idx < target_slot:
+                            if (slot_idx & 63) == 0:
+                                _check_stop_and_deadline()
+                            skip_sched_s = t_run_start + slot_idx * period_s
+                            late_skipped += 1
+                            last_lbt_clear = False
+                            finish_row(
+                                skip_sched_s,
+                                skip_start_us,
+                                "idle",
+                                None,
+                                "",
+                                None,
+                                None,
+                                None,
+                                "",
+                                None,
+                                0.0,
+                                reason="late_skip",
+                                end_s_override=actual_s,
+                            )
+                        prev_slot_start_s = None
+                        continue
+
+                    if prev_slot_start_s is not None:
+                        achieved_periods_us.append(max(0.0, (actual_s - prev_slot_start_s) * 1_000_000.0))
+                    prev_slot_start_s = actual_s
+                    start_us = max(0.0, (actual_s - t_run_start) * 1_000_000.0)
+
+                    role, chan_idx, wf_name = repeat_slots[slot_idx % slots_per_repeat]
+                    if role == "i":
+                        finish_row(
+                            scheduled_s, start_us, "idle", None, "",
+                            None, None, None, "", None, 0.0,
+                        )
+                    elif role == "r":
+                        assert chan_idx is not None
+                        do_rx_slot(scheduled_s, start_us, "rx", chan_idx, "")
+                    elif role == "t":
+                        assert chan_idx is not None and wf_name is not None
+                        do_tx_slot(scheduled_s, actual_s, start_us, "tx", chan_idx, wf_name)
+                    elif role == "l_rx":
+                        assert chan_idx is not None and wf_name is not None
+                        energy = do_rx_slot(scheduled_s, start_us, "lbt_rx", chan_idx, wf_name)
+                        last_lbt_clear = energy < lbt_threshold_db
+                    elif role == "l_tx":
+                        assert chan_idx is not None and wf_name is not None
+                        if last_lbt_clear:
+                            last_lbt_clear = False
+                            do_tx_slot(scheduled_s, actual_s, start_us, "lbt_tx", chan_idx, wf_name)
+                        else:
+                            lbt_deferrals += 1
+                            finish_row(
+                                scheduled_s, start_us, "lbt_defer", chan_idx, wf_name,
+                                None, None, None, "", None, 0.0,
+                            )
 
                 # Wait for the final slot's scheduled playout before muting TX and destroying DMA buffers.
                 if slot_idx > 0:
@@ -1887,6 +2082,7 @@ def run_plan(
         "rx_slots": rx_slots,
         "lbt_deferrals": lbt_deferrals,
         "duty_blocked": duty_blocked,
+        "late_skipped": late_skipped,
         "fastlock": bool(use_fastlock),
         "retune_us_p50": retune_p50_us,
         "retune_us_p99": retune_p99_us,
@@ -1934,6 +2130,7 @@ def _process_job_file(
     sleep=time.sleep,
     getppid=None,
     parent_pid: int | None = None,
+    duty_tracker: _RollingDutyTracker | None = None,
 ) -> bool:
     """Validate and execute one queued job file; return True if stop was requested."""
     job_stem = f"run-{run_num}"
@@ -1968,6 +2165,7 @@ def _process_job_file(
             stop_check=stop_check,
             getppid=getppid,
             parent_pid=parent_pid,
+            duty_tracker=duty_tracker,
         )
         # Unlink job file before publishing result so callers see an empty jobs/ dir immediately.
         try:
@@ -2066,6 +2264,7 @@ def run_worker_loop(
                 },
             )
             seen_jobs: set[str] = set()
+            duty_tracker = _RollingDutyTracker()
             while not stop_path.exists():
                 if _parent_dead():
                     raise _WorkerTerminated("parent process exited")
@@ -2091,6 +2290,7 @@ def run_worker_loop(
                     sleep=sleep,
                     getppid=getppid_fn,
                     parent_pid=expected_ppid,
+                    duty_tracker=duty_tracker,
                 ):
                     break
         finally:
