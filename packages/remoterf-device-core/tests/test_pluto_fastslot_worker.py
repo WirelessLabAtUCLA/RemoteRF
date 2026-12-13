@@ -1798,3 +1798,19 @@ def test_new1_slotted_start_at_anchors_after_gain_raise_and_skips_redundant_rx_m
     assert not any(ev[0] == "tx_gain" for ev in post_wait_before_rx), (
         f"unexpected redundant tx_gain write after start_at wait: {post_wait_before_rx}"
     )
+
+
+def test_setup_parks_tx_lo_before_rate_change_and_skips_unchanged_rate(tmp_path):
+    """A sample-rate write re-runs AD9361 calibrations that radiate at the current TX LO:
+    the TX LO goes to a validated channel first, and an already-correct rate is not rewritten."""
+    radio = FakePluto(fastlock=True)
+    radio._sample_rate = 30_720_000  # cold-boot default
+    job = _make_job(channels=[915_000_000, 915_200_000], schedule="r0 r1", repeat=1)
+    clock = FakeClock(step_s=0.00005)
+    assert run_plan(job, radio=radio, artifacts_dir=tmp_path / "a1", clock=clock, sleep=clock.sleep)["ok"] is True
+    rate_idx = radio.events.index(("sample_rate", 2_000_000))
+    assert ("tx_lo", 915_000_000) in radio.events[:rate_idx]
+
+    radio.events.clear()
+    assert run_plan(job, radio=radio, artifacts_dir=tmp_path / "a2", clock=clock, sleep=clock.sleep)["ok"] is True
+    assert not [ev for ev in radio.events if ev[0] == "sample_rate"]

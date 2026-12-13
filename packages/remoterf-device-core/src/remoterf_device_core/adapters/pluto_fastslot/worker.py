@@ -28,7 +28,6 @@ import struct
 import sys
 import threading
 import time
-import weakref
 
 import numpy as np
 
@@ -73,7 +72,6 @@ _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _PATH_RE = re.compile(r"(?:(?<=^)|(?<=[\s'\"(=:]))/(?:[\w.\-]+/)*[\w.\-]+")
 _MAX_ERROR_CHARS = 200
 _MAX_JOB_BYTES = 256 * 1024
-_CONFIGURED_SAMPLE_RATES: weakref.WeakKeyDictionary[object, int] = weakref.WeakKeyDictionary()
 
 
 def _phy():
@@ -520,24 +518,11 @@ def _initial_quiet(radio) -> None:
         radio.tx_enabled_channels = [0]
 
 
-def _configure_sample_rate(radio, sample_rate: int) -> None:
-    sr_int = int(sample_rate)
-    cached = None
+def _already_set(radio, attr: str, value: int) -> bool:
     try:
-        cached = _CONFIGURED_SAMPLE_RATES.get(radio)
-    except TypeError:
-        cached = None
-    if cached == sr_int:
-        try:
-            if int(round(float(radio.sample_rate))) == sr_int:
-                return
-        except Exception:
-            pass
-    radio.sample_rate = sr_int
-    try:
-        _CONFIGURED_SAMPLE_RATES[radio] = sr_int
-    except TypeError:
-        pass
+        return int(round(float(getattr(radio, attr)))) == int(value)
+    except Exception:
+        return False
 
 
 def _setup_radio_and_fastlock(
@@ -555,14 +540,21 @@ def _setup_radio_and_fastlock(
     _initial_quiet(radio)
     check_stop()
 
-    _configure_sample_rate(radio, int(sample_rate))
-    check_stop()
-
+    # A sample-rate or RF-bandwidth write (even an unchanged one) re-runs AD9361
+    # calibrations that radiate near full power at the current TX LO whatever the TX
+    # attenuation (measured OTA). Each run reconnects, so compare against the hardware,
+    # write only what differs, and park the TX LO on a validated channel first.
     rf_bw = min(int(sample_rate), MAX_RF_BANDWIDTH_HZ)
-    if _has_attr(radio, "rx_rf_bandwidth"):
-        radio.rx_rf_bandwidth = rf_bw
-    if _has_attr(radio, "tx_rf_bandwidth"):
-        radio.tx_rf_bandwidth = rf_bw
+    set_rate = not _already_set(radio, "sample_rate", sample_rate)
+    bw_attrs = [a for a in ("rx_rf_bandwidth", "tx_rf_bandwidth") if _has_attr(radio, a) and not _already_set(radio, a, rf_bw)]
+    if set_rate or bw_attrs:
+        _refresh_lo_cache(radio)
+        radio.tx_lo = int(channels[0])
+        check_stop()
+        if set_rate:
+            radio.sample_rate = int(sample_rate)
+        for attr in bw_attrs:
+            setattr(radio, attr, rf_bw)
     check_stop()
 
     radio.gain_control_mode_chan0 = "manual"
