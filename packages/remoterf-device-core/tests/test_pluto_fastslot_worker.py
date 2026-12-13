@@ -947,19 +947,26 @@ def test_overrunning_run_enforces_wall_clock_deadline_and_quiets_radio(tmp_path)
     job = _make_job(
         channels=[915_000_000],
         schedule="t0:p0",
-        slot_period_us=1000,
-        repeat=100,
+        slot_period_us=150_000,
+        repeat=20,
         adapter_options={"tx_duty_max_per_100": 100},
     )
-    job["action_timeout_s"] = 6.0  # worker deadline = 2.5 s (< 4.0 s adapter wait)
+    job["action_timeout_s"] = 8.0  # budget = 3.0 s, worker deadline = 4.5 s
     clock = FakeClock(step_s=0.0001)
-    # Each TX takes 0.1 s -> 100 slots would take 10 s, far past the 2.5 s wall-clock deadline.
-    radio = FakePluto(fastlock=True, on_tx=lambda _idx: clock.sleep(0.1))
+
+    class SlowSetupPluto(FakePluto):
+        @FakePluto.rx_hardwaregain_chan0.setter
+        def rx_hardwaregain_chan0(self, value):
+            clock.sleep(2.5)
+            FakePluto.rx_hardwaregain_chan0.fset(self, value)
+
+    # Setup consumes 2.5 s and each TX overruns to 0.2 s, hitting the 4.5 s wall-clock deadline mid-run.
+    radio = SlowSetupPluto(fastlock=True, on_tx=lambda _idx: clock.sleep(0.2))
     artifacts_dir = tmp_path / "artifacts"
 
     with pytest.raises(RuntimeError, match="time budget"):
         run_plan(job, radio=radio, artifacts_dir=artifacts_dir, clock=clock, sleep=clock.sleep)
-    assert 1 <= len(radio.tx_calls) < 35
+    assert 1 <= len(radio.tx_calls) < 20
     assert radio.tx_hardwaregain_chan0 == MIN_TX_GAIN_DB
     assert not list(artifacts_dir.iterdir())
 
@@ -1412,3 +1419,227 @@ def test_start_alignment_two_stage_sleep_and_sub_500us_accuracy(tmp_path):
         )
     assert radio3.tx_calls == []
     assert all(val == MIN_TX_GAIN_DB for name, val in radio3.events if name == "tx_gain")
+
+
+def test_h3_1_persistent_time_based_duty_cap_across_back_to_back_runs(tmp_path):
+    """H3-1 regression: back-to-back slotted runs on one worker cannot exceed cap; gaps age out bursts."""
+    opts = {"tx_duty_max_per_100": 5}
+    startup_spec = _make_job(
+        channels=[915_000_000],
+        schedule="t0:p0",
+        repeat=5,
+        slot_period_us=1000,
+        adapter_options=opts,
+    )
+    write_json_atomic(tmp_path / "worker.json", startup_spec)
+    radio = FakePluto(fastlock=True)
+    clock = FakeClock(step_s=0.00001)
+
+    # Queue run 1 and run 2 immediately back-to-back (both pass static check: 5 <= 5).
+    for idx in (1, 2):
+        stem = f"run-{idx:04d}"
+        job = _make_job(
+            channels=[915_000_000],
+            schedule="t0:p0",
+            repeat=5,
+            slot_period_us=1000,
+            job_id=stem,
+            artifact_name=f"{stem}.csv",
+            adapter_options=opts,
+        )
+        write_json_atomic(tmp_path / "jobs" / f"{stem}.json", job)
+
+    phase = [0]
+
+    def controlled_sleep(dt: float) -> None:
+        clock.sleep(dt)
+        # Once run-0001 and run-0002 both finish, advance clock past 100 * 1 ms (100 ms) idle gap
+        # and enqueue run-0003; once run-0003 finishes, stop the worker cleanly.
+        if phase[0] == 0 and (tmp_path / "results" / "run-0002.json").exists():
+            phase[0] = 1
+            clock.sleep(0.110)  # 110 ms idle gap > 100 ms duty window
+            job3 = _make_job(
+                channels=[915_000_000],
+                schedule="t0:p0",
+                repeat=5,
+                slot_period_us=1000,
+                job_id="run-0003",
+                artifact_name="run-0003.csv",
+                adapter_options=opts,
+            )
+            write_json_atomic(tmp_path / "jobs" / "run-0003.json", job3)
+        elif phase[0] == 1 and (tmp_path / "results" / "run-0003.json").exists():
+            phase[0] = 2
+            (tmp_path / "stop").write_text("stop\n", encoding="utf-8")
+
+    rc = run_worker_loop(
+        tmp_path,
+        radio=radio,
+        poll_interval_s=0.002,
+        clock=clock,
+        sleep=controlled_sleep,
+    )
+    assert rc == 0
+
+    res1 = json.loads((tmp_path / "results" / "run-0001.json").read_text(encoding="utf-8"))
+    res2 = json.loads((tmp_path / "results" / "run-0002.json").read_text(encoding="utf-8"))
+    res3 = json.loads((tmp_path / "results" / "run-0003.json").read_text(encoding="utf-8"))
+
+    # Run 1 uses all 5 bursts in the 100 ms window.
+    assert res1["ok"] is True and res1["tx_slots"] == 5 and res1["duty_blocked"] == 0
+    # Run 2 starts immediately (< 100 ms after run 1's bursts): ALL 5 TX slots must be blocked!
+    assert res2["ok"] is True and res2["tx_slots"] == 0 and res2["duty_blocked"] == 5
+    # After 110 ms idle gap (> 100 * 1 ms window), Run 3's bursts are allowed again.
+    assert res3["ok"] is True and res3["tx_slots"] == 5 and res3["duty_blocked"] == 0
+    assert len(radio.tx_calls) == 10
+
+    with (tmp_path / "artifacts" / "run-0002.csv").open(encoding="utf-8") as fh:
+        rows2 = list(csv.DictReader(fh))
+    assert len(rows2) == 5
+    assert all(r["kind"] == "idle" and r["reason"] == "duty_blocked" for r in rows2)
+
+
+def test_h3_3_slotted_stalled_loop_skips_late_slots_without_tx_bunching(tmp_path):
+    """H3-3 regression: stalled slotted loop skips >1-period-late slots with late_skip instead of bunching TX."""
+    clock = FakeClock(step_s=0.00001)
+    tx_times: list[float] = []
+
+    def stall_first_tx(idx: int) -> None:
+        tx_times.append(clock.now)
+        if idx == 0:
+            # Stall 45 ms inside slot 0 of a 10 ms slot period -> slots 1, 2, 3 are >1 period late.
+            clock.sleep(0.045)
+
+    radio = FakePluto(fastlock=True, on_tx=stall_first_tx)
+    job = _make_job(
+        channels=[915_000_000],
+        schedule="t0:p0",
+        repeat=10,
+        slot_period_us=10_000,
+        adapter_options={"tx_duty_max_per_100": 100},
+    )
+    summary = run_plan(job, radio=radio, artifacts_dir=tmp_path / "artifacts", clock=clock, sleep=clock.sleep)
+    assert summary["ok"] is True
+    assert summary["slots"] == 10
+    assert summary["late_skipped"] == 3
+    assert summary["tx_slots"] == 7
+    assert len(radio.tx_calls) == 7
+
+    with (tmp_path / "artifacts" / "run-0001.csv").open(encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    assert len(rows) == 10
+    assert [int(r["slot"]) for r in rows] == list(range(10))
+    assert [r["kind"] for r in rows] == ["tx", "idle", "idle", "idle", "tx", "tx", "tx", "tx", "tx", "tx"]
+    assert [r["reason"] for r in rows] == [
+        "", "late_skip", "late_skip", "late_skip", "", "", "", "", "", ""
+    ]
+    # After skipping to slot 4 (at t=45 ms), subsequent TXs are spaced on schedule (never bunched back-to-back).
+    assert (tx_times[1] - tx_times[0]) >= 0.044
+    for prev_t, next_t in zip(tx_times[2:], tx_times[3:]):
+        assert (next_t - prev_t) >= 0.009
+
+    # LBT safety: if lbt_rx (slot 2) is skipped as late_skip and we land on lbt_tx (slot 3),
+    # slot 3 MUST defer instead of transmitting without listening.
+    clock_lbt = FakeClock(step_s=0.00001)
+    quiet = np.zeros(512, dtype=np.complex128)
+    radio_lbt = FakePluto(
+        fastlock=True,
+        rx_queue=[quiet, quiet, quiet],
+        on_tx=lambda idx: clock_lbt.sleep(0.025) if idx == 0 else None,
+    )
+    job_lbt = _make_job(
+        channels=[915_000_000],
+        schedule="l0:p0",
+        repeat=3,  # 6 slots: 0=lbt_rx, 1=lbt_tx (stalls 25ms -> skips slot 2), 3=lbt_tx (must defer), 4=lbt_rx, 5=lbt_tx
+        slot_period_us=10_000,
+        adapter_options={"tx_duty_max_per_100": 100},
+    )
+    summary_lbt = run_plan(
+        job_lbt, radio=radio_lbt, artifacts_dir=tmp_path / "artifacts_lbt", clock=clock_lbt, sleep=clock_lbt.sleep
+    )
+    assert summary_lbt["slots"] == 6
+    assert summary_lbt["late_skipped"] == 1
+    assert summary_lbt["lbt_deferrals"] == 1
+    assert summary_lbt["tx_slots"] == 2
+    with (tmp_path / "artifacts_lbt" / "run-0001.csv").open(encoding="utf-8") as fh:
+        lbt_rows = list(csv.DictReader(fh))
+    assert [r["kind"] for r in lbt_rows] == ["lbt_rx", "lbt_tx", "idle", "lbt_defer", "lbt_rx", "lbt_tx"]
+    assert lbt_rows[2]["reason"] == "late_skip"
+
+
+def test_new1_slotted_start_at_anchors_after_gain_raise_and_skips_redundant_rx_mute(tmp_path):
+    """NEW-1 regression (slotted): start_error_us & t_run_start follow gain write; RX-only skips redundant mute."""
+    # 1. Slow iiod TX gain write (1.5 ms): start_error_us must include the gain-write latency,
+    # and slot 0 must NOT falsely overrun a tight 2 ms slot period.
+    base_wall = 1_750_000_000.0
+    clock = FakeClock(step_s=0.00001)
+    start_clock = clock.now
+    wall = lambda: base_wall + (clock.now - start_clock)
+    target_ms = int((base_wall + 0.030) * 1000)
+
+    class SlowGainPluto(FakePluto):
+        @FakePluto.tx_hardwaregain_chan0.setter
+        def tx_hardwaregain_chan0(self, value):
+            if float(value) > MIN_TX_GAIN_DB:
+                clock.sleep(0.0015)  # simulate 1.5 ms iiod RPC
+            FakePluto.tx_hardwaregain_chan0.fset(self, value)
+
+    job_tx = _make_job(
+        channels=[915_000_000],
+        schedule="t0:p0 i",
+        repeat=1,
+        slot_period_us=2000,
+        start_at_unix_ms=target_ms,
+        wall_clock=wall,
+    )
+    radio_tx = SlowGainPluto(fastlock=True)
+    res_tx = run_plan(
+        job_tx,
+        radio=radio_tx,
+        artifacts_dir=tmp_path / "new1_tx",
+        clock=clock,
+        wall_clock=wall,
+        sleep=clock.sleep,
+    )
+    assert res_tx["ok"] is True
+    assert res_tx["start_error_us"] is not None
+    assert res_tx["start_error_us"] >= 1400.0, f"expected >= 1400 us after 1.5 ms gain RPC, got {res_tx['start_error_us']}"
+    assert res_tx["overruns"] == 0
+
+    # 2. RX-only run with start_at_unix_ms performs NO redundant MIN_TX_GAIN_DB write after the wait.
+    clock_rx = FakeClock(step_s=0.00001)
+    start_clock_rx = clock_rx.now
+    wall_rx = lambda: base_wall + (clock_rx.now - start_clock_rx)
+    target_ms_rx = int((base_wall + 0.025) * 1000)
+
+    radio_rx = FakePluto(fastlock=True)
+    events_at_target: list[int] = []
+
+    def spy_sleep(dt: float) -> None:
+        clock_rx.sleep(dt)
+        if wall_rx() >= target_ms_rx / 1000.0 and not events_at_target:
+            events_at_target.append(len(radio_rx.events))
+
+    job_rx = _make_job(
+        channels=[915_000_000],
+        schedule="r0 i",
+        repeat=1,
+        slot_period_us=2000,
+        start_at_unix_ms=target_ms_rx,
+        wall_clock=wall_rx,
+    )
+    res_rx = run_plan(
+        job_rx,
+        radio=radio_rx,
+        artifacts_dir=tmp_path / "new1_rx",
+        clock=clock_rx,
+        wall_clock=wall_rx,
+        sleep=spy_sleep,
+    )
+    assert res_rx["ok"] is True
+    assert events_at_target
+    first_rx_idx = next(i for i, ev in enumerate(radio_rx.events) if ev[0] == "rx")
+    post_wait_before_rx = radio_rx.events[events_at_target[0] : first_rx_idx]
+    assert not any(ev[0] == "tx_gain" for ev in post_wait_before_rx), (
+        f"unexpected redundant tx_gain write after start_at wait: {post_wait_before_rx}"
+    )

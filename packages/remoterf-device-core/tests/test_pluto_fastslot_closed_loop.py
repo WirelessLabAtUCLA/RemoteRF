@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import csv
 from dataclasses import dataclass
+import json
 import math
 from pathlib import Path
 import socket
@@ -218,8 +219,13 @@ class RealUdpController:
         self.ends: list[control.End] = []
         self.worker_addr: tuple[str, int] | None = None
         self.run_nonce: bytes | None = None
+        self._ctr = 0
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._loop, daemon=True)
+
+    def next_ctr(self) -> int:
+        self._ctr += 1
+        return self._ctr
 
     def start(self) -> None:
         self._thread.start()
@@ -282,15 +288,15 @@ def test_closed_loop_real_udp_decisions_rx_power_invalid_missed_and_bad_datagram
         assert hello.channels == 2
         assert hello.power_levels == 2
         assert hello.max_payload == 255
-        # Send slot 0 twice so the later valid DECISION overwrites the earlier one.
-        ctrl.send(control.encode_decision(key, nonce, control.Decision(for_slot=0, act=control.ACT_IDLE)))
+        # Send slot 0 twice so the later valid DECISION (higher counter) overwrites the earlier one.
+        ctrl.send(control.encode_decision(key, nonce, control.Decision(for_slot=0, act=control.ACT_IDLE, counter=ctrl.next_ctr())))
         ctrl.send(
             control.encode_decision(
                 key,
                 nonce,
                 control.Decision(
                     for_slot=0, act=control.ACT_TX, ch=0, mcs=FakePhy.MCS_BPSK, pwr_idx=0,
-                    link_id=1, kind=2, seq=10, payload=b"slot0-pwr0",
+                    link_id=1, kind=2, seq=10, payload=b"slot0-pwr0", counter=ctrl.next_ctr(),
                 ),
             )
         )
@@ -301,31 +307,31 @@ def test_closed_loop_real_udp_decisions_rx_power_invalid_missed_and_bad_datagram
                 nonce,
                 control.Decision(
                     for_slot=1, act=control.ACT_TX, ch=1, mcs=FakePhy.MCS_16QAM, pwr_idx=1,
-                    link_id=1, kind=2, seq=11, payload=b"slot1-pwr1",
+                    link_id=1, kind=2, seq=11, payload=b"slot1-pwr1", counter=ctrl.next_ctr(),
                 ),
             )
         )
         # Slot 2: LISTEN on channel 0 -> demodulates rx_frame.
-        ctrl.send(control.encode_decision(key, nonce, control.Decision(for_slot=2, act=control.ACT_LISTEN, ch=0)))
+        ctrl.send(control.encode_decision(key, nonce, control.Decision(for_slot=2, act=control.ACT_LISTEN, ch=0, counter=ctrl.next_ctr())))
         # Slot 3: intentionally omitted -> missed_decision -> default_action ("listen").
         # Slot 4: invalid channel (ch=5 >= 2) -> idle / invalid_decision.
-        ctrl.send(control.encode_decision(key, nonce, control.Decision(for_slot=4, act=control.ACT_TX, ch=5)))
+        ctrl.send(control.encode_decision(key, nonce, control.Decision(for_slot=4, act=control.ACT_TX, ch=5, counter=ctrl.next_ctr())))
         # Slot 5: invalid MCS (mcs=9) -> idle / invalid_decision.
-        ctrl.send(control.encode_decision(key, nonce, control.Decision(for_slot=5, act=control.ACT_TX, ch=0, mcs=9)))
+        ctrl.send(control.encode_decision(key, nonce, control.Decision(for_slot=5, act=control.ACT_TX, ch=0, mcs=9, counter=ctrl.next_ctr())))
         # Slot 6: invalid pwr_idx (pwr_idx=3 >= 2) -> idle / invalid_decision.
-        ctrl.send(control.encode_decision(key, nonce, control.Decision(for_slot=6, act=control.ACT_TX, ch=0, pwr_idx=3)))
+        ctrl.send(control.encode_decision(key, nonce, control.Decision(for_slot=6, act=control.ACT_TX, ch=0, pwr_idx=3, counter=ctrl.next_ctr())))
         # Slot 7: explicit IDLE -> idle / ok.
-        ctrl.send(control.encode_decision(key, nonce, control.Decision(for_slot=7, act=control.ACT_IDLE)))
+        ctrl.send(control.encode_decision(key, nonce, control.Decision(for_slot=7, act=control.ACT_IDLE, counter=ctrl.next_ctr())))
         # Decision too far ahead (>1024 slots) -> dropped without error.
-        ctrl.send(control.encode_decision(key, nonce, control.Decision(for_slot=2000, act=control.ACT_TX, ch=0)))
+        ctrl.send(control.encode_decision(key, nonce, control.Decision(for_slot=2000, act=control.ACT_TX, ch=0, counter=ctrl.next_ctr())))
         # Inject untrusted/bad datagrams: bad HMAC, wrong nonce, oversized (>600 B), rogue source port.
-        ctrl.send(b"RRFS" + b"\x01\x04" + nonce + b"\x00" * 16)
-        ctrl.send(control.encode_keepalive(key, b"\x99" * 8))
+        ctrl.send(b"RRFS" + b"\x01\x04" + nonce + b"\x00" * 24)
+        ctrl.send(control.encode_keepalive(key, b"\x99" * 8, 999))
         ctrl.send(b"X" * 601)
-        rogue_sock.sendto(control.encode_keepalive(key, nonce), ctrl.worker_addr)
+        rogue_sock.sendto(control.encode_keepalive(key, nonce, 999), ctrl.worker_addr)
 
     def on_obs(ctrl: RealUdpController, nonce: bytes, obs: control.Obs):
-        ctrl.send(control.encode_keepalive(key, nonce))
+        ctrl.send(control.encode_keepalive(key, nonce, ctrl.next_ctr()))
 
     ctrl = RealUdpController(key, on_hello=on_hello, on_obs=on_obs)
     ctrl.start()
@@ -413,14 +419,20 @@ def test_closed_loop_duty_blocking_and_default_idle_and_oversized_frame(tmp_path
             ctrl.send(
                 control.encode_decision(
                     key, nonce,
-                    control.Decision(for_slot=s, act=control.ACT_TX, ch=0, mcs=FakePhy.MCS_16QAM, payload=b"ok"),
+                    control.Decision(
+                        for_slot=s, act=control.ACT_TX, ch=0, mcs=FakePhy.MCS_16QAM,
+                        payload=b"ok", counter=ctrl.next_ctr(),
+                    ),
                 )
             )
         # Slot 4: BPSK 255-byte payload needs >2048 samples > slot_samples=512 -> invalid_decision!
         ctrl.send(
             control.encode_decision(
                 key, nonce,
-                control.Decision(for_slot=4, act=control.ACT_TX, ch=0, mcs=FakePhy.MCS_BPSK, payload=b"x" * 255),
+                control.Decision(
+                    for_slot=4, act=control.ACT_TX, ch=0, mcs=FakePhy.MCS_BPSK,
+                    payload=b"x" * 255, counter=ctrl.next_ctr(),
+                ),
             )
         )
         # Slot 5: omitted -> missed_decision with default_action="idle".
@@ -525,7 +537,10 @@ def test_closed_loop_controller_stops_mid_run_mutes_within_heartbeat_plus_slot(t
                 ctrl.send(
                     control.encode_decision(
                         key, nonce,
-                        control.Decision(for_slot=s, act=control.ACT_TX, ch=0, mcs=FakePhy.MCS_QPSK, payload=b"go"),
+                        control.Decision(
+                            for_slot=s, act=control.ACT_TX, ch=0, mcs=FakePhy.MCS_QPSK,
+                            payload=b"go", counter=ctrl.next_ctr(),
+                        ),
                     )
                 )
             last_ctrl_send_s.append(time.monotonic())
@@ -585,7 +600,7 @@ def test_closed_loop_start_at_unix_ms_and_stop_while_waiting(tmp_path, monkeypat
 
     def on_hello(ctrl: RealUdpController, nonce: bytes, hello: control.Hello):
         seen_first_slot_us.append(hello.first_slot_unix_us)
-        ctrl.send(control.encode_keepalive(key, nonce))
+        ctrl.send(control.encode_keepalive(key, nonce, ctrl.next_ctr()))
 
     # 1. Future start_at_unix_ms: HELLO advertises target, radio stays muted until target, start_error_us reported.
     target_ms = int((time.time() + 0.15) * 1000)
@@ -664,8 +679,8 @@ def test_closed_loop_runtime_end_to_end_ownership_and_peer_refusals(tmp_path, mo
     registry = Registry([manifest], enabled={"7": [manifest.integration_id]})
 
     def on_hello(ctrl: RealUdpController, nonce: bytes, _hello: control.Hello):
-        ctrl.send(control.encode_decision(key, nonce, control.Decision(for_slot=0, act=control.ACT_IDLE)))
-        ctrl.send(control.encode_decision(key, nonce, control.Decision(for_slot=1, act=control.ACT_IDLE)))
+        ctrl.send(control.encode_decision(key, nonce, control.Decision(for_slot=0, act=control.ACT_IDLE, counter=ctrl.next_ctr())))
+        ctrl.send(control.encode_decision(key, nonce, control.Decision(for_slot=1, act=control.ACT_IDLE, counter=ctrl.next_ctr())))
 
     ctrl = RealUdpController(key, on_hello=on_hello)
     ctrl.start()
@@ -798,8 +813,8 @@ def test_closed_loop_rx_only_radio_and_all_exit_paths_quiet_gain_first(tmp_path,
     def on_hello_rx_only(ctrl: RealUdpController, nonce: bytes, _hello: control.Hello):
         if not sent[0]:
             sent[0] = True
-            ctrl.send(control.encode_decision(key, nonce, control.Decision(for_slot=0, act=control.ACT_TX, ch=0)))
-            ctrl.send(control.encode_decision(key, nonce, control.Decision(for_slot=1, act=control.ACT_LISTEN, ch=0)))
+            ctrl.send(control.encode_decision(key, nonce, control.Decision(for_slot=0, act=control.ACT_TX, ch=0, counter=ctrl.next_ctr())))
+            ctrl.send(control.encode_decision(key, nonce, control.Decision(for_slot=1, act=control.ACT_LISTEN, ch=0, counter=ctrl.next_ctr())))
 
     ctrl_ro = RealUdpController(key, on_hello=on_hello_rx_only)
     ctrl_ro.start()
@@ -825,7 +840,7 @@ def test_closed_loop_rx_only_radio_and_all_exit_paths_quiet_gain_first(tmp_path,
     for mode in ("stop_check", "parent_dead", "tx_error"):
         def on_hello_tx(ctrl: RealUdpController, nonce: bytes, _hello: control.Hello):
             for s in range(20):
-                ctrl.send(control.encode_decision(key, nonce, control.Decision(for_slot=s, act=control.ACT_TX, ch=0, payload=b"a")))
+                ctrl.send(control.encode_decision(key, nonce, control.Decision(for_slot=s, act=control.ACT_TX, ch=0, payload=b"a", counter=ctrl.next_ctr())))
 
         ctrl_e = RealUdpController(key, on_hello=on_hello_tx)
         ctrl_e.start()
@@ -993,6 +1008,7 @@ def test_closed_loop_real_phy_end_to_end_all_mcs_with_channel_impairments(tmp_pa
                         kind=kind,
                         seq=seq,
                         payload=payload,
+                        counter=ctrl.next_ctr(),
                     ),
                 )
             )
@@ -1000,12 +1016,12 @@ def test_closed_loop_real_phy_end_to_end_all_mcs_with_channel_impairments(tmp_pa
                 control.encode_decision(
                     key,
                     nonce,
-                    control.Decision(for_slot=rx_slot, act=control.ACT_LISTEN, ch=ch),
+                    control.Decision(for_slot=rx_slot, act=control.ACT_LISTEN, ch=ch, counter=ctrl.next_ctr()),
                 )
             )
 
     def on_obs(ctrl: RealUdpController, nonce: bytes, _obs: control.Obs):
-        ctrl.send(control.encode_keepalive(key, nonce))
+        ctrl.send(control.encode_keepalive(key, nonce, ctrl.next_ctr()))
 
     ctrl = RealUdpController(key, on_hello=on_hello, on_obs=on_obs)
     ctrl.start()
@@ -1107,6 +1123,7 @@ def test_closed_loop_real_phy_oversized_frame_refused_as_invalid_decision(tmp_pa
                         kind=1,
                         seq=s,
                         payload=b"Z" * plen,
+                        counter=ctrl.next_ctr(),
                     ),
                 )
             )
@@ -1125,14 +1142,15 @@ def test_closed_loop_real_phy_oversized_frame_refused_as_invalid_decision(tmp_pa
                     kind=4,
                     seq=99,
                     payload=exact_fit_payload,
+                    counter=ctrl.next_ctr(),
                 ),
             )
         )
         # Slot 4: LISTEN -> demodulates the exact-fit 16-QAM frame.
-        ctrl.send(control.encode_decision(key, nonce, control.Decision(for_slot=4, act=control.ACT_LISTEN, ch=0)))
+        ctrl.send(control.encode_decision(key, nonce, control.Decision(for_slot=4, act=control.ACT_LISTEN, ch=0, counter=ctrl.next_ctr())))
 
     def on_obs(ctrl: RealUdpController, nonce: bytes, _obs: control.Obs):
-        ctrl.send(control.encode_keepalive(key, nonce))
+        ctrl.send(control.encode_keepalive(key, nonce, ctrl.next_ctr()))
 
     ctrl = RealUdpController(key, on_hello=on_hello, on_obs=on_obs)
     ctrl.start()
@@ -1192,20 +1210,20 @@ def test_closed_loop_late_decisions_summary_end_and_1024_window(tmp_path):
             hello_done[0] = True
             # Send decision only for slots 2..4; intentionally omit slots 0 and 1.
             for s in (2, 3, 4):
-                ctrl.send(control.encode_decision(key, nonce, control.Decision(for_slot=s, act=control.ACT_IDLE)))
+                ctrl.send(control.encode_decision(key, nonce, control.Decision(for_slot=s, act=control.ACT_IDLE, counter=ctrl.next_ctr())))
 
     def on_obs(ctrl: RealUdpController, nonce: bytes, obs: control.Obs):
         if obs.slot == 0 and late_sent[0] == 0:
             late_sent[0] += 1
             # Slot 0 already started -> late decision #1 (also refreshes heartbeat).
-            ctrl.send(control.encode_decision(key, nonce, control.Decision(for_slot=0, act=control.ACT_IDLE)))
+            ctrl.send(control.encode_decision(key, nonce, control.Decision(for_slot=0, act=control.ACT_IDLE, counter=ctrl.next_ctr())))
         elif obs.slot == 1 and late_sent[0] == 1:
             late_sent[0] += 1
             # Slots 0 and 1 both already started -> late decisions #2 and #3.
-            ctrl.send(control.encode_decision(key, nonce, control.Decision(for_slot=0, act=control.ACT_IDLE)))
-            ctrl.send(control.encode_decision(key, nonce, control.Decision(for_slot=1, act=control.ACT_IDLE)))
+            ctrl.send(control.encode_decision(key, nonce, control.Decision(for_slot=0, act=control.ACT_IDLE, counter=ctrl.next_ctr())))
+            ctrl.send(control.encode_decision(key, nonce, control.Decision(for_slot=1, act=control.ACT_IDLE, counter=ctrl.next_ctr())))
         else:
-            ctrl.send(control.encode_keepalive(key, nonce))
+            ctrl.send(control.encode_keepalive(key, nonce, ctrl.next_ctr()))
 
     ctrl = RealUdpController(key, on_hello=on_hello, on_obs=on_obs)
     ctrl.start()
@@ -1251,13 +1269,13 @@ def test_closed_loop_late_decisions_summary_end_and_1024_window(tmp_path):
     def on_hello_win(ctrl2: RealUdpController, nonce: bytes, _hello: control.Hello):
         if not hello_replied[0]:
             hello_replied[0] = True
-            ctrl2.send(control.encode_keepalive(key, nonce))
+            ctrl2.send(control.encode_keepalive(key, nonce, ctrl2.next_ctr()))
 
     def on_obs_win(ctrl2: RealUdpController, nonce: bytes, obs: control.Obs):
         if obs.slot == 1024 and not boundary_sent.is_set():
-            ctrl2.send(control.encode_decision(key, nonce, control.Decision(for_slot=1024, act=control.ACT_IDLE)))
-            ctrl2.send(control.encode_decision(key, nonce, control.Decision(for_slot=1, act=control.ACT_IDLE)))
-            ctrl2.send(control.encode_decision(key, nonce, control.Decision(for_slot=0, act=control.ACT_IDLE)))
+            ctrl2.send(control.encode_decision(key, nonce, control.Decision(for_slot=1024, act=control.ACT_IDLE, counter=ctrl2.next_ctr())))
+            ctrl2.send(control.encode_decision(key, nonce, control.Decision(for_slot=1, act=control.ACT_IDLE, counter=ctrl2.next_ctr())))
+            ctrl2.send(control.encode_decision(key, nonce, control.Decision(for_slot=0, act=control.ACT_IDLE, counter=ctrl2.next_ctr())))
             boundary_sent.set()
 
     ctrl2 = RealUdpController(key, on_hello=on_hello_win, on_obs=on_obs_win)
@@ -1336,10 +1354,10 @@ def test_closed_loop_rx_samples_and_tx_offset_us_wait_stop_and_heartbeat(tmp_pat
             ctrl.send(
                 control.encode_decision(
                     key, nonce,
-                    control.Decision(for_slot=0, act=control.ACT_TX, ch=0, mcs=phy.MCS_16QAM, payload=b"off"),
+                    control.Decision(for_slot=0, act=control.ACT_TX, ch=0, mcs=phy.MCS_16QAM, payload=b"off", counter=ctrl.next_ctr()),
                 )
             )
-            ctrl.send(control.encode_decision(key, nonce, control.Decision(for_slot=1, act=control.ACT_LISTEN, ch=0)))
+            ctrl.send(control.encode_decision(key, nonce, control.Decision(for_slot=1, act=control.ACT_LISTEN, ch=0, counter=ctrl.next_ctr())))
 
     ctrl1 = RealUdpController(key, on_hello=on_hello_1)
     ctrl1.start()
@@ -1393,7 +1411,7 @@ def test_closed_loop_rx_samples_and_tx_offset_us_wait_stop_and_heartbeat(tmp_pat
             ctrl.send(
                 control.encode_decision(
                     key, nonce,
-                    control.Decision(for_slot=0, act=control.ACT_TX, ch=0, mcs=phy.MCS_16QAM, payload=b"stop"),
+                    control.Decision(for_slot=0, act=control.ACT_TX, ch=0, mcs=phy.MCS_16QAM, payload=b"stop", counter=ctrl.next_ctr()),
                 )
             )
 
@@ -1461,7 +1479,7 @@ def test_closed_loop_rx_samples_and_tx_offset_us_wait_stop_and_heartbeat(tmp_pat
             ctrl.send(
                 control.encode_decision(
                     key, nonce,
-                    control.Decision(for_slot=0, act=control.ACT_TX, ch=0, mcs=phy.MCS_16QAM, payload=b"hb"),
+                    control.Decision(for_slot=0, act=control.ACT_TX, ch=0, mcs=phy.MCS_16QAM, payload=b"hb", counter=ctrl.next_ctr()),
                 )
             )
             last_ctrl_s.append(time.monotonic())
@@ -1512,6 +1530,11 @@ class _InMemoryUdpSocket:
         self.obs: list[control.Obs] = []
         self.ends: list[control.End] = []
         self.closed = False
+        self._ctr = 0
+
+    def next_ctr(self) -> int:
+        self._ctr += 1
+        return self._ctr
 
     def bind(self, _addr) -> None:
         pass
@@ -1581,7 +1604,10 @@ def test_closed_loop_final_slot_playout_enforces_heartbeat_and_mutes_controller_
                 control.encode_decision(
                     key,
                     nonce,
-                    control.Decision(for_slot=0, act=control.ACT_TX, ch=0, mcs=phy.MCS_16QAM, payload=b"r3a1"),
+                    control.Decision(
+                        for_slot=0, act=control.ACT_TX, ch=0, mcs=phy.MCS_16QAM,
+                        payload=b"r3a1", counter=sock.next_ctr(),
+                    ),
                 )
             )
             last_rx_s.append(clock.now)
@@ -1629,7 +1655,10 @@ def test_closed_loop_final_slot_playout_enforces_heartbeat_and_mutes_controller_
                 control.encode_decision(
                     key,
                     nonce,
-                    control.Decision(for_slot=0, act=control.ACT_TX, ch=0, mcs=phy.MCS_16QAM, payload=b"ok"),
+                    control.Decision(
+                        for_slot=0, act=control.ACT_TX, ch=0, mcs=phy.MCS_16QAM,
+                        payload=b"ok", counter=sock.next_ctr(),
+                    ),
                 )
             )
 
@@ -1639,7 +1668,7 @@ def test_closed_loop_final_slot_playout_enforces_heartbeat_and_mutes_controller_
     def keepalive_sleep(dt: float) -> None:
         clock2.sleep(dt)
         if nonce_box:
-            sock_alive.inject(control.encode_keepalive(key, nonce_box[0]))
+            sock_alive.inject(control.encode_keepalive(key, nonce_box[0], sock_alive.next_ctr()))
 
     radio2 = FakePluto(fastlock=True)
     summary2 = worker.run_plan(
@@ -1680,7 +1709,7 @@ def test_closed_loop_obs_sent_before_csv_and_drain_right_before_decision_lookup(
             sock.inject(
                 control.encode_decision(
                     key, nonce,
-                    control.Decision(for_slot=0, act=control.ACT_TX, ch=0, mcs=phy.MCS_16QAM, payload=b"s0"),
+                    control.Decision(for_slot=0, act=control.ACT_TX, ch=0, mcs=phy.MCS_16QAM, payload=b"s0", counter=sock.next_ctr()),
                 )
             )
 
@@ -1692,7 +1721,7 @@ def test_closed_loop_obs_sent_before_csv_and_drain_right_before_decision_lookup(
             sock.inject(
                 control.encode_decision(
                     key, nonce,
-                    control.Decision(for_slot=next_s, act=act, ch=next_s % 2, mcs=phy.MCS_16QAM, payload=b"nx"),
+                    control.Decision(for_slot=next_s, act=act, ch=next_s % 2, mcs=phy.MCS_16QAM, payload=b"nx", counter=sock.next_ctr()),
                 )
             )
 
@@ -1763,8 +1792,8 @@ def test_closed_loop_start_alignment_sub_500us_and_quiet_while_waiting(tmp_path,
     key, key_b64 = _key_pair()
 
     def on_hello(sock: _InMemoryUdpSocket, nonce: bytes, _hello: control.Hello):
-        sock.inject(control.encode_keepalive(key, nonce))
-        sock.inject(control.encode_decision(key, nonce, control.Decision(for_slot=0, act=control.ACT_IDLE)))
+        sock.inject(control.encode_keepalive(key, nonce, sock.next_ctr()))
+        sock.inject(control.encode_decision(key, nonce, control.Decision(for_slot=0, act=control.ACT_IDLE, counter=sock.next_ctr())))
 
     errors_us: list[float] = []
     for idx in range(3):
@@ -1799,3 +1828,638 @@ def test_closed_loop_start_alignment_sub_500us_and_quiet_while_waiting(tmp_path,
         errors_us.append(abs(summary["start_error_us"]))
 
     assert float(np.median(errors_us)) < 500.0, f"closed_loop median start error {errors_us} >= 500 us"
+
+
+class _TimestampingUdpSocket(_InMemoryUdpSocket):
+    """In-memory UDP socket implementing setsockopt(SO_TIMESTAMPNS) and recvmsg cmsg timestamps."""
+
+    def __init__(self, key: bytes, peer_addr: tuple[str, int], *, wall_clock, scm_type: int = 35, **kwargs):
+        super().__init__(key, peer_addr, **kwargs)
+        self._wall_clock = wall_clock
+        self._scm_type = scm_type
+        self.rx_ts_queue: list[tuple[bytes, tuple[str, int], float]] = []
+        self.sockopts: list[tuple[int, int, int]] = []
+        self.ts_enabled = False
+
+    def setsockopt(self, level: int, optname: int, value: int) -> None:
+        self.sockopts.append((level, optname, value))
+        if level == socket.SOL_SOCKET and optname == self._scm_type and value:
+            self.ts_enabled = True
+
+    def inject(self, pkt: bytes, addr: tuple[str, int] | None = None, *, rx_wall_s: float | None = None) -> None:
+        ts = float(self._wall_clock()) if rx_wall_s is None else float(rx_wall_s)
+        self.rx_ts_queue.append((pkt, self.peer_addr if addr is None else addr, ts))
+
+    def recvmsg(self, bufsize: int, ancbufsize: int = 0):
+        if not self.rx_ts_queue:
+            raise BlockingIOError
+        pkt, addr, ts = self.rx_ts_queue.pop(0)
+        ancdata = []
+        if self.ts_enabled:
+            sec = int(ts)
+            nsec = int(round((ts - sec) * 1_000_000_000))
+            if nsec >= 1_000_000_000:
+                sec += 1
+                nsec -= 1_000_000_000
+            ancdata.append((socket.SOL_SOCKET, self._scm_type, struct.pack("@ll", sec, nsec)))
+        flags = 0
+        return pkt[:bufsize], ancdata, flags, addr
+
+
+def test_h3_1_closed_loop_persistent_duty_cap_across_back_to_back_runs(tmp_path, monkeypatch):
+    """H3-1 regression (closed_loop): back-to-back runs share persistent time-based duty cap."""
+    monkeypatch.setattr(worker, "_phy", lambda: FakePhy)
+    key, key_b64 = _key_pair()
+    clock = FakeClock(step_s=0.00001)
+
+    def make_sock(*_a, **_kw):
+        sent = [False]
+
+        def on_hello(sock: _InMemoryUdpSocket, nonce: bytes, _hello: control.Hello):
+            if not sent[0]:
+                sent[0] = True
+                for s in range(3):
+                    sock.inject(
+                        control.encode_decision(
+                            key,
+                            nonce,
+                            control.Decision(
+                                for_slot=s, act=control.ACT_TX, ch=0,
+                                mcs=FakePhy.MCS_16QAM, payload=b"tx", counter=sock.next_ctr(),
+                            ),
+                        )
+                    )
+
+        return _InMemoryUdpSocket(key, ("127.0.0.1", 9999), on_hello=on_hello)
+
+    monkeypatch.setattr(worker.socket, "socket", make_sock)
+
+    startup = _cl_job(
+        port=9999,
+        key_b64=key_b64,
+        max_slots=3,
+        slot_period_us=10_000,
+        heartbeat_ms=500,
+        operator_duty=3,
+    )
+    worker.write_json_atomic(tmp_path / "worker.json", startup)
+    for idx in (1, 2):
+        stem = f"run-{idx:04d}"
+        j = _cl_job(
+            port=9999,
+            key_b64=key_b64,
+            max_slots=3,
+            slot_period_us=10_000,
+            heartbeat_ms=500,
+            operator_duty=3,
+        )
+        j["job_id"] = stem
+        j["artifact_name"] = f"{stem}.csv"
+        worker.write_json_atomic(tmp_path / "jobs" / f"{stem}.json", j)
+
+    phase = [0]
+
+    def controlled_sleep(dt: float) -> None:
+        clock.sleep(dt)
+        if phase[0] == 0 and (tmp_path / "results" / "run-0002.json").exists():
+            phase[0] = 1
+            clock.sleep(1.1)  # > 100 * 10 ms = 1.0 s idle gap
+            j3 = _cl_job(
+                port=9999,
+                key_b64=key_b64,
+                max_slots=3,
+                slot_period_us=10_000,
+                heartbeat_ms=500,
+                operator_duty=3,
+            )
+            j3["job_id"] = "run-0003"
+            j3["artifact_name"] = "run-0003.csv"
+            worker.write_json_atomic(tmp_path / "jobs" / "run-0003.json", j3)
+        elif phase[0] == 1 and (tmp_path / "results" / "run-0003.json").exists():
+            phase[0] = 2
+            (tmp_path / "stop").write_text("stop\n", encoding="utf-8")
+
+    radio = FakePluto(fastlock=True)
+    rc = worker.run_worker_loop(
+        tmp_path, radio=radio, poll_interval_s=0.002, clock=clock, sleep=controlled_sleep
+    )
+    assert rc == 0
+
+    r1 = json.loads((tmp_path / "results" / "run-0001.json").read_text(encoding="utf-8"))
+    r2 = json.loads((tmp_path / "results" / "run-0002.json").read_text(encoding="utf-8"))
+    r3 = json.loads((tmp_path / "results" / "run-0003.json").read_text(encoding="utf-8"))
+    assert r1["ok"] is True and r1["tx"] == 3 and r1["duty_blocked"] == 0
+    assert r2["ok"] is True and r2["tx"] == 0 and r2["duty_blocked"] == 3
+    assert r3["ok"] is True and r3["tx"] == 3 and r3["duty_blocked"] == 0
+    assert len(radio.tx_calls) == 6
+
+
+def test_h3_2_replayed_datagram_cannot_refresh_heartbeat(tmp_path, monkeypatch):
+    """H3-2 regression: replaying a captured valid KEEPALIVE/DECISION cannot hold off controller_lost."""
+    monkeypatch.setattr(worker, "_phy", lambda: FakePhy)
+    key, key_b64 = _key_pair()
+    clock = FakeClock(step_s=0.00005)
+    captured_ka: list[bytes] = []
+    captured_dec: list[bytes] = []
+    sent_hello = [False]
+
+    def on_hello(sock: _InMemoryUdpSocket, nonce: bytes, _hello: control.Hello):
+        if not sent_hello[0]:
+            sent_hello[0] = True
+            for s in range(25):
+                pkt = control.encode_decision(
+                    key,
+                    nonce,
+                    control.Decision(
+                        for_slot=s, act=control.ACT_TX, ch=0,
+                        mcs=FakePhy.MCS_16QAM, payload=b"tx", counter=sock.next_ctr(),
+                    ),
+                )
+                if s == 0:
+                    captured_dec.append(pkt)
+                sock.inject(pkt)
+            ka = control.encode_keepalive(key, nonce, sock.next_ctr())
+            captured_ka.append(ka)
+            sock.inject(ka)
+
+    sock = _InMemoryUdpSocket(key, ("127.0.0.1", 9999), on_hello=on_hello)
+    monkeypatch.setattr(worker.socket, "socket", lambda *a, **kw: sock)
+
+    def replay_sleep(dt: float) -> None:
+        clock.sleep(dt)
+        # Attacker continuously replays the captured valid KEEPALIVE and DECISION.
+        if captured_ka:
+            sock.inject(captured_ka[0])
+            sock.inject(captured_dec[0])
+
+    radio = FakePluto(fastlock=True)
+    job = _cl_job(
+        port=9999,
+        key_b64=key_b64,
+        max_slots=25,
+        slot_period_us=10_000,
+        heartbeat_ms=50,
+        operator_duty=100,
+    )
+    summary = worker.run_plan(
+        job, radio=radio, artifacts_dir=tmp_path / "replay", clock=clock, sleep=replay_sleep
+    )
+    assert summary["ok"] is True
+    assert summary["end_reason"] == "controller_lost"
+    assert 1 <= summary["slots"] < 10
+    assert summary["bad_datagrams"] >= 2
+    assert radio.tx_hardwaregain_chan0 == MIN_TX_GAIN_DB
+    assert sock.ends and sock.ends[0].end_reason == control.END_CONTROLLER_LOST
+
+
+def test_h3_2_reordered_older_decision_cannot_replace_newer_decision(tmp_path, monkeypatch):
+    """H3-2 regression: out-of-order older DECISION cannot overwrite a newer one; higher counter can."""
+    monkeypatch.setattr(worker, "_phy", lambda: FakePhy)
+    key, key_b64 = _key_pair()
+
+    # 1. Newer IDLE (counter=5) arrives BEFORE older TX (counter=4) for slot 1 -> TX must be dropped!
+    clock1 = FakeClock(step_s=0.00005)
+    sent1 = [False]
+
+    def on_hello_reorder(sock: _InMemoryUdpSocket, nonce: bytes, _hello: control.Hello):
+        if not sent1[0]:
+            sent1[0] = True
+            sock.inject(control.encode_decision(key, nonce, control.Decision(for_slot=0, act=control.ACT_IDLE, counter=1)))
+            sock.inject(control.encode_decision(key, nonce, control.Decision(for_slot=1, act=control.ACT_IDLE, counter=5)))
+            sock.inject(
+                control.encode_decision(
+                    key, nonce,
+                    control.Decision(for_slot=1, act=control.ACT_TX, ch=0, mcs=FakePhy.MCS_16QAM, payload=b"old", counter=4),
+                )
+            )
+            # Duplicate counter=5 also dropped.
+            sock.inject(
+                control.encode_decision(
+                    key, nonce,
+                    control.Decision(for_slot=1, act=control.ACT_TX, ch=0, mcs=FakePhy.MCS_16QAM, payload=b"dup", counter=5),
+                )
+            )
+
+    sock1 = _InMemoryUdpSocket(key, ("127.0.0.1", 9999), on_hello=on_hello_reorder)
+    monkeypatch.setattr(worker.socket, "socket", lambda *a, **kw: sock1)
+    radio1 = FakePluto(fastlock=True)
+    job = _cl_job(port=9999, key_b64=key_b64, max_slots=2, slot_period_us=10_000, heartbeat_ms=500, operator_duty=100)
+    res1 = worker.run_plan(job, radio=radio1, artifacts_dir=tmp_path / "reorder", clock=clock1, sleep=clock1.sleep)
+    assert res1["end_reason"] == "completed"
+    assert res1["tx"] == 0 and res1["idle"] == 2
+    assert res1["bad_datagrams"] == 2
+    assert radio1.tx_calls == []
+
+    # 2. Positive case: newer TX (counter=5) arriving after older IDLE (counter=4) replaces slot 1.
+    clock2 = FakeClock(step_s=0.00005)
+    sent2 = [False]
+
+    def on_hello_replace(sock: _InMemoryUdpSocket, nonce: bytes, _hello: control.Hello):
+        if not sent2[0]:
+            sent2[0] = True
+            sock.inject(control.encode_decision(key, nonce, control.Decision(for_slot=0, act=control.ACT_IDLE, counter=1)))
+            sock.inject(control.encode_decision(key, nonce, control.Decision(for_slot=1, act=control.ACT_IDLE, counter=4)))
+            sock.inject(
+                control.encode_decision(
+                    key, nonce,
+                    control.Decision(for_slot=1, act=control.ACT_TX, ch=0, mcs=FakePhy.MCS_16QAM, payload=b"new", counter=5),
+                )
+            )
+
+    sock2 = _InMemoryUdpSocket(key, ("127.0.0.1", 9999), on_hello=on_hello_replace)
+    monkeypatch.setattr(worker.socket, "socket", lambda *a, **kw: sock2)
+    radio2 = FakePluto(fastlock=True)
+    res2 = worker.run_plan(job, radio=radio2, artifacts_dir=tmp_path / "replace", clock=clock2, sleep=clock2.sleep)
+    assert res2["end_reason"] == "completed"
+    assert res2["tx"] == 1 and res2["idle"] == 1 and res2["bad_datagrams"] == 0
+    assert len(radio2.tx_calls) == 1
+
+
+def test_h3_2_stale_kernel_timestamp_datagram_dropped_and_cannot_refresh_heartbeat(tmp_path, monkeypatch):
+    """H3-2 regression: SO_TIMESTAMPNS stale datagrams (> heartbeat_ms old on drain) are dropped."""
+    monkeypatch.setattr(worker, "_phy", lambda: FakePhy)
+    monkeypatch.setattr(worker.socket, "SO_TIMESTAMPNS", 35, raising=False)
+    monkeypatch.setattr(worker.socket, "SCM_TIMESTAMPNS", 35, raising=False)
+    key, key_b64 = _key_pair()
+    base_wall = 1_750_000_000.0
+
+    # 1. Stale queued KEEPALIVE (arrived at kernel 70 ms before drain > heartbeat_ms=60) is dropped
+    # and cannot refresh heartbeat -> worker mutes and ends controller_lost before slot 1 TX!
+    clock1 = FakeClock(step_s=0.00001)
+    start1 = clock1.now
+    wall1 = lambda: base_wall + (clock1.now - start1)
+    nonce1: list[bytes] = []
+
+    def on_hello_stale(sock: _TimestampingUdpSocket, nonce: bytes, _hello: control.Hello):
+        if not nonce1:
+            nonce1.append(nonce)
+            sock.inject(
+                control.encode_decision(
+                    key, nonce,
+                    control.Decision(for_slot=0, act=control.ACT_TX, ch=0, mcs=FakePhy.MCS_16QAM, payload=b"s0", counter=1),
+                )
+            )
+            sock.inject(
+                control.encode_decision(
+                    key, nonce,
+                    control.Decision(for_slot=1, act=control.ACT_TX, ch=0, mcs=FakePhy.MCS_16QAM, payload=b"s1", counter=2),
+                )
+            )
+
+    sock1 = _TimestampingUdpSocket(key, ("127.0.0.1", 9999), wall_clock=wall1, scm_type=35, on_hello=on_hello_stale)
+    monkeypatch.setattr(worker.socket, "socket", lambda *a, **kw: sock1)
+
+    def stall_and_queue_stale_ka(idx: int) -> None:
+        if idx == 0:
+            # Controller sent a keepalive 10 ms into the stall, then died; worker stalls 80 ms total.
+            arrival_wall = wall1() + 0.010
+            clock1.sleep(0.080)
+            sock1.inject(control.encode_keepalive(key, nonce1[0], 3), rx_wall_s=arrival_wall)
+
+    radio1 = FakePluto(fastlock=True, on_tx=stall_and_queue_stale_ka)
+    job = _cl_job(
+        port=9999,
+        key_b64=key_b64,
+        max_slots=3,
+        slot_period_us=100_000,
+        heartbeat_ms=60,
+        operator_duty=100,
+    )
+    res1 = worker.run_plan(
+        job, radio=radio1, artifacts_dir=tmp_path / "stale_ts",
+        clock=clock1, wall_clock=wall1, sleep=clock1.sleep,
+    )
+    assert sock1.ts_enabled is True
+    assert (socket.SOL_SOCKET, 35, 1) in sock1.sockopts
+    assert res1["end_reason"] == "controller_lost"
+    assert res1["tx"] == 1
+    assert res1["bad_datagrams"] >= 1
+    assert len(radio1.tx_calls) == 1  # slot 1 NEVER transmitted!
+
+    # 2. Fresh queued KEEPALIVE (arrived 10 ms before drain <= 60 ms) IS accepted, refreshes heartbeat
+    # anchored to kernel arrival time (now - 10 ms), so slot 1 runs and heartbeat expires ~50 ms later.
+    clock2 = FakeClock(step_s=0.00001)
+    start2 = clock2.now
+    wall2 = lambda: base_wall + (clock2.now - start2)
+    nonce2: list[bytes] = []
+
+    def on_hello_fresh(sock: _TimestampingUdpSocket, nonce: bytes, _hello: control.Hello):
+        if not nonce2:
+            nonce2.append(nonce)
+            for s in range(3):
+                sock.inject(
+                    control.encode_decision(
+                        key, nonce,
+                        control.Decision(
+                            for_slot=s, act=control.ACT_TX, ch=0, mcs=FakePhy.MCS_16QAM, payload=b"ok", counter=s + 1
+                        ),
+                    )
+                )
+
+    sock2 = _TimestampingUdpSocket(key, ("127.0.0.1", 9999), wall_clock=wall2, scm_type=35, on_hello=on_hello_fresh)
+    monkeypatch.setattr(worker.socket, "socket", lambda *a, **kw: sock2)
+
+    def stall_and_queue_fresh_ka(idx: int) -> None:
+        if idx == 0:
+            # Stall 80 ms, but keepalive arrived only 10 ms ago (fresh!).
+            clock2.sleep(0.080)
+            sock2.inject(control.encode_keepalive(key, nonce2[0], 10), rx_wall_s=wall2() - 0.010)
+
+    radio2 = FakePluto(fastlock=True, on_tx=stall_and_queue_fresh_ka)
+    res2 = worker.run_plan(
+        job, radio=radio2, artifacts_dir=tmp_path / "fresh_ts",
+        clock=clock2, wall_clock=wall2, sleep=clock2.sleep,
+    )
+    assert sock2.ts_enabled is True
+    assert res2["tx"] == 2  # slot 0 AND slot 1 ran because keepalive was fresh!
+    assert res2["bad_datagrams"] == 0
+    assert res2["end_reason"] == "controller_lost"  # then expired before slot 2 (100 ms later)
+
+
+def test_h3_3_closed_loop_stalled_loop_skips_late_slots_and_drops_skipped_decisions(tmp_path, monkeypatch):
+    """H3-3 regression (closed_loop): stall >1 period skips to current slot, logs late_skip, drops skipped decisions."""
+    monkeypatch.setattr(worker, "_phy", lambda: FakePhy)
+    key, key_b64 = _key_pair()
+    clock = FakeClock(step_s=0.00001)
+    sent = [False]
+
+    def on_hello(sock: _InMemoryUdpSocket, nonce: bytes, _hello: control.Hello):
+        if not sent[0]:
+            sent[0] = True
+            for s in range(8):
+                sock.inject(
+                    control.encode_decision(
+                        key,
+                        nonce,
+                        control.Decision(
+                            for_slot=s,
+                            act=control.ACT_TX,
+                            ch=0,
+                            mcs=FakePhy.MCS_16QAM,
+                            seq=100 + s,
+                            payload=f"slot-{s}".encode("ascii"),
+                            counter=sock.next_ctr(),
+                        ),
+                    )
+                )
+
+    sock = _InMemoryUdpSocket(key, ("127.0.0.1", 9999), on_hello=on_hello)
+    monkeypatch.setattr(worker.socket, "socket", lambda *a, **kw: sock)
+
+    tx_seqs: list[int] = []
+
+    def stall_first_tx(idx: int) -> None:
+        frame, _ = FakePhy.demodulate(radio.tx_calls[idx]["samples"], 4, 2_000_000.0)
+        assert frame is not None
+        tx_seqs.append(frame.seq)
+        if idx == 0:
+            # Stall 35 ms in a 10 ms slot loop -> slots 1 and 2 are >1 full period late.
+            clock.sleep(0.035)
+
+    radio = FakePluto(fastlock=True, on_tx=stall_first_tx)
+    job = _cl_job(
+        port=9999,
+        key_b64=key_b64,
+        max_slots=8,
+        slot_period_us=10_000,
+        heartbeat_ms=500,
+        operator_duty=100,
+    )
+    summary = worker.run_plan(
+        job, radio=radio, artifacts_dir=tmp_path / "cl_skip", clock=clock, sleep=clock.sleep
+    )
+    assert summary["ok"] is True
+    assert summary["end_reason"] == "completed"
+    assert summary["slots"] == 8
+    assert summary["late_skipped"] == 2
+    assert summary["tx"] == 6
+    assert summary["idle"] == 2
+    # Decisions for skipped slots 1 and 2 (seq 101, 102) were dropped; slots 0 and 3..7 transmitted.
+    assert tx_seqs == [100, 103, 104, 105, 106, 107]
+
+    with (tmp_path / "cl_skip" / "run-0001.csv").open(encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    assert len(rows) == 8
+    assert [int(r["slot"]) for r in rows] == list(range(8))
+    assert [r["action"] for r in rows] == ["tx", "idle", "idle", "tx", "tx", "tx", "tx", "tx"]
+    assert [r["reason"] for r in rows] == ["ok", "late_skip", "late_skip", "ok", "ok", "ok", "ok", "ok"]
+
+
+def test_h3_5_closed_loop_serial_mismatch_aborts_before_quiet_or_udp(tmp_path, monkeypatch):
+    """H3-5 regression: closed_loop verifies hw_serial before opening UDP or entering quiet_radio scope."""
+    key, key_b64 = _key_pair()
+    quiet_calls: list[object] = []
+    socket_calls: list[tuple] = []
+    orig_quiet = worker.quiet_radio
+
+    def spy_quiet(radio):
+        quiet_calls.append(radio)
+        return orig_quiet(radio)
+
+    def fail_socket(*args, **kwargs):
+        socket_calls.append((args, kwargs))
+        raise AssertionError("UDP socket must not be created before serial verification")
+
+    monkeypatch.setattr(worker, "quiet_radio", spy_quiet)
+    monkeypatch.setattr(worker.socket, "socket", fail_socket)
+
+    radio = FakePluto(serial="deadbeef0000", fastlock=True)
+    job = _cl_job(port=9999, key_b64=key_b64, max_slots=4, slot_period_us=10_000)
+    with pytest.raises(RuntimeError, match="hw_serial"):
+        worker.run_plan(job, radio=radio, artifacts_dir=tmp_path / "h3_5")
+    assert quiet_calls == []
+    assert socket_calls == []
+    assert radio.events == []
+    assert radio.tx_calls == []
+    assert radio.disable_dds_calls == 0
+    assert not (tmp_path / "h3_5").exists() or not list((tmp_path / "h3_5").iterdir())
+
+
+def test_new1_closed_loop_start_at_anchors_after_gain_raise_and_skips_redundant_rx_mute(tmp_path, monkeypatch):
+    """NEW-1 regression (closed_loop): start_error_us & t_run_start follow gain write; RX-only skips redundant mute."""
+    monkeypatch.setattr(worker, "_phy", lambda: FakePhy)
+    key, key_b64 = _key_pair()
+    base_wall = 1_750_000_000.0
+
+    # 1. Slow 1.5 ms gain write: start_error_us includes the gain write, slot 0 does not falsely overrun.
+    clock1 = FakeClock(step_s=0.00001)
+    start1 = clock1.now
+    wall1 = lambda: base_wall + (clock1.now - start1)
+    target_ms1 = int((base_wall + 0.030) * 1000)
+    sent1 = [False]
+
+    def on_hello1(sock: _InMemoryUdpSocket, nonce: bytes, _hello: control.Hello):
+        if not sent1[0]:
+            sent1[0] = True
+            sock.inject(
+                control.encode_decision(
+                    key, nonce,
+                    control.Decision(for_slot=0, act=control.ACT_TX, ch=0, mcs=FakePhy.MCS_16QAM, payload=b"ok", counter=1),
+                )
+            )
+            sock.inject(control.encode_decision(key, nonce, control.Decision(for_slot=1, act=control.ACT_IDLE, counter=2)))
+
+    sock1 = _InMemoryUdpSocket(key, ("127.0.0.1", 9999), on_hello=on_hello1)
+    monkeypatch.setattr(worker.socket, "socket", lambda *a, **kw: sock1)
+
+    class SlowGainClPluto(FakePluto):
+        @FakePluto.tx_hardwaregain_chan0.setter
+        def tx_hardwaregain_chan0(self, value):
+            if float(value) > MIN_TX_GAIN_DB:
+                clock1.sleep(0.0015)
+            FakePluto.tx_hardwaregain_chan0.fset(self, value)
+
+    radio1 = SlowGainClPluto(fastlock=True)
+    job1 = _cl_job(
+        port=9999,
+        key_b64=key_b64,
+        max_slots=2,
+        slot_samples=1024,
+        slot_period_us=2500,
+        heartbeat_ms=500,
+        start_at_unix_ms=target_ms1,
+        wall_clock=wall1,
+    )
+    res1 = worker.run_plan(
+        job1, radio=radio1, artifacts_dir=tmp_path / "cl_new1_tx",
+        clock=clock1, wall_clock=wall1, sleep=clock1.sleep,
+    )
+    assert res1["ok"] is True and res1["end_reason"] == "completed"
+    assert res1["start_error_us"] is not None
+    assert res1["start_error_us"] >= 1400.0
+    assert res1["overruns"] == 0
+
+    # 2. RX-only closed_loop (tx_enabled=False): no redundant MIN_TX_GAIN_DB write after start_at wait.
+    clock2 = FakeClock(step_s=0.00001)
+    start2 = clock2.now
+    wall2 = lambda: base_wall + (clock2.now - start2)
+    target_ms2 = int((base_wall + 0.025) * 1000)
+    sent2 = [False]
+
+    def on_hello2(sock: _InMemoryUdpSocket, nonce: bytes, _hello: control.Hello):
+        if not sent2[0]:
+            sent2[0] = True
+            sock.inject(control.encode_decision(key, nonce, control.Decision(for_slot=0, act=control.ACT_LISTEN, ch=0, counter=1)))
+
+    sock2 = _InMemoryUdpSocket(key, ("127.0.0.1", 9999), on_hello=on_hello2)
+    monkeypatch.setattr(worker.socket, "socket", lambda *a, **kw: sock2)
+
+    radio2 = FakePluto(fastlock=True)
+    events_at_target: list[int] = []
+
+    def spy_sleep2(dt: float) -> None:
+        clock2.sleep(dt)
+        if wall2() >= target_ms2 / 1000.0 and not events_at_target:
+            events_at_target.append(len(radio2.events))
+
+    job2 = _cl_job(
+        port=9999,
+        key_b64=key_b64,
+        max_slots=1,
+        slot_samples=1024,
+        slot_period_us=2500,
+        heartbeat_ms=500,
+        limits_override={"tx_enabled": False},
+        start_at_unix_ms=target_ms2,
+        wall_clock=wall2,
+    )
+    res2 = worker.run_plan(
+        job2, radio=radio2, artifacts_dir=tmp_path / "cl_new1_rx",
+        clock=clock2, wall_clock=wall2, sleep=spy_sleep2,
+    )
+    assert res2["ok"] is True and res2["end_reason"] == "completed"
+    assert events_at_target
+    first_rx_idx = next(i for i, ev in enumerate(radio2.events) if ev[0] == "rx")
+    post_wait_before_rx = radio2.events[events_at_target[0] : first_rx_idx]
+    assert not any(ev[0] == "tx_gain" for ev in post_wait_before_rx), (
+        f"unexpected redundant tx_gain write after start_at wait: {post_wait_before_rx}"
+    )
+
+
+def test_new2_final_wait_rechecks_heartbeat_and_stop_after_slow_csv_flush(tmp_path, monkeypatch):
+    """NEW-2 regression: slow _flush_csv_rows crossing target_s still re-checks heartbeat and stop."""
+    monkeypatch.setattr(worker, "_phy", lambda: FakePhy)
+    key, key_b64 = _key_pair()
+    orig_writerow = worker._AtomicCsvStream.writerow
+
+    # 1. Slow CSV flush during final playout wait crosses BOTH target_s (40 ms) AND heartbeat_ms (50 ms)
+    # -> must report controller_lost, NOT completed.
+    clock1 = FakeClock(step_s=0.00001)
+    sent1 = [False]
+
+    def on_hello1(sock: _InMemoryUdpSocket, nonce: bytes, _hello: control.Hello):
+        if not sent1[0]:
+            sent1[0] = True
+            sock.inject(
+                control.encode_decision(
+                    key, nonce,
+                    control.Decision(for_slot=0, act=control.ACT_TX, ch=0, mcs=FakePhy.MCS_16QAM, payload=b"n2", counter=1),
+                )
+            )
+
+    sock1 = _InMemoryUdpSocket(key, ("127.0.0.1", 9999), on_hello=on_hello1)
+    monkeypatch.setattr(worker.socket, "socket", lambda *a, **kw: sock1)
+
+    def slow_flush_hb(self, row):
+        res = orig_writerow(self, row)
+        if row and type(row[0]) is int:
+            clock1.sleep(0.060)  # crosses 40 ms playout target AND 50 ms heartbeat
+        return res
+
+    monkeypatch.setattr(worker._AtomicCsvStream, "writerow", slow_flush_hb)
+    job = _cl_job(
+        port=9999,
+        key_b64=key_b64,
+        max_slots=1,
+        slot_samples=4096,
+        slot_period_us=40_000,
+        heartbeat_ms=50,
+        operator_duty=100,
+    )
+    res1 = worker.run_plan(
+        job, radio=FakePluto(fastlock=True), artifacts_dir=tmp_path / "new2_hb",
+        clock=clock1, sleep=clock1.sleep,
+    )
+    assert res1["ok"] is True
+    assert res1["end_reason"] == "controller_lost"
+    assert sock1.ends and sock1.ends[0].end_reason == control.END_CONTROLLER_LOST
+
+    # 2. Stop triggered during slow CSV flush that crosses target_s (45 ms > 40 ms, < 50 ms heartbeat)
+    # -> must raise _WorkerStopped instead of returning completed.
+    clock2 = FakeClock(step_s=0.00001)
+    sent2 = [False]
+    stop_flag = [False]
+
+    def on_hello2(sock: _InMemoryUdpSocket, nonce: bytes, _hello: control.Hello):
+        if not sent2[0]:
+            sent2[0] = True
+            sock.inject(
+                control.encode_decision(
+                    key, nonce,
+                    control.Decision(for_slot=0, act=control.ACT_TX, ch=0, mcs=FakePhy.MCS_16QAM, payload=b"n2", counter=1),
+                )
+            )
+
+    sock2 = _InMemoryUdpSocket(key, ("127.0.0.1", 9999), on_hello=on_hello2)
+    monkeypatch.setattr(worker.socket, "socket", lambda *a, **kw: sock2)
+
+    def slow_flush_stop(self, row):
+        res = orig_writerow(self, row)
+        if row and type(row[0]) is int:
+            clock2.sleep(0.045)  # crosses 40 ms target, still inside 50 ms heartbeat
+            stop_flag[0] = True
+        return res
+
+    monkeypatch.setattr(worker._AtomicCsvStream, "writerow", slow_flush_stop)
+    radio2 = FakePluto(fastlock=True)
+    with pytest.raises(worker._WorkerStopped):
+        worker.run_plan(
+            job,
+            radio=radio2,
+            artifacts_dir=tmp_path / "new2_stop",
+            clock=clock2,
+            sleep=clock2.sleep,
+            stop_check=lambda: stop_flag[0],
+        )
+    assert radio2.tx_hardwaregain_chan0 == MIN_TX_GAIN_DB
+    assert sock2.ends and sock2.ends[0].end_reason == control.END_STOPPED

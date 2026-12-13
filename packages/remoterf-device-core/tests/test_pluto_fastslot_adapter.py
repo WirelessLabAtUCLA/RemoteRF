@@ -859,6 +859,7 @@ def test_extract_run_summary_closed_loop_includes_and_validates_late_decisions()
         "rx_ok": 2,
         "bad_datagrams": 0,
         "overruns": 0,
+        "late_skipped": 2,
         "duration_s": 0.1,
         "slot_period_us_p50": 10_000.0,
         "slot_period_us_p99": 10_100.0,
@@ -872,20 +873,50 @@ def test_extract_run_summary_closed_loop_includes_and_validates_late_decisions()
         base, "run-0001.csv", profile=pluto_fastslot.CLOSED_LOOP_PROFILE
     )
     assert summary["late_decisions"] == 5
+    assert summary["late_skipped"] == 2
     assert summary["decision_missed"] == 2
     assert summary["artifacts"] == ["run-0001.csv"]
 
-    for bad_val in (-1, True, 1.5, None):
-        bad = dict(base, late_decisions=bad_val)
-        with pytest.raises(ValueError, match="late_decisions"):
+    for field in ("late_decisions", "late_skipped"):
+        for bad_val in (-1, True, 1.5, None):
+            bad = dict(base, **{field: bad_val})
+            with pytest.raises(ValueError, match=field):
+                pluto_fastslot._extract_run_summary(
+                    bad, "run-0001.csv", profile=pluto_fastslot.CLOSED_LOOP_PROFILE
+                )
+        missing = dict(base)
+        del missing[field]
+        with pytest.raises(ValueError, match=field):
             pluto_fastslot._extract_run_summary(
-                bad, "run-0001.csv", profile=pluto_fastslot.CLOSED_LOOP_PROFILE
+                missing, "run-0001.csv", profile=pluto_fastslot.CLOSED_LOOP_PROFILE
             )
-    missing = dict(base)
-    del missing["late_decisions"]
-    with pytest.raises(ValueError, match="late_decisions"):
+
+    # Slotted summary preserves optional late_skipped when present and validates its type/range.
+    slotted_base = {
+        "ok": True,
+        "slots": 10,
+        "overruns": 2,
+        "tx_slots": 4,
+        "rx_slots": 4,
+        "lbt_deferrals": 0,
+        "duty_blocked": 0,
+        "late_skipped": 2,
+        "duration_s": 0.1,
+        "slot_period_us_p50": 10_000.0,
+        "slot_period_us_p99": 10_100.0,
+        "slot_period_us_max": 10_200.0,
+        "retune_us_p50": 50.0,
+        "retune_us_p99": 60.0,
+        "fastlock": True,
+        "start_error_us": None,
+    }
+    slotted_summary = pluto_fastslot._extract_run_summary(
+        slotted_base, "run-0001.csv", profile=pluto_fastslot.PROFILE
+    )
+    assert slotted_summary["late_skipped"] == 2
+    with pytest.raises(ValueError, match="late_skipped"):
         pluto_fastslot._extract_run_summary(
-            missing, "run-0001.csv", profile=pluto_fastslot.CLOSED_LOOP_PROFILE
+            dict(slotted_base, late_skipped=-1), "run-0001.csv", profile=pluto_fastslot.PROFILE
         )
 
 

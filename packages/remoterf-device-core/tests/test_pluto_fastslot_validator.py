@@ -1281,7 +1281,17 @@ def test_closed_loop_rejects_slot_and_rx_samples_smaller_than_shortest_phy_frame
 
 def test_closed_loop_controller_host_usable_unicast_and_peer_cidrs():
     good_key = base64.b64encode(bytes(32)).decode("ascii")
-    broad_opts = {"closed_loop_peers": ["0.0.0.0/0", "::/0"]}
+    broad_opts = {
+        "closed_loop_peers": [
+            "127.0.0.0/8",
+            "10.0.0.0/8",
+            "100.64.0.0/10",
+            "192.168.0.0/16",
+            "::1/128",
+            "fd7a:115c::/32",
+            "2001:db8::/32",
+        ]
+    }
 
     # Non-unicast / unusable addresses are refused EVEN WHEN matched by a broad operator CIDR.
     for bad_host in (
@@ -1386,3 +1396,62 @@ def test_closed_loop_requires_integer_slot_period_us():
         device_limits=_limits(),
     )
     assert norm_slot["slot_period_us"] == 2048.5
+
+
+def test_h3_4_closed_loop_peers_prefix_length_floor_and_loopback():
+    good_key = base64.b64encode(bytes(32)).decode("ascii")
+
+    # H3-4: /0, IPv4 prefixes shorter than /8, and IPv6 prefixes shorter than /16 are refused.
+    for too_broad in (
+        "0.0.0.0/0",
+        "::/0",
+        "0.0.0.0/1",
+        "10.0.0.0/4",
+        "128.0.0.0/7",
+        "::/1",
+        "::/4",
+        "2000::/3",
+        "fc00::/7",
+        "fd00::/8",
+        "2001::/15",
+    ):
+        with pytest.raises(IntegrationError) as exc_parse:
+            parse_adapter_options({"closed_loop_peers": [too_broad]})
+        assert exc_parse.value.code == "invalid_configuration"
+        with pytest.raises(IntegrationError) as exc_val:
+            validate_configuration(
+                CLOSED_LOOP_PROFILE,
+                _closed_loop_config(),
+                device_limits=_limits(),
+                adapter_options={"closed_loop_peers": [too_broad]},
+            )
+        assert exc_val.value.code == "invalid_configuration"
+
+    # Exact prefix floors (/8 for IPv4, /16 for IPv6) and loopback CIDRs stay allowed.
+    parsed = parse_adapter_options({
+        "closed_loop_peers": [
+            "10.0.0.0/8",
+            "127.0.0.0/8",
+            "127.0.0.1/32",
+            "100.64.0.0/10",
+            "::1/128",
+            "2001::/16",
+            "fd00::/16",
+        ]
+    })
+    assert len(parsed.closed_loop_peers) == 7
+
+    for host, peer in (
+        ("127.0.0.1", "127.0.0.0/8"),
+        ("127.0.0.1", "127.0.0.1/32"),
+        ("::1", "::1/128"),
+        ("10.1.2.3", "10.0.0.0/8"),
+        ("2001:db8::1", "2001::/16"),
+    ):
+        norm = validate_configuration(
+            CLOSED_LOOP_PROFILE,
+            _closed_loop_config(controller={"host": host, "port": 9999, "key_b64": good_key}),
+            device_limits=_limits(),
+            adapter_options={"closed_loop_peers": [peer]},
+        )
+        assert norm["controller"]["host"] == host

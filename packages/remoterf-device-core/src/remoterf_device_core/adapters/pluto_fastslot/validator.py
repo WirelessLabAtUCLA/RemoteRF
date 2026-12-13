@@ -86,6 +86,8 @@ _IPV4_THIS_NETWORK = ipaddress.IPv4Network("0.0.0.0/8")
 _IPV4_LIMITED_BROADCAST = ipaddress.IPv4Address("255.255.255.255")
 
 MAX_CLOSED_LOOP_PEERS = 16
+MIN_CLOSED_LOOP_IPV4_PREFIXLEN = 8
+MIN_CLOSED_LOOP_IPV6_PREFIXLEN = 16
 DEFAULT_CLOSED_LOOP_HEARTBEAT_MAX_MS = 1000
 MIN_HEARTBEAT_MS = 50
 MAX_HEARTBEAT_MS = 5000
@@ -525,12 +527,24 @@ def parse_adapter_options(adapter_options) -> AdapterOptions:
             net = ipaddress.ip_network(item, strict=False)
         except ValueError:
             raise IntegrationError("invalid_configuration", "invalid CIDR in closed_loop_peers") from None
+        if net.prefixlen == 0:
+            raise IntegrationError("invalid_configuration", "closed_loop_peers CIDR prefix length must not be /0")
         if net.is_multicast or net.is_unspecified:
             raise IntegrationError("invalid_configuration", "closed_loop_peers CIDR must be usable unicast")
         if isinstance(net, ipaddress.IPv4Network):
+            if net.prefixlen < MIN_CLOSED_LOOP_IPV4_PREFIXLEN:
+                raise IntegrationError(
+                    "invalid_configuration",
+                    f"closed_loop_peers IPv4 CIDR prefix length must be >= /{MIN_CLOSED_LOOP_IPV4_PREFIXLEN}",
+                )
             if net.is_reserved or net.subnet_of(_IPV4_THIS_NETWORK):
                 raise IntegrationError("invalid_configuration", "closed_loop_peers CIDR must be usable unicast")
         elif isinstance(net, ipaddress.IPv6Network):
+            if net.prefixlen < MIN_CLOSED_LOOP_IPV6_PREFIXLEN:
+                raise IntegrationError(
+                    "invalid_configuration",
+                    f"closed_loop_peers IPv6 CIDR prefix length must be >= /{MIN_CLOSED_LOOP_IPV6_PREFIXLEN}",
+                )
             if net.is_link_local or net.network_address.ipv4_mapped is not None:
                 raise IntegrationError("invalid_configuration", "closed_loop_peers CIDR must be usable unicast")
         peers.append(net)

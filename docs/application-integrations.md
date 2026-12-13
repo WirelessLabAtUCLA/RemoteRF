@@ -658,8 +658,8 @@ fail closed with `invalid_configuration`:
 
 | Option | Type / range | Default | Purpose |
 |---|---|---|---|
-| `tx_duty_max_per_100` | int `1..100` | `50` | Maximum TX slots allowed in any 100 consecutive slots across both profiles. |
-| `closed_loop_peers` | list of `<= 16` IPv4/IPv6 CIDR strings | `[]` | Allowed remote UDP controller CIDRs; empty refuses `closed_loop` with `closed_loop_disabled`; non-unicast/dead CIDRs (multicast, unspecified `/32`/`/128`, `0.0.0.0/8`, IPv4 reserved, IPv6 link-local, IPv4-mapped IPv6) fail closed with `invalid_configuration`. |
+| `tx_duty_max_per_100` | int `1..100` | `50` | Maximum TX bursts allowed in any rolling `100 * slot_period` window across both profiles (persisted across runs per worker process). |
+| `closed_loop_peers` | list of `<= 16` IPv4/IPv6 CIDR strings | `[]` | Allowed remote UDP controller CIDRs; empty refuses `closed_loop` with `closed_loop_disabled`; `/0`, IPv4 prefixes shorter than `/8`, IPv6 prefixes shorter than `/16`, and non-unicast/dead CIDRs (multicast, unspecified `/32`/`/128`, `0.0.0.0/8`, IPv4 reserved, IPv6 link-local, IPv4-mapped IPv6) fail closed with `invalid_configuration`. Loopback CIDRs (`127.0.0.0/8`, `127.0.0.1/32`, `::1/128`) are allowed for controllers running on the same machine. |
 | `closed_loop_heartbeat_max_ms` | int `50..5000` | `1000` | Upper bound on run-configured `heartbeat_ms` dead-man timeout. |
 
 ### `run` action parameters, rolling TX duty cap, start alignment, and gain-first quiet
@@ -669,13 +669,22 @@ fail closed with `invalid_configuration`:
   (`null` clears any pending startup timestamp). In `closed_loop`, `run` accepts
   optional `max_slots` and `start_at_unix_ms` (`null` clears any pending startup
   timestamp) and rejects `repeat`. `health` accepts no parameters.
-- **Rolling TX duty cap (both profiles):** Effective cap is
+- **Rolling TX duty cap and late-slot skip (both profiles):** Effective cap is
   `min(operator tx_duty_max_per_100, run config tx_duty_max_per_100 if given)`.
-  In `slotted`, the validator checks every 100-slot window across `schedule x repeat`
-  (counting `l` LBT tokens as potential TX) and refuses violations with an error
-  mentioning `tx_duty`. At runtime in both profiles, the worker enforces a 100-slot
-  TX ring as defense in depth; any blocked TX becomes an idle slot with CSV reason
-  `duty_blocked` and increments `duty_blocked`.
+  In `slotted`, the validator pre-checks every 100-slot window across
+  `schedule x repeat` (counting `l` LBT tokens as potential TX) and refuses
+  violations with an error mentioning `tx_duty`. At runtime in both profiles,
+  the long-lived worker process keeps one persistent monotonic TX burst start
+  timestamp tracker across runs; a TX is allowed only if fewer than `cap` bursts
+  started within the last `100 * slot_period` of the current run (so inter-run
+  gaps count as idle automatically, while back-to-back runs cannot defeat the
+  cap). Any blocked TX becomes an idle slot with CSV reason `duty_blocked` and
+  increments `duty_blocked`. If a slot would start more than one full
+  `slot_period_us` late (for example after an `iiod` stall), the worker skips
+  ahead to the current slot index instead of catching up and bunching TX:
+  skipped slots are written to the CSV as `idle` with reason `late_skip`
+  (preserving `row count == slots`), counted in `late_skipped`, and in
+  `closed_loop` any queued decisions for skipped slots are dropped.
 - **Start alignment (`start_at_unix_ms`):** Optional positive integer Unix
   timestamp in milliseconds for both profiles (also accepted as a `run` action
   parameter, where `null` clears it). It is not re-checked against the wall clock
@@ -688,8 +697,10 @@ fail closed with `invalid_configuration`:
   gain stays muted at `-89.75 dB` and stop/deadline/parent (and heartbeat in
   `closed_loop`) checks keep running; the worker uses coarse slices (`<= 10 ms`)
   until ~3 ms before the target and then short sleeps (`<= 0.5 ms`) and a brief
-  spin so slot-0 alignment error is typically `< 0.5 ms`. Summary reports
-  wall-clock `start_error_us`.
+  spin so slot-0 alignment error is typically `< 0.5 ms`. After the wait, TX
+  gain is raised only for transmitting runs (no redundant mute write on RX-only
+  runs) and slot-0 start time and wall-clock `start_error_us` are measured at
+  the actual slot-0 start after raising TX gain.
 - **Gain-first quiet on every exit:** On stop request, deadline, parent exit,
   SIGTERM, hardware error, or controller loss, the worker writes
   `tx_hardwaregain_chan0 = -89.75 dB` first, then disables DDS and cyclic TX,
@@ -726,7 +737,9 @@ is supplied by an authenticated remote UDP controller.
     `rx_samples / sample_rate <= 50%` of `slot_period_us` and
     `tx_offset_us + slot_samples / sample_rate <= 70%` of `slot_period_us`.
   - **Controller host validation:** `controller.host` must be a usable unicast IP
-    literal matching `closed_loop_peers`; unspecified, multicast, broadcast
+    literal matching `closed_loop_peers` (loopback `127.0.0.1` / `::1` is
+    allowed when matching a configured loopback peer CIDR for a controller on
+    the same machine); unspecified, multicast, broadcast
     (including the network and broadcast addresses of any matching IPv4 peer CIDR
     with `prefixlen < 31`), `0.0.0.0/8`, reserved, IPv6 link-local, and
     IPv4-mapped IPv6 addresses are refused even inside a broad operator CIDR.
@@ -739,13 +752,25 @@ is supplied by an authenticated remote UDP controller.
   `controller_unreachable` and zero RF), `OBS` (type 2, sent immediately after
   each slot's radio operation before deferred CSV/bookkeeping; carries per-slot
   telemetry and optional decoded frame; per-slot reason `missed_decision` flags
-  slots that started without a decision), `DECISION` (type 3, addressed to an
-  explicit future slot within `0..1024` slots ahead; valid `DECISION` datagrams
-  arriving for an already-started slot within the last 1024 slots are dropped and
-  counted in `late_decisions`), `KEEPALIVE` (type 4), and `END` (type 5,
+  slots that started without a decision), `DECISION` (type 3,
+  `{counter u64, for_slot u32, act u8, ch u8, mcs u8, pwr_idx u8, link_id u8, kind u8, seq u16, len u8, payload}`,
+  addressed to an explicit future slot within `0..1024` slots ahead; valid
+  `DECISION` datagrams arriving for an already-started slot within the last
+  1024 slots are dropped and counted in `late_decisions`), `KEEPALIVE` (type 4,
+  `{counter u64}`), and `END` (type 5,
   `{end_reason u8, slots u32, late_decisions u32}`).
-  Invalid source address, size, framing, nonce, non-finite `inf` telemetry, or
-  HMAC datagrams are dropped and counted in `bad_datagrams`.
+  Every controller-to-worker message (`DECISION` and `KEEPALIVE`) carries a
+  strictly increasing per-run `u64` `counter` covered by the HMAC: the worker
+  drops any datagram whose `counter` is `<=` the highest seen this run (only a
+  strictly higher counter refreshes the heartbeat, and a `DECISION` only
+  replaces an earlier one for the same slot if its counter is higher).
+  Freshness uses the kernel receive timestamp (`SO_TIMESTAMPNS` via `recvmsg` on
+  Linux, compared against `time.time()`) where available and drain time
+  otherwise; any datagram older than `heartbeat_ms` on arrival in the loop is
+  dropped and does not refresh the heartbeat.
+  Invalid source address, size, framing, nonce, non-finite `inf` telemetry,
+  replayed/reordered counter, stale receive timestamp, or HMAC datagrams are
+  dropped and counted in `bad_datagrams`.
 - **Dead-man mute:** Before every TX (including during any `tx_offset_us` wait)
   and at every slot/wait slice — including the final slot's playout wait — if
   `now - last_valid_datagram > heartbeat_ms`, the worker immediately writes
@@ -755,7 +780,7 @@ is supplied by an authenticated remote UDP controller.
   Summary includes `slots`, `tx`, `listen`, `idle`, `decision_missed`,
   `late_decisions`, `duty_blocked`, `invalid_decisions`, `rx_ok`, `bad_datagrams`, `end_reason`,
   `slot_period_us_p50`, `slot_period_us_p99`, `slot_period_us_max`, `overruns`,
-  `retune_us_p50`, `retune_us_p99`, `fastlock`, `start_error_us`, and `artifacts`.
+  `late_skipped`, `retune_us_p50`, `retune_us_p99`, `fastlock`, `start_error_us`, and `artifacts`.
 
 Adding the `closed_loop` profile updates only the adapter manifest
 (`integration.json`); neither the v1 nor v2 `adalm_pluto` schema hash in
