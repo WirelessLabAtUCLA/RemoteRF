@@ -519,8 +519,9 @@ def _initial_quiet(radio) -> None:
 
 
 def _already_set(radio, attr: str, value: int) -> bool:
+    # The AD9361 reports clock-quantized values (a PoE Pluto reads 2 MS/s back as 1999999).
     try:
-        return int(round(float(getattr(radio, attr)))) == int(value)
+        return abs(float(getattr(radio, attr)) - float(value)) <= max(1.0, 1e-4 * float(value))
     except Exception:
         return False
 

@@ -1814,3 +1814,8 @@ def test_setup_parks_tx_lo_before_rate_change_and_skips_unchanged_rate(tmp_path)
     radio.events.clear()
     assert run_plan(job, radio=radio, artifacts_dir=tmp_path / "a2", clock=clock, sleep=clock.sleep)["ok"] is True
     assert not [ev for ev in radio.events if ev[0] == "sample_rate"]
+
+    radio._sample_rate = 1_999_999  # clock-quantized readback seen on a PoE Pluto
+    radio.events.clear()
+    assert run_plan(job, radio=radio, artifacts_dir=tmp_path / "a3", clock=clock, sleep=clock.sleep)["ok"] is True
+    assert not [ev for ev in radio.events if ev[0] == "sample_rate"]
