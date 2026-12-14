@@ -825,8 +825,8 @@ bounds, not measured production capacity, latency or isolation guarantees.
 
 ## Version and schema migration gate
 
-Current package versions are core `0.1.25`, server `1.7.53`, host `1.3.29`, and
-client `2.13.31`; server and host pin `remoterf-device-core==0.1.25`.
+Current package versions are core `0.1.26`, server `1.7.54`, host `1.3.30`, and
+client `2.13.32`; server and host pin `remoterf-device-core==0.1.26`.
 
 The `usrp` (`0.0.9`) and `usrp_phaser` (`0.1.2`) v1/v2 stock hashes below were
 approved on production Global on 2026-11-12 (superseding `0.0.8`/`0.1.1`,
