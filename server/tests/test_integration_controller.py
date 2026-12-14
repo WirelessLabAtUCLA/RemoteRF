@@ -417,7 +417,13 @@ def test_unmatched_usrp_configuration_keeps_raw_startup_working(tmp_path, caplog
     try:
         assert controller.capabilities()['enabled'] is False
         assert controller.capabilities()['reason'] == 'invalid_configuration'
-        assert any('inventory_changed' in rec.message for rec in caplog.records)
+        assert any(
+            'inventory_changed' in rec.message
+            and 'mismatched gid 7' in rec.message
+            and 'application integrations are disabled until integrations.json matches the device inventory' in rec.message
+            and 'raw device access is unaffected' in rec.message
+            for rec in caplog.records
+        )
         with access.native(7):
             pass
     finally:
@@ -445,7 +451,7 @@ def test_unmatched_usrp_with_unresolved_owner_still_requires_recovery(tmp_path, 
         with pytest.raises(IntegrationError) as caught:
             control.initialize(manager, AccessTable(), records, tmp_path)
     assert caught.value.code == 'recovery_required'
-    assert any('inventory_changed' in rec.message for rec in caplog.records)
+    assert not any('raw device access is unaffected' in rec.message for rec in caplog.records)
     reopened = Journal(state / 'ownership')
     try:
         assert 'usrp:serial:RADIO_ONE' in reopened.records()
@@ -516,13 +522,7 @@ def test_unmatched_device_with_cgroup_root_still_runs_supervisor_checks(tmp_path
             control.initialize(manager, AccessTable(), records, tmp_path)
     assert caught.value.code == 'recovery_required'
     sup_ctor.assert_called_once_with(cgroup_root, tmp_path / 'db' / 'integrations' / 'processes')
-    assert any(
-        'inventory_changed' in rec.message
-        and 'mismatched gid 7' in rec.message
-        and 'application integrations are disabled until integrations.json matches the device inventory' in rec.message
-        and 'raw device access is unaffected' in rec.message
-        for rec in caplog.records
-    )
+    assert not any('raw device access is unaffected' in rec.message for rec in caplog.records)
     journal = Journal(tmp_path / 'db' / 'integrations' / 'ownership')
     journal.close()
 

@@ -746,6 +746,7 @@ def initialize(manager, access, records, root):
         # Cut PoE power for every unresolved Pluto owner directly from devices.yml
         # BEFORE physical_mapping, scopes.json, or CgroupSupervisor can abort startup.
         _power_off_unresolved_plutos(unresolved, records, root)
+        fallback_warning = None
         try:
             mapping = configuration.physical_mapping(records, unresolved=unresolved)
         except IntegrationError as exc:
@@ -760,14 +761,7 @@ def initialize(manager, access, records, root):
                 detail = f'{exc.code}, mismatched {label} {", ".join(str(g) for g in mismatched)}'
             else:
                 detail = exc.code
-            _log.warning(
-                'integration configuration %s does not match device inventory (%s): %s; '
-                'application integrations are disabled until integrations.json matches the device inventory; '
-                'raw device access is unaffected',
-                config_path,
-                detail,
-                exc,
-            )
+            fallback_warning = (config_path, detail, exc)  # logged only once startup goes ahead
             configuration = Configuration(cgroup_root=configuration.cgroup_root)
             config_error = config_error or 'invalid_configuration'
             mapping = configuration.physical_mapping(records, unresolved=unresolved)
@@ -799,6 +793,13 @@ def initialize(manager, access, records, root):
                     orphan.close()
         supervisor_owners = set(supervisor.describe()['owners']) if supervisor is not None else set()
         _sweep_stale_work_dirs(state / 'work', unresolved, supervisor_owners=supervisor_owners)
+        if fallback_warning is not None:
+            _log.warning(
+                'integration configuration %s does not match device inventory (%s): %s; '
+                'application integrations are disabled until integrations.json matches the device inventory; '
+                'raw device access is unaffected',
+                *fallback_warning,
+            )
         manager.integrations = Controller(configuration, state_dir=state, journal=journal, supervisor=supervisor,
                                           unavailable=config_error, installed_mapping=mapping,
                                           device_contexts=configuration.device_contexts(records),

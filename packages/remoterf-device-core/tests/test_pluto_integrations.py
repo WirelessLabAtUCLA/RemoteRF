@@ -666,7 +666,7 @@ def test_pluto_extra_init_key_with_unresolved_owner_still_requires_recovery_and_
             initialize(manager, AccessTable(), records, tmp_path)
     assert caught.value.code == "recovery_required"
     assert poe_calls == [("ether2", False, "swpass")]
-    assert any("inventory_changed" in rec.message for rec in caplog.records)
+    assert not any("raw device access is unaffected" in rec.message for rec in caplog.records)
     reopened = Journal(state / "ownership")
     try:
         assert physical_id in reopened.records()
@@ -693,7 +693,7 @@ def test_pluto_extra_init_key_with_persisted_process_still_requires_recovery(tmp
     assert caught.value.code == "recovery_required"
 
 
-def test_pluto_extra_init_key_with_cgroup_root_keeps_supervisor_and_logs_actionable_warning(
+def test_pluto_extra_init_key_with_cgroup_root_keeps_supervisor_checks_and_logs_no_false_reassurance(
     tmp_path, monkeypatch, caplog
 ):
     from remoterf_device_core.hardware_access import AccessTable
@@ -722,13 +722,7 @@ def test_pluto_extra_init_key_with_cgroup_root_keeps_supervisor_and_logs_actiona
             initialize(manager, AccessTable(), records, tmp_path)
     assert caught.value.code == "recovery_required"
     sup_ctor.assert_called_once_with(cgroup_root, tmp_path / "db" / "integrations" / "processes")
-    assert any(
-        "inventory_changed" in rec.message
-        and "mismatched gids 7, 101" in rec.message
-        and "application integrations are disabled until integrations.json matches the device inventory" in rec.message
-        and "raw device access is unaffected" in rec.message
-        for rec in caplog.records
-    )
+    assert not any("raw device access is unaffected" in rec.message for rec in caplog.records)
     journal = Journal(tmp_path / "db" / "integrations" / "ownership")
     journal.close()
 
