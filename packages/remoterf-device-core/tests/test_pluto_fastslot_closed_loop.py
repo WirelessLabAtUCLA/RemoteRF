@@ -240,10 +240,12 @@ class RealUdpController:
         self.sock.close()
 
     def _loop(self) -> None:
-        while not self._stop.is_set():
+        while True:
             try:
                 data, addr = self.sock.recvfrom(1024)
             except socket.timeout:
+                if self._stop.is_set():
+                    break  # stop only once the socket is drained: the worker's END can still be queued
                 continue
             except OSError:
                 break
