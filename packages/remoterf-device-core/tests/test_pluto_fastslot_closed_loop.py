@@ -2913,8 +2913,8 @@ def test_new2_final_wait_rechecks_heartbeat_and_stop_after_slow_csv_flush(tmp_pa
 
 
 def test_closed_loop_listen_reports_frame_position_and_cfo(tmp_path, monkeypatch):
-    """A received frame's preamble position (relative to the scheduled slot start) and CFO land in
-    the CSV, so operators can place tx_offset_us from data."""
+    """A received frame's preamble position (relative to the scheduled slot start) and signed CFO
+    land in the CSV (including on CRC failure), so operators can place tx_offset_us from data."""
     import csv as _csv
 
     from remoterf_device_core.adapters.pluto_fastslot import phy
@@ -2922,29 +2922,54 @@ def test_closed_loop_listen_reports_frame_position_and_cfo(tmp_path, monkeypatch
     key = bytes(range(32))
     key_b64 = base64.b64encode(key).decode()
     lead = 3000
+    sr = 2_000_000.0
+    injected_cfo_hz = 5000.0
     frame = phy.Frame(link_id=1, kind=1, seq=7, mcs=phy.MCS_QPSK, payload=b"hello sidecar")
     iq = phy.modulate(frame, 4)
+    iq_cfo = iq * np.exp(1j * 2.0 * np.pi * injected_cfo_hz * np.arange(iq.size) / sr)
     capture = np.zeros(8000, dtype=np.complex128)
-    capture[lead: lead + iq.size] = 0.5 * iq / np.max(np.abs(iq))
+    capture[lead: lead + iq.size] = 0.5 * iq_cfo / np.max(np.abs(iq_cfo))
     capture += 1e-3 * (np.random.default_rng(1).standard_normal(8000) + 1j * np.random.default_rng(2).standard_normal(8000))
 
+    # Second capture with negative CFO (-3500 Hz) and corrupted payload tail (CRC fail, preamble intact).
+    neg_cfo_hz = -3500.0
+    iq_bad = iq.copy()
+    iq_bad[-64:] *= -1.0
+    iq_bad_cfo = iq_bad * np.exp(1j * 2.0 * np.pi * neg_cfo_hz * np.arange(iq_bad.size) / sr)
+    capture_bad = np.zeros(8000, dtype=np.complex128)
+    capture_bad[lead: lead + iq_bad.size] = 0.5 * iq_bad_cfo / np.max(np.abs(iq_bad_cfo))
+    capture_bad += 1e-3 * (np.random.default_rng(3).standard_normal(8000) + 1j * np.random.default_rng(4).standard_normal(8000))
+
+    sent = [False]
+
     def on_hello(s: _InMemoryUdpSocket, nonce: bytes, _hello: control.Hello):
-        s.inject(control.encode_decision(key, nonce, control.Decision(for_slot=0, act=control.ACT_LISTEN, ch=0, counter=s.next_ctr())))
+        if not sent[0]:
+            sent[0] = True
+            s.inject(control.encode_decision(key, nonce, control.Decision(for_slot=0, act=control.ACT_LISTEN, ch=0, counter=s.next_ctr())))
+            s.inject(control.encode_decision(key, nonce, control.Decision(for_slot=1, act=control.ACT_LISTEN, ch=0, counter=s.next_ctr())))
 
     sock = _InMemoryUdpSocket(key, ("127.0.0.1", 9999), on_hello=on_hello)
     monkeypatch.setattr(worker.socket, "socket", lambda *a, **kw: sock)
     clock = FakeClock(step_s=0.00001)
-    job = _cl_job(port=9999, key_b64=key_b64, max_slots=1, slot_period_us=20_000, heartbeat_ms=500)
-    summary = worker.run_plan(job, radio=FakePluto(fastlock=True, rx_queue=[capture]),
+    job = _cl_job(port=9999, key_b64=key_b64, max_slots=2, slot_period_us=20_000, heartbeat_ms=500)
+    summary = worker.run_plan(job, radio=FakePluto(fastlock=True, rx_queue=[capture, capture_bad]),
                               artifacts_dir=tmp_path / "a", clock=clock, sleep=clock.sleep)
     assert summary["ok"] is True
     with open(next((tmp_path / "a").glob("*.csv")), newline="") as fh:
-        row = next(_csv.DictReader(fh))
-    assert row["rx_ok"] == "1"
-    rx_call = float(row["call_us"])
-    sr = 2_000_000.0
-    assert abs(float(row["frame_at_us"]) - (rx_call + lead * 1e6 / sr)) < 2 * 1e6 / sr
-    assert abs(float(row["cfo_hz"])) < 1000.0
+        rows = list(_csv.DictReader(fh))
+    assert len(rows) == 2
+
+    row0 = rows[0]
+    assert row0["rx_ok"] == "1"
+    rx_call0 = float(row0["call_us"])
+    assert abs(float(row0["frame_at_us"]) - (rx_call0 + lead * 1e6 / sr)) < 2 * 1e6 / sr
+    assert float(row0["cfo_hz"]) == pytest.approx(injected_cfo_hz, abs=100.0)
+
+    row1 = rows[1]
+    assert row1["rx_ok"] == "0"
+    rx_call1 = float(row1["call_us"])
+    assert abs(float(row1["frame_at_us"]) - (rx_call1 + lead * 1e6 / sr)) < 2 * 1e6 / sr
+    assert float(row1["cfo_hz"]) == pytest.approx(neg_cfo_hz, abs=100.0)
 
 
 def test_f1_closed_loop_tx_buffer_prime_order_and_rx_only_no_tx(tmp_path, monkeypatch):
@@ -3150,3 +3175,190 @@ def test_r7_closed_loop_start_at_anchors_slot_grid_and_obs_timestamps_despite_sl
     assert obs_by_slot[0].slot_start_unix_us == pytest.approx(start_unix_us + summary["start_error_us"], abs=200)
     assert obs_by_slot[1].slot_start_unix_us == pytest.approx(start_unix_us + 10_000, abs=200)
     assert obs_by_slot[2].slot_start_unix_us == pytest.approx(start_unix_us + 20_000, abs=200)
+
+
+def test_c2_closed_loop_tx_disabled_parks_at_park_tx_lo_and_skips_tx_setup(tmp_path, monkeypatch):
+    """C2 (closed_loop): TX-disabled device at 1090 MHz parks tx_lo at park_tx_lo (915 MHz),
+    never writes 1090 MHz to tx_lo, writes no tx_rf_bandwidth, stores no TX FastLock, no TX prime."""
+    from remoterf_device_core.drivers.adalm_pluto.lockout_keys import parse_lockouts
+
+    monkeypatch.setattr(worker, "_phy", lambda: FakePhy)
+    key, key_b64 = _key_pair()
+
+    class BwTrackClPluto(FakePluto):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self._rx_bw = 18_000_000
+            self._tx_bw = 18_000_000
+            self.cal_writes: list[tuple[str, int, int]] = []
+
+        @FakePluto.sample_rate.setter
+        def sample_rate(self, value):
+            FakePluto.sample_rate.fset(self, value)
+            self.cal_writes.append(("sample_rate", value, self._tx_lo))
+
+        @property
+        def rx_rf_bandwidth(self):
+            return self._rx_bw
+
+        @rx_rf_bandwidth.setter
+        def rx_rf_bandwidth(self, value):
+            assert type(value) is int
+            self._rx_bw = value
+            self.cal_writes.append(("rx_rf_bandwidth", value, self._tx_lo))
+
+        @property
+        def tx_rf_bandwidth(self):
+            return self._tx_bw
+
+        @tx_rf_bandwidth.setter
+        def tx_rf_bandwidth(self, value):
+            assert type(value) is int
+            self._tx_bw = value
+            self.cal_writes.append(("tx_rf_bandwidth", value, self._tx_lo))
+
+    sent = [False]
+
+    def on_hello(s: _InMemoryUdpSocket, nonce: bytes, _hello: control.Hello):
+        if not sent[0]:
+            sent[0] = True
+            s.inject(control.encode_decision(key, nonce, control.Decision(for_slot=0, act=control.ACT_LISTEN, ch=0, counter=1)))
+            s.inject(control.encode_decision(key, nonce, control.Decision(for_slot=1, act=control.ACT_TX, ch=0, mcs=FakePhy.MCS_16QAM, payload=b"no", counter=2)))
+
+    sock = _InMemoryUdpSocket(key, ("127.0.0.1", 9999), on_hello=on_hello)
+    monkeypatch.setattr(worker.socket, "socket", lambda *a, **kw: sock)
+
+    rx_lockouts = parse_lockouts({"tx_enabled": False, "rx_allow": [[1_089_000_000, 1_091_000_000]]})
+    ser_limits = serialize_device_limits(rx_lockouts)
+    opts = serialize_adapter_options({"closed_loop_peers": ["127.0.0.0/8"]})
+    cfg = validate_configuration(
+        CLOSED_LOOP_PROFILE,
+        {
+            "sample_rate": 2_000_000,
+            "slot_samples": 1024,
+            "slot_period_us": 10_000,
+            "channels": [1_090_000_000],
+            "tx_gain_db": MIN_TX_GAIN_DB,
+            "rx_gain_db": 25.0,
+            "sps": 4,
+            "power_levels_db": [0.0],
+            "max_slots": 2,
+            "controller": {"host": "127.0.0.1", "port": 9999, "key_b64": key_b64},
+            "heartbeat_ms": 500,
+            "default_action": "listen",
+        },
+        device_limits=ser_limits,
+        adapter_options=opts,
+    )
+    job = {
+        "mode": "run",
+        "job_id": "run-0001",
+        "selector": {"serial": "10447392da11", "uri": "ip:192.168.4.101"},
+        "device_limits": ser_limits,
+        "adapter_options": opts,
+        "profile": CLOSED_LOOP_PROFILE,
+        "configuration": cfg,
+        "action_timeout_s": 30.0,
+        "artifact_name": "run-0001.csv",
+    }
+    radio = BwTrackClPluto(fastlock=True)
+    radio._sample_rate = 30_720_000
+    radio._tx_lo = 2_450_000_000
+    clock = FakeClock(step_s=0.00001)
+    summary = worker.run_plan(job, radio=radio, artifacts_dir=tmp_path / "c2_cl", clock=clock, sleep=clock.sleep)
+    assert summary["ok"] is True
+    assert summary["listen"] == 1
+    assert summary["invalid_decisions"] == 1
+    assert radio.cal_writes == [
+        ("sample_rate", 2_000_000, 915_000_000),
+        ("rx_rf_bandwidth", 2_000_000, 915_000_000),
+    ]
+    assert not any(lo == 1_090_000_000 for kind, lo in radio.lo_writes if kind == "tx")
+    assert radio._tx_bw == 18_000_000
+    assert not any(op.startswith("tx_") for op, _ in radio.fastlock_ops)
+    assert radio.tx_calls == []
+
+
+def test_c4_closed_loop_late_start_at_accepts_current_grid_decisions(tmp_path, monkeypatch):
+    """C4: when setup finishes >MAX_DECISION_LEAD_SLOTS (~1500 slots) past start_at_unix_ms,
+    pre-slot socket drains use the current grid slot floor so DECISION(for_slot=1505) is accepted."""
+    monkeypatch.setattr(worker, "_phy", lambda: FakePhy)
+    key, key_b64 = _key_pair()
+    base_wall = 1_750_000_000.0
+    clock = FakeClock(step_s=0.00001)
+    start_clock = clock.now
+    wall = lambda: base_wall + (clock.now - start_clock)
+    target_ms = int((base_wall + 0.5) * 1000)
+
+    class SlowCalClPluto(FakePluto):
+        @FakePluto.sample_rate.setter
+        def sample_rate(self, value):
+            FakePluto.sample_rate.fset(self, value)
+            clock.now += 2.0  # setup finishes ~1.5 s (1500 slots at 1 ms) past start_at_unix_ms
+
+    sent = [False]
+
+    def on_hello(s: _InMemoryUdpSocket, nonce: bytes, hello: control.Hello):
+        if not sent[0]:
+            sent[0] = True
+            now_us = int(wall() * 1_000_000)
+            cur_slot = (now_us - hello.first_slot_unix_us) // hello.slot_period_us
+            assert cur_slot >= 1495
+            s.inject(
+                control.encode_decision(
+                    key,
+                    nonce,
+                    control.Decision(for_slot=1505, act=control.ACT_IDLE, counter=s.next_ctr()),
+                )
+            )
+            s.inject(
+                control.encode_decision(
+                    key,
+                    nonce,
+                    control.Decision(
+                        for_slot=1506,
+                        act=control.ACT_TX,
+                        ch=0,
+                        mcs=FakePhy.MCS_16QAM,
+                        payload=b"ok",
+                        counter=s.next_ctr(),
+                    ),
+                )
+            )
+
+    sock = _InMemoryUdpSocket(key, ("127.0.0.1", 9999), on_hello=on_hello)
+    monkeypatch.setattr(worker.socket, "socket", lambda *a, **kw: sock)
+
+    job = _cl_job(
+        port=9999,
+        key_b64=key_b64,
+        max_slots=1510,
+        slot_samples=512,
+        rx_samples=512,
+        sps=4,
+        slot_period_us=1000,
+        heartbeat_ms=500,
+        start_at_unix_ms=target_ms,
+        wall_clock=wall,
+        default_action="listen",
+    )
+    radio = SlowCalClPluto(fastlock=True)
+    radio._sample_rate = 30_720_000
+    summary = worker.run_plan(
+        job,
+        radio=radio,
+        artifacts_dir=tmp_path / "c4_late",
+        clock=clock,
+        wall_clock=wall,
+        sleep=clock.sleep,
+    )
+    assert summary["ok"] is True
+    assert summary["end_reason"] == "completed"
+    assert summary["late_skipped"] >= 1499
+    assert summary["tx"] == 1
+    with (tmp_path / "c4_late" / "run-0001.csv").open(encoding="utf-8") as fh:
+        rows = {int(r["slot"]): r for r in csv.DictReader(fh)}
+    assert rows[1505]["action"] == "idle"
+    assert rows[1505]["reason"] == "ok"
+    assert rows[1506]["action"] == "tx"
+    assert rows[1506]["reason"] == "ok"

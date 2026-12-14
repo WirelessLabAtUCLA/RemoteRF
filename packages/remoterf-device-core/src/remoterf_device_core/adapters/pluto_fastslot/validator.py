@@ -17,7 +17,10 @@ import time
 
 import numpy as np
 
-from remoterf_device_core.drivers.adalm_pluto.lockout_keys import ALL_LOCKOUT_KEYS
+from remoterf_device_core.drivers.adalm_pluto.lockout_keys import (
+    ALL_LOCKOUT_KEYS,
+    _pluto_default_park_freq,
+)
 from remoterf_device_core.freq_ranges import (
     DirectionFreqLimits,
     FREQ_LIMIT_KEYS,
@@ -45,6 +48,7 @@ MIN_LO_HZ = 70e6
 MAX_LO_HZ = 6e9
 HW_MIN_LO_HZ = 325e6
 HW_MAX_LO_HZ = 3.8e9
+DEFAULT_PARK_TX_LO_HZ = 915e6
 
 MIN_SAMPLE_RATE_HZ = 521e3
 MAX_SAMPLE_RATE_HZ = 61.44e6
@@ -203,6 +207,7 @@ class NormalizedLimits:
     tx_allowed_channels: tuple[int, ...] | None
     max_sample_rate: float | None
     tx_max_buffer_samples: int | None
+    park_tx_lo: float = DEFAULT_PARK_TX_LO_HZ
 
     @property
     def effective_max_sample_rate(self) -> float:
@@ -237,6 +242,7 @@ def _hardware_default_limits() -> NormalizedLimits:
         tx_allowed_channels=None,
         max_sample_rate=DEFAULT_MAX_SAMPLE_RATE_HZ,
         tx_max_buffer_samples=None,
+        park_tx_lo=DEFAULT_PARK_TX_LO_HZ,
     )
 
 
@@ -330,6 +336,15 @@ def parse_device_limits(device_limits) -> NormalizedLimits:
             raise ValueError("tx_max_buffer_samples must be a positive integer")
         tx_max_buffer_samples = buf_cap
 
+    raw_park_tx_lo: float | None = None
+    if "park_tx_lo" in device_limits:
+        park_val = _finite_number(device_limits["park_tx_lo"], "park_tx_lo")
+        if not MIN_LO_HZ <= park_val <= MAX_LO_HZ:
+            raise ValueError(
+                f"park_tx_lo must be between {MIN_LO_HZ:g} and {MAX_LO_HZ:g}"
+            )
+        raw_park_tx_lo = park_val
+
     if has_tx_freq and has_tx_gain:
         tx_limits = freq_limits.tx
         rx_limits = freq_limits.rx
@@ -345,6 +360,19 @@ def parse_device_limits(device_limits) -> NormalizedLimits:
                 f"tx_max_gain_db must be between {MIN_TX_GAIN_DB:g} and {MAX_TX_GAIN_DB:g}"
             )
         tx_max_gain_db = snap_tx_gain_cap_db(raw_cap)
+        if raw_park_tx_lo is not None:
+            if not tx_limits.allows_freq(raw_park_tx_lo) and (
+                tx_enabled or _pluto_default_park_freq(tx_limits) is not None
+            ):
+                raise ValueError("park_tx_lo is outside the configured TX range")
+            park_tx_lo = raw_park_tx_lo
+        else:
+            default_park = _pluto_default_park_freq(tx_limits)
+            if default_park is None:
+                if tx_enabled:
+                    raise ValueError("no allowed TX range remains outside tx_deny for park_tx_lo")
+                default_park = DEFAULT_PARK_TX_LO_HZ
+            park_tx_lo = default_park
     else:
         tx_limits = DirectionFreqLimits(allow=((HW_MIN_LO_HZ, HW_MAX_LO_HZ),))
         rx_limits = _intersect_direction_limits(freq_limits.rx, HW_MIN_LO_HZ, HW_MAX_LO_HZ)
@@ -354,6 +382,12 @@ def parse_device_limits(device_limits) -> NormalizedLimits:
             if max_sample_rate is not None
             else DEFAULT_MAX_SAMPLE_RATE_HZ
         )
+        if raw_park_tx_lo is not None:
+            if not tx_limits.allows_freq(raw_park_tx_lo):
+                raise ValueError("park_tx_lo is outside the configured TX range")
+            park_tx_lo = raw_park_tx_lo
+        else:
+            park_tx_lo = DEFAULT_PARK_TX_LO_HZ
 
     return NormalizedLimits(
         tx_limits=tx_limits,
@@ -363,6 +397,7 @@ def parse_device_limits(device_limits) -> NormalizedLimits:
         tx_allowed_channels=tx_allowed_channels,
         max_sample_rate=max_sample_rate,
         tx_max_buffer_samples=tx_max_buffer_samples,
+        park_tx_lo=park_tx_lo,
     )
 
 
@@ -373,6 +408,7 @@ def serialize_device_limits(device_limits) -> dict:
         "tx_allow": [[lo, hi] for lo, hi in parsed.tx_limits.allow],
         "tx_max_gain_db": parsed.tx_max_gain_db,
         "tx_enabled": parsed.tx_enabled,
+        "park_tx_lo": parsed.park_tx_lo,
     }
     if parsed.tx_limits.deny:
         out["tx_deny"] = [[lo, hi] for lo, hi in parsed.tx_limits.deny]

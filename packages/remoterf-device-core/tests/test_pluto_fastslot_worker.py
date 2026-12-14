@@ -1828,23 +1828,27 @@ def test_new1_slotted_start_at_anchors_after_gain_raise_and_skips_redundant_rx_m
 
 def test_setup_parks_tx_lo_before_rate_change_and_skips_unchanged_rate(tmp_path):
     """A sample-rate write re-runs AD9361 calibrations that radiate at the current TX LO:
-    the TX LO goes to a validated channel first, and an already-correct rate is not rewritten."""
-    radio = FakePluto(fastlock=True)
-    radio._sample_rate = 30_720_000  # cold-boot default
+    the TX LO goes to a validated channel first, and an already-correct rate is not rewritten
+    on a fresh reconnect (exact or clock-quantized readback)."""
     job = _make_job(channels=[915_000_000, 915_200_000], schedule="r0 r1", repeat=1)
     clock = FakeClock(step_s=0.00005)
-    assert run_plan(job, radio=radio, artifacts_dir=tmp_path / "a1", clock=clock, sleep=clock.sleep)["ok"] is True
-    rate_idx = radio.events.index(("sample_rate", 2_000_000))
-    assert ("tx_lo", 915_000_000) in radio.events[:rate_idx]
 
-    radio.events.clear()
-    assert run_plan(job, radio=radio, artifacts_dir=tmp_path / "a2", clock=clock, sleep=clock.sleep)["ok"] is True
-    assert not [ev for ev in radio.events if ev[0] == "sample_rate"]
+    radio1 = FakePluto(fastlock=True)
+    radio1._sample_rate = 30_720_000  # cold-boot default
+    assert run_plan(job, radio=radio1, artifacts_dir=tmp_path / "a1", clock=clock, sleep=clock.sleep)["ok"] is True
+    rate_idx = radio1.events.index(("sample_rate", 2_000_000))
+    assert ("tx_lo", 915_000_000) in radio1.events[:rate_idx]
 
-    radio._sample_rate = 1_999_999  # clock-quantized readback seen on a PoE Pluto
-    radio.events.clear()
-    assert run_plan(job, radio=radio, artifacts_dir=tmp_path / "a3", clock=clock, sleep=clock.sleep)["ok"] is True
-    assert not [ev for ev in radio.events if ev[0] == "sample_rate"]
+    # Fresh fake instance per run simulates reconnect at exact 2_000_000 and quantized 1_999_999.
+    radio2 = FakePluto(fastlock=True)
+    radio2._sample_rate = 2_000_000
+    assert run_plan(job, radio=radio2, artifacts_dir=tmp_path / "a2", clock=clock, sleep=clock.sleep)["ok"] is True
+    assert not [ev for ev in radio2.events if ev[0] == "sample_rate"]
+
+    radio3 = FakePluto(fastlock=True)
+    radio3._sample_rate = 1_999_999  # clock-quantized readback seen on a PoE Pluto
+    assert run_plan(job, radio=radio3, artifacts_dir=tmp_path / "a3", clock=clock, sleep=clock.sleep)["ok"] is True
+    assert not [ev for ev in radio3.events if ev[0] == "sample_rate"]
 
 
 def test_start_at_anchors_slot_grid_despite_slow_tx_gain_write(tmp_path):
@@ -2137,7 +2141,7 @@ def test_r5_r6_r7_setup_bandwidth_park_order_tolerance_readback_and_stop_checks(
         def tx_lo(self, value):
             FakePluto.tx_lo.fset(self, value)
 
-    job = _make_job(channels=[915_000_000, 920_000_000], schedule="r0 r1", repeat=1)
+    job = _make_job(channels=[915_000_000, 920_000_000], schedule="t0:p0 r1", repeat=1)
     clock = FakeClock(step_s=0.00005)
 
     # 1. R7(b): bandwidth writes happen AFTER tx_lo park; unchanged bandwidth is NOT rewritten on next run.
@@ -2241,3 +2245,240 @@ def test_r5_r6_r7_setup_bandwidth_park_order_tolerance_readback_and_stop_checks(
     with pytest.raises(RuntimeError, match="park TX LO"):
         run_plan(job, radio=radio_off_lo, artifacts_dir=tmp_path / "b11", clock=clock, sleep=clock.sleep)
     assert not [ev for ev in radio_off_lo.events if ev[0] in ("sample_rate", "rx_rf_bandwidth", "tx_rf_bandwidth")]
+
+
+def test_c2_tx_disabled_and_rx_only_park_tx_lo_and_skip_tx_setup(tmp_path):
+    """C2: TX-disabled & RX-only runs park tx_lo at park_tx_lo (never protected RX channels),
+    skip tx_rf_bandwidth/TX FastLock/TX prime, and refuse tune_tx; TX jobs behave as before."""
+    from remoterf_device_core.adapters.pluto_fastslot.worker import _setup_radio_and_fastlock
+    from remoterf_device_core.drivers.adalm_pluto.lockout_keys import parse_lockouts
+
+    class BwTrackPluto(FakePluto):
+        def __init__(self, *, rx_bw: int = 18_000_000, tx_bw: int = 18_000_000, **kw):
+            super().__init__(**kw)
+            self._rx_bw = rx_bw
+            self._tx_bw = tx_bw
+            self.cal_writes: list[tuple[str, int, int]] = []
+
+        @FakePluto.sample_rate.setter
+        def sample_rate(self, value):
+            FakePluto.sample_rate.fset(self, value)
+            self.cal_writes.append(("sample_rate", value, self._tx_lo))
+
+        @property
+        def rx_rf_bandwidth(self):
+            return self._rx_bw
+
+        @rx_rf_bandwidth.setter
+        def rx_rf_bandwidth(self, value):
+            assert type(value) is int
+            self._rx_bw = value
+            self.events.append(("rx_rf_bandwidth", value))
+            self.cal_writes.append(("rx_rf_bandwidth", value, self._tx_lo))
+
+        @property
+        def tx_rf_bandwidth(self):
+            return self._tx_bw
+
+        @tx_rf_bandwidth.setter
+        def tx_rf_bandwidth(self, value):
+            assert type(value) is int
+            self._tx_bw = value
+            self.events.append(("tx_rf_bandwidth", value))
+            self.cal_writes.append(("tx_rf_bandwidth", value, self._tx_lo))
+
+    clock = FakeClock(step_s=0.00005)
+
+    # 1. TX-disabled device with RX-only job at 1090 MHz parks tx_lo at 915 MHz (park_tx_lo),
+    # never writes 1090 MHz to tx_lo, writes no tx_rf_bandwidth, stores no TX FastLock, no TX prime.
+    rx_only_lockouts = parse_lockouts({
+        "tx_enabled": False,
+        "rx_allow": [[1_089_000_000, 1_091_000_000]],
+    })
+    serialized_rx_only = serialize_device_limits(rx_only_lockouts)
+    assert serialized_rx_only["tx_enabled"] is False
+    assert serialized_rx_only["park_tx_lo"] == 915_000_000.0
+
+    cfg_1090 = validate_configuration(
+        "slotted",
+        {
+            "sample_rate": 2_000_000,
+            "slot_samples": 512,
+            "slot_period_us": 1000,
+            "channels": [1_090_000_000],
+            "tx_gain_db": MIN_TX_GAIN_DB,
+            "rx_gain_db": 20.0,
+            "schedule": "r0",
+            "repeat": 1,
+        },
+        device_limits=serialized_rx_only,
+    )
+    job_1090 = {
+        "mode": "run",
+        "job_id": "run-0001",
+        "selector": {"serial": "10447392da11", "uri": "ip:192.168.4.101"},
+        "device_limits": serialized_rx_only,
+        "profile": "slotted",
+        "configuration": cfg_1090,
+        "action_timeout_s": 30.0,
+        "artifact_name": "run-0001.csv",
+    }
+
+    radio_rx_dev = BwTrackPluto(fastlock=True)
+    radio_rx_dev._sample_rate = 30_720_000
+    radio_rx_dev._tx_lo = 2_450_000_000
+    res1 = run_plan(job_1090, radio=radio_rx_dev, artifacts_dir=tmp_path / "c2_rx_dev", clock=clock, sleep=clock.sleep)
+    assert res1["ok"] is True
+    assert res1["fastlock"] is True
+    assert radio_rx_dev.cal_writes == [
+        ("sample_rate", 2_000_000, 915_000_000),
+        ("rx_rf_bandwidth", 2_000_000, 915_000_000),
+    ]
+    assert not any(lo == 1_090_000_000 for kind, lo in radio_rx_dev.lo_writes if kind == "tx")
+    assert ("tx", 915_000_000) in radio_rx_dev.lo_writes
+    assert radio_rx_dev._tx_bw == 18_000_000
+    assert not any(op.startswith("tx_") for op, _ in radio_rx_dev.fastlock_ops)
+    assert ("rx_store", "0") in radio_rx_dev.fastlock_ops
+    assert radio_rx_dev.tx_calls == []
+
+    # v1 RX-only handoff (sample_rate and rx_rf_bandwidth already 2 MS/s, tx_rf_bandwidth still 18 MHz):
+    # no calibration writes and no tx_lo write at all.
+    radio_handoff = BwTrackPluto(fastlock=True, rx_bw=2_000_000, tx_bw=18_000_000)
+    radio_handoff._sample_rate = 2_000_000
+    radio_handoff._tx_lo = 915_000_000
+    res_ho = run_plan(job_1090, radio=radio_handoff, artifacts_dir=tmp_path / "c2_ho", clock=clock, sleep=clock.sleep)
+    assert res_ho["ok"] is True
+    assert radio_handoff.cal_writes == []
+    assert not any(kind == "tx" for kind, _ in radio_handoff.lo_writes)
+
+    # 2. TX-allowed device running an RX-only schedule writes no tx_rf_bandwidth, stores no TX FastLock,
+    # parks tx_lo on park_tx_lo (915 MHz) instead of channels[0] (920 MHz), and does not prime TX.
+    job_tx_allowed_rx = _make_job(
+        channels=[920_000_000, 921_000_000],
+        schedule="r0 r1",
+        repeat=1,
+        limits_override={"park_tx_lo": 915_000_000},
+    )
+    radio_rx_job = BwTrackPluto(fastlock=True)
+    radio_rx_job._sample_rate = 30_720_000
+    radio_rx_job._tx_lo = 2_450_000_000
+    res2 = run_plan(job_tx_allowed_rx, radio=radio_rx_job, artifacts_dir=tmp_path / "c2_rx_job", clock=clock, sleep=clock.sleep)
+    assert res2["ok"] is True
+    assert res2["fastlock"] is True
+    assert radio_rx_job.cal_writes == [
+        ("sample_rate", 2_000_000, 915_000_000),
+        ("rx_rf_bandwidth", 2_000_000, 915_000_000),
+    ]
+    assert radio_rx_job._tx_bw == 18_000_000
+    assert not any(op.startswith("tx_") for op, _ in radio_rx_job.fastlock_ops)
+    assert {v for op, v in radio_rx_job.fastlock_ops if op == "rx_store"} == {"0", "1"}
+    assert radio_rx_job.tx_calls == []
+
+    # 3. TX job on the same TX-allowed device behaves as before: parks on channels[0] (920 MHz),
+    # writes rx_rf_bandwidth and tx_rf_bandwidth, stores TX & RX FastLock profiles, and primes TX.
+    job_tx = _make_job(
+        channels=[920_000_000, 921_000_000],
+        schedule="t0:p0 r1",
+        repeat=1,
+        limits_override={"park_tx_lo": 915_000_000},
+    )
+    radio_tx_job = BwTrackPluto(fastlock=True)
+    radio_tx_job._sample_rate = 30_720_000
+    radio_tx_job._tx_lo = 2_450_000_000
+    res3 = run_plan(job_tx, radio=radio_tx_job, artifacts_dir=tmp_path / "c2_tx_job", clock=clock, sleep=clock.sleep)
+    assert res3["ok"] is True
+    assert res3["fastlock"] is True
+    assert res3["tx_slots"] == 1
+    assert radio_tx_job.cal_writes == [
+        ("sample_rate", 2_000_000, 920_000_000),
+        ("rx_rf_bandwidth", 2_000_000, 920_000_000),
+        ("tx_rf_bandwidth", 2_000_000, 920_000_000),
+    ]
+    assert {v for op, v in radio_tx_job.fastlock_ops if op == "tx_store"} == {"0", "1"}
+    assert {v for op, v in radio_tx_job.fastlock_ops if op == "rx_store"} == {"0", "1"}
+    assert len(radio_tx_job.tx_calls) == 2
+
+    # 4. Direct _setup_radio_and_fastlock with use_tx=False returns a tune_tx that refuses if called.
+    radio_direct = BwTrackPluto(fastlock=True)
+    _, _tune_rx, tune_tx, _, _, _ = _setup_radio_and_fastlock(
+        radio_direct,
+        sample_rate=2_000_000,
+        rx_gain_db=10.0,
+        rx_buffer_size=512,
+        channels=[1_090_000_000],
+        clock=clock,
+        check_stop=lambda: None,
+        use_tx=False,
+        tx_allowed=False,
+        park_tx_lo=915_000_000.0,
+    )
+    with pytest.raises(RuntimeError, match="TX tuning is disabled"):
+        tune_tx(0)
+
+
+def test_c3_sample_rate_skip_requires_fir_enabled_when_attr_present(tmp_path):
+    """C3: matching sample_rate readback is NOT skipped when AD9361 voltage_filter_fir_en reads 0
+    (or errors); write runs with tx_lo park first. fir_en==1 or absent attr skips the write."""
+
+    class FirFakePluto(FakePluto):
+        def __init__(self, *, fir_en: str | None = "0", raise_fir: bool = False, **kw):
+            super().__init__(**kw)
+            self._fir_en = fir_en
+            self._raise_fir = raise_fir
+            orig_ctrl = self._ctrl
+
+            class _FirAttr:
+                @property
+                def value(_self):
+                    if self._raise_fir:
+                        raise OSError("iio fir_en read error")
+                    return self._fir_en
+
+                @value.setter
+                def value(_self, val):
+                    self._fir_en = str(val)
+
+            out_ch = SimpleNamespace(attrs={"voltage_filter_fir_en": _FirAttr()})
+
+            def find_channel(name, out=False):
+                if (name, out) == ("out", False) and self._fir_en is not None:
+                    return out_ch
+                return orig_ctrl.find_channel(name, out)
+
+            self._ctrl = SimpleNamespace(find_channel=find_channel)
+
+        @FakePluto.sample_rate.setter
+        def sample_rate(self, value):
+            FakePluto.sample_rate.fset(self, value)
+            self._fir_en = "1"
+
+    clock = FakeClock(step_s=0.00005)
+    job = _make_job(channels=[915_000_000], schedule="r0", repeat=1)
+
+    # 1. Rate matches (2 MS/s) but voltage_filter_fir_en == "0" -> write happens with tx_lo park first.
+    radio_fir0 = FirFakePluto(fastlock=True, fir_en="0")
+    radio_fir0._sample_rate = 2_000_000
+    assert run_plan(job, radio=radio_fir0, artifacts_dir=tmp_path / "c3_0", clock=clock, sleep=clock.sleep)["ok"] is True
+    rate_idx = radio_fir0.events.index(("sample_rate", 2_000_000))
+    assert ("tx_lo", 915_000_000) in radio_fir0.events[:rate_idx]
+    assert radio_fir0._fir_en == "1"
+
+    # 2. Fresh radio with matching rate AND voltage_filter_fir_en == "1" -> skipped (no rate write, no tx_lo park).
+    radio_fir1 = FirFakePluto(fastlock=True, fir_en="1")
+    radio_fir1._sample_rate = 2_000_000
+    assert run_plan(job, radio=radio_fir1, artifacts_dir=tmp_path / "c3_1", clock=clock, sleep=clock.sleep)["ok"] is True
+    assert not [ev for ev in radio_fir1.events if ev[0] == "sample_rate"]
+    assert not [ev for ev in radio_fir1.events if ev[0] == "tx_lo"]
+
+    # 3. Missing out / voltage_filter_fir_en attr (test fakes) does NOT force a write.
+    radio_no_attr = FirFakePluto(fastlock=True, fir_en=None)
+    radio_no_attr._sample_rate = 2_000_000
+    assert run_plan(job, radio=radio_no_attr, artifacts_dir=tmp_path / "c3_none", clock=clock, sleep=clock.sleep)["ok"] is True
+    assert not [ev for ev in radio_no_attr.events if ev[0] == "sample_rate"]
+
+    # 4. Error reading voltage_filter_fir_en forces a write with tx_lo park first.
+    radio_err = FirFakePluto(fastlock=True, fir_en="1", raise_fir=True)
+    radio_err._sample_rate = 2_000_000
+    assert run_plan(job, radio=radio_err, artifacts_dir=tmp_path / "c3_err", clock=clock, sleep=clock.sleep)["ok"] is True
+    rate_idx_err = radio_err.events.index(("sample_rate", 2_000_000))
+    assert ("tx_lo", 915_000_000) in radio_err.events[:rate_idx_err]

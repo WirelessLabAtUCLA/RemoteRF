@@ -526,6 +526,30 @@ def _already_set(radio, attr: str, value: int) -> bool:
         return False
 
 
+def _fir_enabled_or_absent(radio) -> bool:
+    """Return True if AD9361 voltage_filter_fir_en reads 1, or if the attribute is absent."""
+    phy = _get_phy_device(radio)
+    if phy is None or not hasattr(phy, "find_channel"):
+        return True
+    try:
+        out_ch = phy.find_channel("out", False)
+    except Exception:
+        return False
+    if out_ch is None:
+        return True
+    attrs = getattr(out_ch, "attrs", None)
+    if not attrs or "voltage_filter_fir_en" not in attrs:
+        return True
+    try:
+        attr = attrs["voltage_filter_fir_en"]
+        raw = attr.value if hasattr(attr, "value") else attr
+        if type(raw) is bool:
+            return raw
+        return int(str(raw).strip()) == 1
+    except Exception:
+        return False
+
+
 def _setup_radio_and_fastlock(
     radio,
     *,
@@ -535,6 +559,9 @@ def _setup_radio_and_fastlock(
     channels: list[int],
     clock,
     check_stop,
+    use_tx: bool,
+    tx_allowed: bool,
+    park_tx_lo: float,
 ):
     """Quiet radio, configure sample rate/RX/buffers, store FastLock profiles, return tuner."""
     check_stop()
@@ -544,9 +571,11 @@ def _setup_radio_and_fastlock(
     # A sample-rate or RF-bandwidth write (even an unchanged one) re-runs AD9361
     # calibrations that radiate near full power at the current TX LO whatever the TX
     # attenuation (measured OTA). Each run reconnects, so compare against the hardware,
-    # write only what differs, and park the TX LO on a validated channel first.
+    # write only what differs, and park the TX LO first (on channels[0] for TX runs,
+    # or on the device's park_tx_lo when TX is not used or disallowed).
+    can_use_tx = bool(use_tx and tx_allowed)
     rf_bw = min(int(sample_rate), MAX_RF_BANDWIDTH_HZ)
-    park_hz = int(channels[0])
+    park_hz = int(channels[0]) if can_use_tx else int(round(park_tx_lo))
     parked = False
 
     def _park_tx_lo() -> None:
@@ -560,15 +589,16 @@ def _setup_radio_and_fastlock(
             raise RuntimeError("failed to park TX LO on validated channel before calibration")
         parked = True
 
-    if not _already_set(radio, "sample_rate", sample_rate):
+    if not (_already_set(radio, "sample_rate", sample_rate) and _fir_enabled_or_absent(radio)):
         _park_tx_lo()
         check_stop()
         radio.sample_rate = int(sample_rate)
         check_stop()
 
+    bw_candidates = ("rx_rf_bandwidth", "tx_rf_bandwidth") if can_use_tx else ("rx_rf_bandwidth",)
     bw_attrs = [
         a
-        for a in ("rx_rf_bandwidth", "tx_rf_bandwidth")
+        for a in bw_candidates
         if _has_attr(radio, a) and not _already_set(radio, a, rf_bw)
     ]
     if bw_attrs:
@@ -590,7 +620,7 @@ def _setup_radio_and_fastlock(
     if _has_attr(radio, "_rx_buffer_num_blocks"):
         radio._rx_buffer_num_blocks = 1
 
-    if _has_attr(radio, "tx_enabled_channels"):
+    if can_use_tx and _has_attr(radio, "tx_enabled_channels"):
         radio.tx_enabled_channels = [0]
     check_stop()
 
@@ -610,11 +640,13 @@ def _setup_radio_and_fastlock(
             check_stop()
             radio.rx_lo = int(freq)
             check_stop()
-            radio.tx_lo = int(freq)
-            check_stop()
+            if can_use_tx:
+                radio.tx_lo = int(freq)
+                check_stop()
             try:
                 rx_fl_ch.attrs["fastlock_store"].value = str(idx)
-                tx_fl_ch.attrs["fastlock_store"].value = str(idx)
+                if can_use_tx:
+                    tx_fl_ch.attrs["fastlock_store"].value = str(idx)
             except Exception:
                 stored_profiles.clear()
                 fl_ok = False
@@ -626,7 +658,7 @@ def _setup_radio_and_fastlock(
     current_tx_channel: list[int | None] = [None]
     retune_samples_us = array("d")
     rx_recall_attr = rx_fl_ch.attrs["fastlock_recall"] if use_fastlock else None
-    tx_recall_attr = tx_fl_ch.attrs["fastlock_recall"] if use_fastlock else None
+    tx_recall_attr = tx_fl_ch.attrs["fastlock_recall"] if (use_fastlock and can_use_tx) else None
     profile_strs = tuple(str(i) for i in range(len(channels)))
     channel_freqs = tuple(int(f) for f in channels)
 
@@ -648,6 +680,8 @@ def _setup_radio_and_fastlock(
         return dt_us
 
     def tune_tx(chan_idx: int) -> float:
+        if not can_use_tx:
+            raise RuntimeError("TX tuning is disabled for this run")
         if chan_idx < 0 or chan_idx >= len(channel_freqs):
             raise RuntimeError("channel index out of validated bounds")
         if current_tx_channel[0] == chan_idx:
@@ -1184,11 +1218,15 @@ def run_closed_loop(
                     channels=channels,
                     clock=clock,
                     check_stop=_check_stop_and_deadline,
+                    use_tx=tx_allowed,
+                    tx_allowed=tx_allowed,
+                    park_tx_lo=limits.park_tx_lo,
                 )
 
                 _check_stop_and_deadline()
                 tune_rx(0)
-                tune_tx(0)
+                if tx_allowed:
+                    tune_tx(0)
                 # Keep TX muted throughout handshake and optional start_at_unix_ms wait.
                 radio.tx_hardwaregain_chan0 = MIN_TX_GAIN_DB
                 # Prime the IIO TX buffer with one muted zero buffer so the first scheduled TX
@@ -1205,7 +1243,14 @@ def run_closed_loop(
                 )
 
                 # Handshake: send HELLO every 100 ms up to 5 s until first valid controller datagram.
+                start_s = float(start_at_unix_ms) / 1000.0 if start_at_unix_ms is not None else None
                 first_slot_unix_us = int(start_at_unix_ms) * 1000 if start_at_unix_ms is not None else 0
+
+                def _pre_slot_min_slot() -> int:
+                    if start_s is None:
+                        return 0
+                    return max(0, int((float(wall_clock()) - start_s) // period_s))
+
                 hello_pkt = control.encode_hello(
                     key,
                     run_nonce,
@@ -1226,7 +1271,7 @@ def run_closed_loop(
                     if now >= next_hello_s:
                         _send_udp(hello_pkt)
                         next_hello_s = now + HELLO_INTERVAL_S
-                    _drain_socket(0)
+                    _drain_socket(_pre_slot_min_slot())
                     if last_valid_rx_s is not None:
                         break
                     now = clock()
@@ -1243,16 +1288,16 @@ def run_closed_loop(
                         sleep(step)
 
                 # Optional wall-clock start alignment (radio stays quiet while waiting).
-                if end_reason is None and start_at_unix_ms is not None:
+                if end_reason is None and start_s is not None:
                     def _poll_start_wait() -> bool:
-                        _drain_socket(0)
+                        _drain_socket(_pre_slot_min_slot())
                         if _heartbeat_stale(clock()):
                             _mute_now()
                             return True
                         return False
 
                     if _wait_for_start_at(
-                        float(start_at_unix_ms) / 1000.0,
+                        start_s,
                         clock=clock,
                         wall_clock=wall_clock,
                         sleep=sleep,
@@ -1264,7 +1309,7 @@ def run_closed_loop(
 
                 if end_reason is None:
                     _check_stop_and_deadline()
-                    _drain_socket(0)
+                    _drain_socket(_pre_slot_min_slot())
                     if _heartbeat_stale(clock()):
                         _mute_now()
                         end_reason = "controller_lost"
@@ -1273,8 +1318,7 @@ def run_closed_loop(
                             radio.tx_hardwaregain_chan0 = float(tx_gain_db)
                         t_run_start = clock()
                         t_run_wall_s = float(wall_clock())
-                        if start_at_unix_ms is not None:
-                            start_s = float(start_at_unix_ms) / 1000.0
+                        if start_s is not None:
                             start_error_us = round((t_run_wall_s - start_s) * 1_000_000.0, 3)
                             # Anchor slot 0 on the shared start time, not on when this worker finished its own setup
                             # (start wait, TX gain write): radios started with one start_at_unix_ms then share one
@@ -1289,8 +1333,9 @@ def run_closed_loop(
                         while slot_idx < max_slots:
                             s = slot_idx
                             scheduled_s = t_run_start + s * period_s
+                            drain_floor = max(s, _pre_slot_min_slot()) if s == 0 else s
                             actual_s, lost = _wait_for_target_monotone(
-                                scheduled_s, check_heartbeat=True, min_slot=s, flush_csv=True
+                                scheduled_s, check_heartbeat=True, min_slot=drain_floor, flush_csv=True
                             )
                             if lost:
                                 end_reason = "controller_lost"
@@ -1800,6 +1845,9 @@ def run_plan(
         raise ValueError("TX is disabled on this device (receive-only)")
     if has_tx and limits.tx_allowed_channels is not None and 0 not in limits.tx_allowed_channels:
         raise ValueError("TX channel 0 is not allowed on this device")
+    tx_allowed = limits.tx_enabled and (
+        limits.tx_allowed_channels is None or 0 in limits.tx_allowed_channels
+    )
 
     detector = _prepare_detector(raw_waveforms, slot_samples) if detect_enabled else None
 
@@ -1876,16 +1924,19 @@ def run_plan(
                     channels=channels,
                     clock=clock,
                     check_stop=_check_stop_and_deadline,
+                    use_tx=has_tx,
+                    tx_allowed=tx_allowed,
+                    park_tx_lo=limits.park_tx_lo,
                 )
 
                 # Always tune onto a validated channel BEFORE raising TX gain.
                 _check_stop_and_deadline()
                 initial_chan = next((ch for _, ch, _ in parsed_tokens if ch is not None), 0)
                 tune_rx(initial_chan)
-                tune_tx(initial_chan)
-                # Prime the IIO TX buffer with one muted zero buffer so the first scheduled TX
-                # does not incur buffer-creation latency (~15-17 ms on PoE Plutos).
                 if has_tx:
+                    tune_tx(initial_chan)
+                    # Prime the IIO TX buffer with one muted zero buffer so the first scheduled TX
+                    # does not incur buffer-creation latency (~15-17 ms on PoE Plutos).
                     _check_stop_and_deadline()
                     radio.tx(np.zeros(slot_samples, dtype=np.complex64))
                     _check_stop_and_deadline()

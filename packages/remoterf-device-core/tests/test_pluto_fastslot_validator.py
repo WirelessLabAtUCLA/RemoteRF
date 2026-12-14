@@ -61,6 +61,8 @@ def _limits(**overrides) -> dict:
     if any(k in overrides for k in ("tx_min_freq", "tx_max_freq", "tx_allow", "tx_deny",
                                     "rx_min_freq", "rx_max_freq", "rx_allow", "rx_deny")):
         base.pop("_freq_limits", None)
+    if any(k in overrides for k in ("tx_min_freq", "tx_max_freq", "tx_allow", "tx_deny")) and "park_tx_lo" not in overrides:
+        base.pop("park_tx_lo", None)
     return base
 
 
@@ -1455,3 +1457,66 @@ def test_h3_4_closed_loop_peers_prefix_length_floor_and_loopback():
             adapter_options={"closed_loop_peers": [peer]},
         )
         assert norm["controller"]["host"] == host
+
+
+def test_c2_park_tx_lo_parsing_defaults_and_serialization():
+    from remoterf_device_core.drivers.adalm_pluto.lockout_keys import parse_lockouts
+
+    # Default park_tx_lo when no lockouts are configured is 915 MHz and roundtrips.
+    hw_lim = parse_device_limits(None)
+    assert hw_lim.park_tx_lo == 915e6
+    hw_ser = serialize_device_limits(None)
+    assert hw_ser["park_tx_lo"] == 915e6
+    assert parse_device_limits(hw_ser) == hw_lim
+
+    # Receive-only lockouts from parse_lockouts preserve tx_enabled=False and park_tx_lo.
+    rx_only_lockouts = parse_lockouts({"tx_enabled": False, "rx_allow": [[1_089_000_000, 1_091_000_000]]})
+    assert rx_only_lockouts is not None
+    parsed_rx = parse_device_limits(rx_only_lockouts)
+    assert parsed_rx.tx_enabled is False
+    assert parsed_rx.park_tx_lo == 915e6
+    ser_rx = serialize_device_limits(rx_only_lockouts)
+    assert ser_rx["tx_enabled"] is False
+    assert ser_rx["park_tx_lo"] == 915e6
+    assert parse_device_limits(ser_rx) == parsed_rx
+
+    # Explicit park_tx_lo on a TX-disabled device is carried through serialization.
+    ser_custom = serialize_device_limits({
+        "tx_enabled": False,
+        "rx_allow": [[1_089_000_000, 1_091_000_000]],
+        "park_tx_lo": 2_440_000_000,
+    })
+    assert ser_custom["park_tx_lo"] == 2_440_000_000
+    assert parse_device_limits(ser_custom).park_tx_lo == 2_440_000_000
+
+    # Explicit TX range without park_tx_lo computes lockout default midpoint and roundtrips.
+    ism24 = {"tx_min_freq": 2_400_000_000, "tx_max_freq": 2_483_500_000, "tx_max_gain_db": -10.0}
+    parsed_24 = parse_device_limits(ism24)
+    assert parsed_24.park_tx_lo == 2_441_750_000.0
+    ser_24 = serialize_device_limits(ism24)
+    assert ser_24["park_tx_lo"] == 2_441_750_000.0
+    assert parse_device_limits(ser_24) == parsed_24
+
+    # Fully denied TX range on a receive-only device falls back to 915 MHz and roundtrips.
+    denied_rx = {
+        "tx_allow": [[902e6, 928e6]],
+        "tx_deny": [[900e6, 930e6]],
+        "tx_max_gain_db": -10.0,
+        "tx_enabled": False,
+    }
+    parsed_denied = parse_device_limits(denied_rx)
+    assert parsed_denied.park_tx_lo == 915e6
+    assert parse_device_limits(serialize_device_limits(denied_rx)) == parsed_denied
+
+    # Malformed or out-of-range park_tx_lo fails closed.
+    for bad_limits in (
+        {"park_tx_lo": True},
+        {"park_tx_lo": "915e6"},
+        {"park_tx_lo": float("nan")},
+        {"park_tx_lo": 50e6},
+        {"park_tx_lo": 6.1e9},
+        {"tx_enabled": False, "park_tx_lo": 150e6},
+        {"tx_min_freq": 2_400_000_000, "tx_max_freq": 2_483_500_000, "tx_max_gain_db": -10.0, "park_tx_lo": 915e6},
+    ):
+        with pytest.raises(ValueError, match="park_tx_lo"):
+            parse_device_limits(bad_limits)

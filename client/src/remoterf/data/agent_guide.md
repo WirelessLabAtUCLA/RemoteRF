@@ -178,7 +178,7 @@ Profiles, actions, and config keys (`remoterf.integrations.App`, `actions`: `hea
     otherwise it falls back to normal LO tuning (`fastlock: false`).
   - `sample_rate` (Hz): default `2_000_000`; range `521e3..min(61.44e6, device max_sample_rate)` (default cap `20e6`).
   - `slot_samples` (int complex samples): default `4096`; range `512..65536` (and `<= tx_max_buffer_samples` if set).
-  - `slot_period_us` (µs): in `slotted`, positive finite number `>= slot_samples / sample_rate` (µs), default
+  - `slot_period_us` (µs): in `slotted`, positive finite number `>= slot_samples * 1e6 / sample_rate` (µs), default
     `ceil(slot_samples * 1_000_000 / sample_rate)`; in `closed_loop`, exact integer `1..2^32-1` satisfying the RX/TX window
     fractions below, auto-sized if omitted.
   - `tx_gain_db` (dB): default `-89.75` (muted); range `[-89.75, tx_max_gain_db]` (max `0.0`, AD9361 `0.25 dB` step grid).
@@ -210,9 +210,9 @@ Profiles, actions, and config keys (`remoterf.integrations.App`, `actions`: `hea
     supports MCS `0` (BPSK), `1` (QPSK), `2` (16-QAM), payload `0..255` bytes, CRC-16. Both `slot_samples` and `rx_samples`
     must be `>= 122 * sps` (shortest 0-byte 16-QAM frame).
   - `rx_samples` (int, RX capture window for `listen` slots): default `slot_samples`, range `256..65536`; must satisfy
-    `rx_samples / sample_rate <= 50%` of `slot_period_us`.
+    `rx_samples * 1e6 / sample_rate` (µs) `<= 50%` of `slot_period_us`.
   - `tx_offset_us` (µs, TX start offset within a slot): default `0`, range `[0, 2^32-1]`; must satisfy
-    `tx_offset_us + slot_samples / sample_rate <= 70%` of `slot_period_us`.
+    `tx_offset_us + slot_samples * 1e6 / sample_rate` (µs) `<= 70%` of `slot_period_us`.
   - `power_levels_db` (list of `1..4` floats in `[-30.0, 0.0]`): default `[0.0]` (digital IQ scaling below `tx_gain_db`).
   - `heartbeat_ms` (int ms): range `50..closed_loop_heartbeat_max_ms` (operator cap `50..5000`, default cap `1000`), default
     `min(250, closed_loop_heartbeat_max_ms)`. Missing fresh authenticated datagrams beyond `heartbeat_ms` mutes TX
@@ -243,7 +243,7 @@ Artifacts and diagnostics:
   - Radios started with the same `start_at_unix_ms` share one slot grid; `start_error_us` is how late this worker was,
     and slots it already missed are skipped (`late_skip`).
   - A burst leaves the antenna about 2 ms after `tx()` is called (network push + DMA); a capture starts within about
-    0.5 ms of `rx()` and spans `rx_samples / sample_rate`.
+    0.5 ms of `rx()` and spans `rx_samples / sample_rate` s (`rx_samples * 1e6 / sample_rate` µs).
   - A FastLock hop (`retune_us`) costs about 1.3-1.6 ms over the network and happens inside the slot before the radio
     call. In `closed_loop` the TX also builds its frame before waiting for `tx_offset_us`, so it transmits at the later
     of `tx_offset_us` and retune + build: the TX row's `call_us` shows when it really did.
@@ -252,7 +252,7 @@ Artifacts and diagnostics:
     retune + 2 x window + demod + 1 ms under `slot_period_us`, or listen slots start late and frames fall outside the window.
   - Working `closed_loop` settings: `rx_samples=10000` (5 ms), `tx_offset_us` 1000-3000, 20 ms slots on an x86 lab
     server and 30 ms on a Pi 4 host. To place `tx_offset_us`, compare `frame_at_us` with the window
-    `[call_us, call_us + rx_samples / sample_rate]` on the RX rows.
+    `[call_us, call_us + rx_samples * 1e6 / sample_rate]` (µs) on the RX rows.
 - Reading timing flags:
   - `overrun` (`1` in CSV, summed in summary `overruns`): slot work finished past `scheduled_s + slot_period_us`; widen
     `slot_period_us` or reduce `slot_samples`/`rx_samples`.
