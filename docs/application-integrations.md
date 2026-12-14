@@ -13,17 +13,23 @@ opening. Starts require explicit operator enablement in `integrations.json`; a
 caller cannot supply it through RPC. Implementation and deterministic tests are
 not deployment approval or hardware qualification.
 
-The current activation scope is one serial-addressed, lab-local plain `usrp`.
-Host-attached integrations return `unsupported_host`; Phaser and ambiguous or
-composite selectors cannot activate applications. Their existing native routes
-remain supported. Host integration execution is deferred. The bundled OAI gNB/UE
-adapter and opt-in user code (below) are for internal testing only.
+The current activation scope covers serial-addressed, lab-local plain `usrp`,
+lab-local PoE `adalm_pluto`, and configured host-attached PoE `adalm_pluto`
+radios. Unconfigured host devices and host-attached USRPs return
+`unsupported_host`; USB (non-PoE) Plutos, `adalm_pluto_mimo`, `pluto_phaser`,
+`usrp_phaser`, and ambiguous or composite selectors cannot activate
+applications. Their existing native routes remain supported. Host-attached
+USRP execution remains deferred. The bundled OAI gNB/UE adapter and opt-in user
+code (below) are for internal testing only.
 
-## Public API on the existing USRP root
+## Public API on the existing radio root
 
 All seven methods accept one required `request: dict` and return a plain dictionary.
-They use existing Dynamic v2 Invoke transport and the owning `MultiUSRP` session;
-there is no second token-taking root or independent application reservation.
+They use existing Dynamic v2 Invoke transport on the owning `MultiUSRP` or
+`adi.Pluto` session; there is no second token-taking root or independent
+application reservation. `remoterf.integrations.App` wraps either root directly
+(opening a Dynamic v2 session over the owning reservation token for v1 `Pluto`
+client objects).
 
 | Method | Request fields | Result |
 |---|---|---|
@@ -156,8 +162,12 @@ does not modify stock USRP manifests, transport dispatch or client generation.
 
 Construction must be side-effect free. Frozen `Context` supplies `device_id`,
 `device_type`, `generation`, an owned `work_dir`, cancellation event, trusted
-`selector` (currently the exact serial), and owner-bound `processes`. It contains
-no reservation token or native UHD object. Never take another device selector,
+`selector` (`{"serial": "..."}` for USRP, `{"serial": "<hex>", "uri": "ip:<ip>"}`
+for PoE Pluto), optional read-only `device_limits` (frozen parsed Pluto lockouts
+from `devices.yml`, or `None` for USRPs and devices with no lockouts; never
+settable from remote requests), read-only `adapter_options` (frozen per-adapter
+mapping from operator `integrations.json`, `{}` when absent), and owner-bound `processes`. It contains no
+reservation token or native radio object. Never take another device selector,
 executable, arbitrary environment or file path from an unvalidated remote input.
 
 Use `context.processes.launch(argv, env=..., cwd=context.work_dir)` with an
@@ -335,12 +345,14 @@ This example stays disabled:
   "enabled": false,
   "manifests": ["integrations/acme_receiver.json"],
   "devices": {
-    "7": {"serial": "EXACT_SERIAL", "integrations": ["org.acme.receiver"]}
+    "7": {"serial": "EXACT_SERIAL", "integrations": ["org.acme.receiver"]},
+    "101": {"device_type": "adalm_pluto", "serial": "104473b80a160019efff2c005a01be9b75", "integrations": ["org.acme.pluto_app"]}
   },
   "cgroup_root": "/sys/fs/cgroup/operator-delegated/remoterf",
   "limits": {"org.acme.receiver": {"memory_mib": 1024, "max_pids": 256,
                                    "start_timeout_s": 120, "action_timeout_s": 60}},
-  "user_code": []
+  "user_code": [],
+  "adapter_options": {}
 }
 ```
 
@@ -353,6 +365,16 @@ scope stop each get `stop_timeout_s`, so cleanup's deadline is twice it). A clea
 its deadline keeps the radio fenced. A malformed entry disables
 integrations. Entries for undeclared IDs are validated and ignored. Limits are
 read at startup and apply to scopes created afterwards.
+
+Optional top-level `adapter_options` maps integration IDs to arbitrary plain JSON
+objects (`<= 64` entries, each compact JSON encoding `<= 4096` bytes; invalid
+entries — including reserved protocol keys, excessive nesting, or over-budget
+entries — fail closed with `invalid_configuration`, and valid entries for
+undeclared integration IDs are ignored). `integrations.json` allows up to
+384 KiB on disk to accommodate up to `64 x 4096 B` of `adapter_options` while
+all other fields remain within the 64 KiB cap. The core framework does not
+interpret the contents; it passes a deeply read-only copy to the adapter as
+`Context.adapter_options` (`{}` when absent) on both lab and host paths.
 
 Optional top-level `user_code` lists integration IDs (default empty) whose
 adapters may run caller-supplied code; adapters receive it as the frozen
@@ -373,16 +395,22 @@ process owners still block unsafe startup even if configuration/package files
 were removed. Disabled configuration with no unresolved owner adds no selector
 restrictions to existing raw inventories.
 
-For activation, configured gids must match inventory serials. Every alias of a
-configured physical serial shares one durable gate. Broad/address/composite or
-Phaser selectors are rejected while this mapping is active because overlap
-cannot be ruled out. Changes to the installed physical alias mapping require a
-drained restart; inventory reload cannot introduce an unfenced alias. An active
-native session, legacy inventory object, child handle, worker, opening alias or
-unfinished cleanup prevents handoff before existing UHD resources are released.
-Audit the entire inventory before activation: even an unrelated broad/address/
-composite USRP or Phaser record can make the enabled mapping fail with
-`ambiguous_hardware`. The disabled, owner-free path keeps its existing behavior.
+For activation, configured gids must match inventory serials. USRP entries omit
+`device_type` (or specify `"usrp"`); PoE Pluto entries specify
+`"device_type": "adalm_pluto"` with the hex serial (normalized lowercase to
+`adalm_pluto:serial:<serial>`). Only `adalm_pluto` rows with `poe: true`, a hex
+`serial`, an IPv4 `ip`, and allowed keys (`serial`, `poe`, `ip`, `poe_port`,
+`poe_switch`, `poe_user`, and valid Pluto lockout keys) qualify; USB Plutos,
+`adalm_pluto_mimo`, and `pluto_phaser` never qualify. Every alias of a
+configured USRP serial shares one durable gate, and broad/address/composite or
+USRP Phaser selectors are rejected while a USRP mapping is active. If a
+configured PoE Pluto shares its serial or IPv4 address with any other inventory
+row, mapping fails with `ambiguous_hardware`. Changes to the installed physical
+mapping, selector or limits require a drained restart; inventory reload cannot
+introduce an unfenced alias. An active native session, legacy inventory object,
+child handle, worker, opening alias or unfinished cleanup prevents handoff
+before existing native resources are released. Audit the entire inventory before
+activation. The disabled, owner-free path keeps its existing behavior.
 
 Operator enablement is the only activation gate: top-level `enabled: true`, the
 adapter manifest listed in `manifests`, and the integration ID listed for the
@@ -432,6 +460,139 @@ timeout records failure without pretending code stopped. Native reacquisition
 occurs only for still-valid authority and refreshes metadata/root generation.
 Radio settings and continuous timestamps are **not** preserved promises.
 
+### PoE ADALM-Pluto handoff and safe-park
+
+PoE Plutos require a physical power-off safe-park at every return to native
+control or recovery:
+
+- **Release (`release_native`)**: drops the lab's libiio context via
+  `PoePluto.release_context()` and detaches the session device **without**
+  cutting PoE power, leaving the powered radio ready for the sidecar.
+- **Restore and expiry safe-park (`restore_native` / expired cleanup)**: cuts
+  PoE power (`power_down()`) **first** to guarantee any AD9361 DDS tone or TX
+  buffer left running by a hung or killed sidecar is physically silenced, and
+  only then rebuilds the standby native session schema with configured lockouts.
+  If `power_down()` fails or reports `_power_off_failed`, cleanup raises
+  `recovery_required` and keeps the hardware owner unresolved rather than
+  returning the radio in an unknown TX state.
+- **Startup and offline recovery**: server startup reconciliation and offline
+  operator recovery (`remoterf_device_core.integrations.operator recover`) cut
+  PoE power for any unresolved `adalm_pluto:serial:<hex>` owner before ownership
+  can be cleared, failing closed if power-off cannot be verified.
+
+## Host-attached Plutos
+
+RemoteRF hosts (`remoteRF_host`) support application integrations for
+operator-configured PoE `adalm_pluto` radios attached directly to the host
+(for example, a Raspberry Pi driving PoE Plutos through a MikroTik hEX PoE
+switch). All other host devices — USRPs, `usrp_phaser`, `adalm_pluto_mimo`,
+`pluto_phaser`, USB Plutos, and unconfigured PoE Plutos — continue to advertise
+`application_integrations.enabled: false` (`reason: "unsupported_host"`) and
+return `unsupported_host` / `unsupported_device`.
+
+### Host configuration and state
+
+The host reads its own files under the host config root (`~/.config/remoterf/host`
+by default, or `$REMOTERF_CONFIG_DIR`):
+
+- `<host config root>/integrations.json`: identical schema and defaults to the
+  lab file. When both `integrations.json` and `<host config root>/db/integrations`
+  are absent, integrations remain disabled and the host opens no supervisor or
+  ownership journal.
+- `<host config root>/db/integrations`: host-local ownership journal and cgroup
+  process registry (`ownership/` and `processes/`).
+- `<host config root>/poe_switch_password`: PoE switch password file used both
+  by `PoePluto` and by host startup/operator recovery (falls back to
+  `<remoterf root>/poe_switch_password` when the config root is the standard
+  `.../remoterf/host` directory).
+- `<host config root>/devices.yml`: PoE Pluto entries follow the exact same
+  `inventory_pluto` rules as the lab (`device_type: adalm_pluto`,
+  `init: {serial: "<hex>", poe: true, ip: "<ipv4>", poe_port: "<port>"}` plus
+  optional `poe_switch`, `poe_user`, and Pluto lockout keys).
+
+### Forwarding, authority, and safe-park
+
+The lab server forwards all seven `integration_*` Dynamic v2 methods for host
+devices over the existing `HostDynamicV2Proxy` / host tunnel `Invoke` path,
+enforcing integration request and response wire validation (plain JSON, no
+mutations, no reserved protocol keys, and the 64 KiB / 540 KiB reply budgets).
+The maximum `integration_fetch` chunk (384 KiB raw, 524,288 base64 characters)
+fits cleanly inside both the 100 MiB lab↔host gRPC tunnel frame limit and the
+768 KiB Global relay frame limit.
+
+Reservation authority and function-tag policy remain lab-governed:
+
+- The host checks `_check_blocked_tags` before integration dispatch, enforcing
+  both lab-sent blocked tags (such as `TX`) and granted inverted tags (such as
+  `+SIDECAR`, which are default-deny unless explicitly granted via `granted_tags`
+  or master bypass).
+- Sidecars stop automatically when the reservation ends (`reservation_end`),
+  when a new holder starts (`reservation_start`), or when the host tunnel
+  disconnects; the host binding cuts PoE power (`power_down()`) before
+  releasing ownership or restoring native control, failing closed to
+  `recovery_required` on any power-off error.
+- On host startup, `initialize_integrations` runs before opening local devices,
+  cuts PoE power for any unresolved `adalm_pluto:serial:<hex>` owner, leaves
+  fenced radios offline during inventory reload, and fails closed if power-off
+  fails. Offline recovery inspects unresolved leases first and then recovers
+  each owner with the host paths and delegated cgroup root:
+
+```bash
+python -m remoterf_device_core.integrations.operator inspect \
+  --state-dir ~/.config/remoterf/host/db/integrations \
+  --cgroup-root <cgroup_root>
+
+python -m remoterf_device_core.integrations.operator recover \
+  --state-dir ~/.config/remoterf/host/db/integrations \
+  --cgroup-root <cgroup_root> \
+  --physical-id adalm_pluto:serial:<hex_serial> \
+  --lease <lease_id> \
+  --config-root ~/.config/remoterf/host
+```
+
+### Host Linux cgroup v2 requirement (user systemd)
+
+Just like the lab server, the host supervisor requires Linux cgroup v2 with an
+exclusive delegated subtree providing `pids` and `memory` controllers and
+`cgroup.kill`. When running `remoterf-host.service` as a lingering user service
+(`loginctl enable-linger <user>`), create a companion user unit with
+`Delegate=pids memory` (like the lab's `remoterf-integrations-cgroup.service`)
+that owns the delegated cgroup subtree and starts before `remoterf-host.service`:
+
+```ini
+# ~/.config/systemd/user/remoterf-integrations-cgroup.service
+[Unit]
+Description=Delegated cgroup v2 root for RemoteRF host integrations
+Before=remoterf-host.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Delegate=pids memory
+DelegateSubgroup=holder
+ExecStart=/bin/sh -c '\
+  cg="$(dirname "/sys/fs/cgroup$(awk -F: '\''$1=="0"{print $3}'\'' /proc/self/cgroup)")"; \
+  echo "+pids +memory" > "$cg/cgroup.subtree_control"; \
+  mkdir -p "$cg/apps"; \
+  echo "+pids +memory" > "$cg/apps/cgroup.subtree_control"'
+
+[Install]
+WantedBy=default.target
+```
+
+Then set `"cgroup_root"` in `~/.config/remoterf/host/integrations.json` to the
+resolved delegated subtree path (for example
+`/sys/fs/cgroup/user.slice/user-<uid>.slice/user@<uid>.service/app.slice/remoterf-integrations-cgroup.service/apps`,
+not a symlink — `CgroupSupervisor` opens `cgroup_root` with `O_NOFOLLOW`), and
+add `Requires=remoterf-integrations-cgroup.service` and
+`After=remoterf-integrations-cgroup.service` to `remoterf-host.service`.
+Verify that `cat <cgroup_root>/cgroup.subtree_control` lists both `pids` and
+`memory`, that `cat <cgroup_root>/cgroup.type` is `domain`, and that
+`remoterf-host.service` itself does **not** live inside `<cgroup_root>`.
+Keeping `remoterf-integrations-cgroup.service` separate with `RemainAfterExit=yes`
+preserves the cgroup root's kernel identity across `remoterf-host.service`
+restarts so startup reconciliation and offline recovery remain valid.
+
 Close invalidates public native handles immediately but retains real resources
 until active calls/workers end. A refused handoff leaves ordinary UHD usable.
 Raw-only reopen after a completed close error remains supported; unfinished
@@ -440,7 +601,7 @@ change applies even with integrations disabled. Legacy paths, master access,
 new opens and diagnostics must honor the same physical gate.
 
 Stop new starts before shutdown or rollback. Keep unresolved owners unavailable.
-Remove `limits` (or its timeout fields) and `user_code` from `integrations.json`
+Remove `limits` (or its timeout fields), `user_code`, and `adapter_options` from `integrations.json`
 before rolling back to an older server: it rejects the unknown keys and disables
 integrations.
 Do not delete journals, kill a PID copied from a file, or remove an adapter to
@@ -464,6 +625,170 @@ subsequent scope-close jobs, then
 refuses completion if ownership/cleanup remains unresolved. No timeout is a
 release assertion. Roll back code only after resources and journals are resolved.
 
+## Bundled Pluto fast-slot adapter (`org.remoterf.pluto_fastslot`)
+
+`remoterf-device-core` ships the PoE ADALM-Pluto millisecond-slot sidecar
+adapter (`remoterf_device_core.adapters.pluto_fastslot`):
+
+- **Integration ID:** `org.remoterf.pluto_fastslot` (`version: 0.1.0`,
+  `contract_version: 0.1`)
+- **Factory:** `remoterf_device_core.adapters.pluto_fastslot:create_adapter`
+- **Device type:** `adalm_pluto` (configured PoE Plutos only; USB, static-IP,
+  unconfigured, MIMO, and Phaser Plutos are refused)
+- **Profiles:** `slotted`, `closed_loop`
+- **Actions:** `health`, `run`
+
+To locate the installed `integration.json` manifest path in the server or host
+Python environment for `integrations.json`'s `"manifests"` array:
+
+```bash
+python -c "import pathlib, remoterf_device_core.adapters.pluto_fastslot as m; print(pathlib.Path(m.__file__).with_name('integration.json'))"
+```
+
+List that absolute path (or a copy under the config directory) in `"manifests"`,
+and add `"org.remoterf.pluto_fastslot"` to the PoE Pluto entry's `"integrations"`
+list under `"devices"`. Any Pluto lockout keys configured in `devices.yml` are
+passed to the adapter as frozen `device_limits` (invalid lockout configurations
+fail closed with `invalid_configuration`).
+
+### Operator `adapter_options` for `org.remoterf.pluto_fastslot`
+
+Unknown keys or invalid values under `"adapter_options": {"org.remoterf.pluto_fastslot": {...}}`
+fail closed with `invalid_configuration`:
+
+| Option | Type / range | Default | Purpose |
+|---|---|---|---|
+| `tx_duty_max_per_100` | int `1..100` | `50` | Maximum TX bursts allowed in any rolling `100 * slot_period` window across both profiles (persisted across runs per worker process). |
+| `closed_loop_peers` | list of `<= 16` IPv4/IPv6 CIDR strings | `[]` | Allowed remote UDP controller CIDRs; empty refuses `closed_loop` with `closed_loop_disabled`; `/0`, IPv4 prefixes shorter than `/8`, IPv6 prefixes shorter than `/16`, and non-unicast/dead CIDRs (multicast, unspecified `/32`/`/128`, `0.0.0.0/8`, IPv4 reserved, IPv6 link-local, IPv4-mapped IPv6) fail closed with `invalid_configuration`. Loopback CIDRs (`127.0.0.0/8`, `127.0.0.1/32`, `::1/128`) are allowed for controllers running on the same machine. |
+| `closed_loop_heartbeat_max_ms` | int `50..5000` | `1000` | Upper bound on run-configured `heartbeat_ms` dead-man timeout. |
+
+### `run` action parameters, rolling TX duty cap, start alignment, and gain-first quiet
+
+- **`run` action parameters (per profile):** `run` accepts an optional parameter
+  object. In `slotted`, `run` accepts optional `repeat` and `start_at_unix_ms`
+  (`null` clears any pending startup timestamp). In `closed_loop`, `run` accepts
+  optional `max_slots` and `start_at_unix_ms` (`null` clears any pending startup
+  timestamp) and rejects `repeat`. `health` accepts no parameters.
+- **Rolling TX duty cap and late-slot skip (both profiles):** Effective cap is
+  `min(operator tx_duty_max_per_100, run config tx_duty_max_per_100 if given)`.
+  In `slotted`, the validator pre-checks every 100-slot window across
+  `schedule x repeat` (counting `l` LBT tokens as potential TX) and refuses
+  violations with an error mentioning `tx_duty`. At runtime in both profiles,
+  the long-lived worker process keeps one persistent monotonic TX burst start
+  timestamp tracker across runs; a TX is allowed only if fewer than `cap` bursts
+  started within the last `100 * slot_period` of the current run (so inter-run
+  gaps count as idle automatically, while back-to-back runs cannot defeat the
+  cap). Any blocked TX becomes an idle slot with CSV reason `duty_blocked` and
+  increments `duty_blocked`. If a slot would start more than one full
+  `slot_period_us` late (for example after an `iiod` stall), the worker skips
+  ahead to the current slot index instead of catching up and bunching TX:
+  skipped slots are written to the CSV as `idle` with reason `late_skip`
+  (preserving `row count == slots`), counted in `late_skipped`, and in
+  `closed_loop` any queued decisions for skipped slots are dropped.
+- **Start alignment (`start_at_unix_ms`):** Optional positive integer Unix
+  timestamp in milliseconds for both profiles (also accepted as a `run` action
+  parameter, where `null` clears it). It is not re-checked against the wall clock
+  during `integration_start` or worker startup (avoiding races with cold PoE
+  boot); if supplied at `integration_start`, it is held once for the first `run`
+  and never persists across subsequent runs. At `run` admission it is refused if
+  already passed, more than 60 s in the future, or if the wait together with the
+  planned slots (and the 5 s `HELLO` handshake bound in `closed_loop`, taking
+  `max(5 s, start_wait_s)`) exceeds `action_timeout_s - 5 s`. While waiting, TX
+  gain stays muted at `-89.75 dB` and stop/deadline/parent (and heartbeat in
+  `closed_loop`) checks keep running; the worker uses coarse slices (`<= 10 ms`)
+  until ~3 ms before the target and then short sleeps (`<= 0.5 ms`) and a brief
+  spin so slot-0 alignment error is typically `< 0.5 ms`. After the wait, TX
+  gain is raised only for transmitting runs (no redundant mute write on RX-only
+  runs) and slot-0 start time and wall-clock `start_error_us` are measured at
+  the actual slot-0 start after raising TX gain.
+- **Gain-first quiet on every exit:** On stop request, deadline, parent exit,
+  SIGTERM, hardware error, or controller loss, the worker writes
+  `tx_hardwaregain_chan0 = -89.75 dB` first, then disables DDS and cyclic TX,
+  then destroys buffers, while PoE safe-park and ownership recovery paths remain
+  unchanged.
+
+### `closed_loop` profile and UDP control protocol
+
+`closed_loop` runs a hardware-timed slot loop whose per-slot action (`idle`,
+`listen`, or `tx` using the built-in burst PHY `adapters/pluto_fastslot/phy.py`)
+is supplied by an authenticated remote UDP controller.
+
+- **Configuration keys:** `sample_rate`, `slot_samples`, `channels`, `tx_gain_db`,
+  `rx_gain_db` (same rules and lockouts as `slotted`), `slot_period_us` (exact
+  integer microseconds `1..2^32-1`, matching the wire `u32` in `HELLO`; auto-sized
+  if omitted), `sps` (int `2..16`, default `4`), `rx_samples` (int `256..65536`,
+  default `slot_samples`, RX capture window for `listen` slots), `tx_offset_us`
+  (number `>= 0`, default `0`, TX burst start offset into the slot so a short TX
+  burst can sit inside a wider RX window across independently clocked Plutos;
+  stop/heartbeat checks continue during the wait), `power_levels_db` (1–4 floats
+  in `[-30, 0]`, default `[0]`, digital IQ scaling only so peak amplitude stays
+  `<= 16384 * 10^(p/20)`), `max_slots` (`1..200000`, bounded together with
+  `max(5 s HELLO, start_wait_s)` by `action_timeout_s - 5 s`), `controller`
+  (`{"host": "<IPv4/IPv6 unicast literal>", "port": 1024..65535, "key_b64": "<32 B base64>"}`),
+  `heartbeat_ms` (`50..closed_loop_heartbeat_max_ms`, default
+  `min(250, closed_loop_heartbeat_max_ms)`), `default_action` (`"listen"|"idle"`,
+  default `"listen"`), and optional `tx_duty_max_per_100` and `start_at_unix_ms`.
+  - **Minimum burst fit:** Both `slot_samples` and `rx_samples` must be at least
+    `phy.frame_samples(0, MCS_16QAM, sps)` (`122 * sps`, the shortest 0-byte PHY
+    frame).
+  - **Measured network-Pluto slot-window limits:** On network-attached (`iiod`)
+    Plutos, FastLock channel hops cost ~1.3 ms per slot and RX captures beyond
+    half a slot overrun 10 ms slots. `closed_loop` therefore requires
+    `rx_samples / sample_rate <= 50%` of `slot_period_us` and
+    `tx_offset_us + slot_samples / sample_rate <= 70%` of `slot_period_us`.
+  - **Controller host validation:** `controller.host` must be a usable unicast IP
+    literal matching `closed_loop_peers` (loopback `127.0.0.1` / `::1` is
+    allowed when matching a configured loopback peer CIDR for a controller on
+    the same machine); unspecified, multicast, broadcast
+    (including the network and broadcast addresses of any matching IPv4 peer CIDR
+    with `prefixlen < 31`), `0.0.0.0/8`, reserved, IPv6 link-local, and
+    IPv4-mapped IPv6 addresses are refused even inside a broad operator CIDR.
+    Hosts outside `closed_loop_peers` are refused with `closed_loop_peer_denied`;
+    empty `closed_loop_peers` refuses with `closed_loop_disabled`.
+- **Wire protocol (`remoterf_device_core.adapters.pluto_fastslot.control`, stdlib only):**
+  Little-endian UDP datagrams `<= 600` bytes framed as
+  `b"RRFS" | version(1) | type | run_nonce(8 B) | body | HMAC-SHA256[:16]`.
+  Messages: `HELLO` (type 1, sent every 100 ms up to 5 s; silence ends run with
+  `controller_unreachable` and zero RF), `OBS` (type 2, sent immediately after
+  each slot's radio operation before deferred CSV/bookkeeping; carries per-slot
+  telemetry and optional decoded frame; per-slot reason `missed_decision` flags
+  slots that started without a decision), `DECISION` (type 3,
+  `{counter u64, for_slot u32, act u8, ch u8, mcs u8, pwr_idx u8, link_id u8, kind u8, seq u16, len u8, payload}`,
+  addressed to an explicit future slot within `0..1024` slots ahead; valid
+  `DECISION` datagrams arriving for an already-started slot within the last
+  1024 slots are dropped and counted in `late_decisions`), `KEEPALIVE` (type 4,
+  `{counter u64}`), and `END` (type 5,
+  `{end_reason u8, slots u32, late_decisions u32}`).
+  Every controller-to-worker message (`DECISION` and `KEEPALIVE`) carries a
+  strictly increasing per-run `u64` `counter` covered by the HMAC: the worker
+  drops any datagram whose `counter` is `<=` the highest seen this run (only a
+  strictly higher counter refreshes the heartbeat, and a `DECISION` only
+  replaces an earlier one for the same slot if its counter is higher).
+  Freshness uses the kernel receive timestamp (`SO_TIMESTAMPNS` via `recvmsg` on
+  Linux, compared against `time.time()`) where available and drain time
+  otherwise; any datagram older than `heartbeat_ms` on arrival in the loop is
+  dropped and does not refresh the heartbeat.
+  Invalid source address, size, framing, nonce, non-finite `inf` telemetry,
+  replayed/reordered counter, stale receive timestamp, or HMAC datagrams are
+  dropped and counted in `bad_datagrams`.
+- **Dead-man mute:** Before every TX (including during any `tx_offset_us` wait)
+  and at every slot/wait slice — including the final slot's playout wait — if
+  `now - last_valid_datagram > heartbeat_ms`, the worker immediately writes
+  TX gain `-89.75 dB`, stops transmitting, runs `quiet_radio`, sends `END`, and
+  publishes the CSV and summary with `end_reason: "controller_lost"`.
+- **Artifacts and summary:** CSV columns are `slot,start_us,action,reason,ch,mcs,pwr_idx,payload_len,energy_dbfs,rx_ok,snr_db,decision_lead_us,duty_in_window,retune_us,overrun,rx_us,demod_us,obs_sent_us`
+  (`rx_us` records the `radio.rx()` capture duration and `demod_us` records `phy.demodulate()` duration on `listen` slots, empty on `tx`/`idle`; `obs_sent_us` records slot start to OBS send on executed slots, empty on `late_skip`; `retune_us` records per-direction LO/FastLock retune time).
+  Summary includes `slots`, `tx`, `listen`, `idle`, `decision_missed`,
+  `late_decisions`, `duty_blocked`, `invalid_decisions`, `rx_ok`, `bad_datagrams`, `end_reason`,
+  `slot_period_us_p50`, `slot_period_us_p99`, `slot_period_us_max`, `overruns`,
+  `late_skipped`, `retune_us_p50`, `retune_us_p99`, `rx_us_p50`, `rx_us_p99`,
+  `demod_us_p50`, `demod_us_p99`, `obs_sent_us_p50`, `obs_sent_us_p99`,
+  `fastlock`, `start_error_us`, and `artifacts`.
+
+Adding the `closed_loop` profile updates only the adapter manifest
+(`integration.json`); neither the v1 nor v2 `adalm_pluto` schema hash in
+`schemas.json` changes.
+
 ## Wire and resource bounds
 
 The integration boundary validates raw JSON **before** the existing UHD
@@ -479,7 +804,7 @@ are rejected. Normal UHD codecs and streaming remain on their existing paths.
 | Full encoded protobuf Invoke request | 144 KiB (147,456 B), 75% of the 192 KiB Global relay request frame |
 | Plain object request / reply | 128 KiB request envelope; 64 KiB replies; exact built-in JSON types, signed 64-bit integers, finite floats, valid Unicode |
 | Payload shape | 16 levels, 4,096 value nodes; lists are allowed; no bytes, NumPy/native arrays, tuples or conversion hooks |
-| Manifest / registry / device declarations | 16 KiB per manifest; 64 entries each; operator files 64 KiB |
+| Manifest / registry / device declarations | 16 KiB per manifest; 64 entries each; operator files 64 KiB (`integrations.json` up to 384 KiB for `adapter_options`; non-`adapter_options` fields stay within 64 KiB) |
 | Discovery | At most 8 rows and 48 KiB before envelope headroom; cursor pagination |
 | Cached adapter status / action result | 48 KiB each; native refresh metadata 12 KiB |
 | Retained controller bindings / runtime operations / action records | 16 / 16 / 64; completed retry outcomes still count |
@@ -500,19 +825,37 @@ bounds, not measured production capacity, latency or isolation guarantees.
 
 ## Version and schema migration gate
 
-Release versions are core `0.1.8`, server `1.7.24`, host `1.3.10` and client
-`2.13.14`; server/host pin that core. The stock schemas and hashes are unchanged
-from core `0.1.7`. The four stock hashes below were approved on
-production Global on 2026-11-12 before release. USRP driver `0.0.9` and Phaser driver `0.1.2` include
-the generic root methods, including `integration_fetch`, in v2; no new protobuf method or OAI class is required.
-Both **v1 and v2 stock hashes change**, including the v1 version metadata:
+Current package versions are core `0.1.26`, server `1.7.54`, host `1.3.30`, and
+client `2.13.32`; server and host pin `remoterf-device-core==0.1.26`.
+
+The `usrp` (`0.0.9`) and `usrp_phaser` (`0.1.2`) v1/v2 stock hashes below were
+approved on production Global on 2026-11-12 (superseding `0.0.8`/`0.1.1`,
+`7276bf3a…`/`61ba38ea…` v2) and are unchanged here. `adalm_pluto` remains at
+driver version `0.0.5` with its **unchanged** v1 schema and hash (`93097fbb…`)
+so existing v1 Pluto clients continue working without re-approval or driver
+updates; only the new opt-in `adalm_pluto` v2 integration schema hash
+(`52f1fb90…`) is added and must be approved on Global before any rollout using
+it. `DynamicControlV2.GetSchema` returns non-UHD (`family != "uhd-python"`) v2
+schemas only when the request advertises `"2.0+integrations"`. All other stock
+driver hashes (`adalm_pluto_mimo`, `pluto_phaser`, etc.) are unchanged.
 
 | Driver | v1 | v2 |
 |---|---|---|
-| `usrp` | `sha256:f147c4398ef70624a877ddb0621ec9403c1f96418c56e275113cccbf76ab8b08` | `sha256:be1ffefaf1a6141aba81e396e76eb30226f50f46fea9f0ebd9f06eb2c32f4500` |
-| `usrp_phaser` | `sha256:466fd13e04a6d69723b21f3bce16937b55c174ef290a1af4bf05c2943bf79499` | `sha256:be5641a96dc99c3b8eb874fb6ee67ad6ac9549d19e2beab46899ed80eee8e895` |
+| `adalm_pluto` (`0.0.5`) | `sha256:93097fbb33d6680473ccb681d1854d031702b216ebd9f35dfd03d58eea797ad5` | `sha256:52f1fb90c0bf9b9d93a96c8f1e2f93571329cc6f8a5e8813b47a354998632daa` |
+| `usrp` (`0.0.9`) | `sha256:f147c4398ef70624a877ddb0621ec9403c1f96418c56e275113cccbf76ab8b08` | `sha256:be1ffefaf1a6141aba81e396e76eb30226f50f46fea9f0ebd9f06eb2c32f4500` |
+| `usrp_phaser` (`0.1.2`) | `sha256:466fd13e04a6d69723b21f3bce16937b55c174ef290a1af4bf05c2943bf79499` | `sha256:be5641a96dc99c3b8eb874fb6ee67ad6ac9549d19e2beab46899ed80eee8e895` |
 
-These supersede the `0.0.8`/`0.1.1` hashes (`7276bf3a…`/`61ba38ea…` v2).
+Pluto sidecars are opt-in via the `+SIDECAR` function tag on every `adi.Pluto`
+integration method except `integration_stop` (`integration_start` and
+`integration_call` also retain `TX`). Inverted (`+`) tags are default-deny at
+every enforcement point (server v1/v2, host v1/v2, and direct path): by default
+only the built-in `admin` group (or the lab master token) can invoke Pluto
+sidecars; a non-LAN-only group granting the device can opt in with
+`--whitelist-tags SIDECAR` (`lan_only` groups never grant inverted tags, and
+`groups edit admin --lan-only` is refused), while `integration_stop` remains
+untagged and exempt from diagnostics holds so an active sidecar can always be
+stopped. Because v2 policy tags are server/host-only metadata excluded from
+`schema_digest`, adding `+SIDECAR` does not affect schema hashes.
 
 Review regenerated `schemas.json`, client snapshot/stub and schema hashes
 against the exact release build. Obtain required Global hash approvals **before

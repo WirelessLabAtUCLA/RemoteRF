@@ -53,10 +53,15 @@ from remoterf_device_core.drivers.usrp_phaser.usrp_phaser_schema import UsrpPhas
 from remoterf_device_core.idl import (
     BLOCK_ALL_TAG,
     DeviceSchema,
+    GRANT_ALL_TAG,
+    clean_granted_tags,
+    INVERTED_TAG_PREFIX,
     blocked_tag_message,
     find_blocked_tag,
     idl_expose,
+    is_inverted_tag,
     normalize_tags,
+    normalize_whitelisted_tags,
     v1_function_label,
     v1_method_name,
 )
@@ -109,6 +114,51 @@ class FunctionTagHelperTests(unittest.TestCase):
         self.assertEqual(v1_function_label("tx_lo", "SET"), "set_tx_lo")
         self.assertEqual(v1_function_label("tx_lo", "GET"), "get_tx_lo")
 
+    def test_inverted_tag_helpers_and_whitelist_normalization(self):
+        self.assertEqual(INVERTED_TAG_PREFIX, "+")
+        self.assertTrue(is_inverted_tag("+SIDECAR"))
+        self.assertTrue(is_inverted_tag(" +SIDECAR "))
+        self.assertTrue(is_inverted_tag("+a"))
+        for normal_or_bad in ("TX", "SIDECAR", "", "   ", "+", "+   ", None, 42):
+            self.assertFalse(is_inverted_tag(normal_or_bad), repr(normal_or_bad))
+
+        self.assertEqual(normalize_whitelisted_tags(None), ())
+        self.assertEqual(normalize_whitelisted_tags([]), ())
+        self.assertEqual(normalize_whitelisted_tags(()), ())
+        self.assertEqual(normalize_whitelisted_tags("SIDECAR"), ("SIDECAR",))
+        self.assertEqual(normalize_whitelisted_tags("+SIDECAR"), ("SIDECAR",))
+        self.assertEqual(normalize_whitelisted_tags("  +SIDECAR  "), ("SIDECAR",))
+        self.assertEqual(
+            normalize_whitelisted_tags(["+SIDECAR", "sidecar", "+Debug", "DEBUG"]),
+            ("SIDECAR", "Debug"),
+        )
+        self.assertEqual(
+            normalize_whitelisted_tags(("sidecar", "+SIDECAR")),
+            ("sidecar",),
+        )
+        for bad in ("", "   ", "+", " + ", "+ SIDECAR", "++SIDECAR", ["SIDECAR", ""], ["SIDECAR", "+"], ["SIDECAR", 1], 123, {"SIDECAR"}):
+            with self.assertRaises((TypeError, ValueError), msg=repr(bad)):
+                normalize_whitelisted_tags(bad)
+
+        for reserved in ("*", "+*", ["SIDECAR", "*"]):
+            with self.assertRaises(ValueError, msg=repr(reserved)):
+                normalize_whitelisted_tags(reserved)
+
+        # Inverted tags are default-deny: refused unless granted, whatever blocked_tags says.
+        for blocked in ((), None, ("TX",), ("+SIDECAR",), (BLOCK_ALL_TAG,)):
+            self.assertEqual(find_blocked_tag(("+SIDECAR",), blocked), "+SIDECAR", repr(blocked))
+            self.assertIsNone(find_blocked_tag(("+SIDECAR",), blocked, ("SIDECAR", "x")), repr(blocked))
+        self.assertIsNone(find_blocked_tag(("+SIDECAR",), (), ("sidecar",)))
+        self.assertIsNone(find_blocked_tag(("+SIDECAR",), (), ("+SIDECAR",)))
+        self.assertIsNone(find_blocked_tag(("+SIDECAR",), (), (GRANT_ALL_TAG,)))
+        self.assertEqual(find_blocked_tag(("+SIDECAR",), (), ("OTHER",)), "+SIDECAR")
+        self.assertEqual(find_blocked_tag(("TX", "+SIDECAR"), ("TX",), ("SIDECAR",)), "TX")
+        self.assertEqual(find_blocked_tag(("TX", "+SIDECAR"), (), ("OTHER",)), "+SIDECAR")
+        self.assertIsNone(find_blocked_tag(("TX",), (), ()))
+        for bad_granted in (None, "SIDECAR", 123, {"SIDECAR": 1}, ["SIDECAR", None], [""]):
+            self.assertEqual(find_blocked_tag(("+SIDECAR",), (), bad_granted), "+SIDECAR", repr(bad_granted))
+        self.assertEqual(clean_granted_tags(["+Sidecar", "sidecar", "*"]), ("Sidecar", "*"))
+        self.assertEqual(clean_granted_tags("SIDECAR"), ())
 
 class V1DecoratorTagTests(unittest.TestCase):
     def test_v1_tags_on_get_set_call_keep_schema_hash_and_json_unchanged(self):

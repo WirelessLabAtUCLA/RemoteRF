@@ -28,7 +28,14 @@ import threading
 from typing import Any, Iterable, Mapping
 
 from ..digest import schema_digest
-from .tags import normalize_tags
+from .tags import GRANT_ALL_TAG, INVERTED_TAG_PREFIX, is_inverted_tag, normalize_tags
+
+
+def _validate_declared_method_tags(tags: tuple[str, ...]) -> tuple[str, ...]:
+    for item in tags:
+        if is_inverted_tag(item) and item[len(INVERTED_TAG_PREFIX):].strip() == GRANT_ALL_TAG:
+            raise ValueError(f"reserved policy tag is not allowed on methods: {item!r}")
+    return tags
 
 _SCHEMA_TAGS_LOCK = threading.RLock()
 _SCHEMA_TAGS_BY_HASH: dict[str, dict[tuple[str, str], tuple[str, ...]]] = {}
@@ -168,7 +175,7 @@ def method(
 ) -> dict:
     if execution not in EXECUTION_KINDS:
         raise ValueError(f"unsupported execution kind: {execution!r}")
-    tags = normalize_tags(tag)
+    tags = _validate_declared_method_tags(normalize_tags(tag))
     out = {
         "name": str(name),
         "owner": str(owner),
@@ -268,8 +275,10 @@ def build_schema(
     tags_by_method: dict[tuple[str, str], tuple[str, ...]] = {}
     if inherited_tags:
         for key, raw_tags in inherited_tags.items():
-            normalized = normalize_tags(
-                raw_tags if isinstance(raw_tags, (str, list, tuple)) else list(raw_tags)
+            normalized = _validate_declared_method_tags(
+                normalize_tags(
+                    raw_tags if isinstance(raw_tags, (str, list, tuple)) else list(raw_tags)
+                )
             )
             if normalized:
                 tags_by_method[(str(key[0]), str(key[1]))] = normalized

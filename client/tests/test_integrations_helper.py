@@ -177,3 +177,111 @@ def test_refusal_on_status_poll_is_mapped_too():
     with pytest.raises(IntegrationError) as caught:
         app.status()
     assert caught.value.code == "unknown_operation"
+
+
+class FakePlutoRoot:
+    """Shape of v1 adi.Pluto(token): has token, no integration_* attributes."""
+
+    def __init__(self, token="pluto-tok", *, virtual=False):
+        self.token = token
+        self.virtual = virtual
+
+
+def test_app_works_on_v1_pluto_root_via_dynamic_v2_session(monkeypatch):
+    fake_radio = FakeRadio()
+    opened = []
+
+    class FakeV2Transport:
+        def __init__(self, *, token):
+            self.token = token
+            self.closed = []
+
+        def get_schema(self, token, *, include_integrations=False):
+            assert include_integrations is True
+            body = {
+                "schema_version": "2.0",
+                "device_type": "adalm_pluto",
+                "client_class": "Pluto",
+                "driver_version": "0.0.5",
+                "native_api": {"family": "pyadi-iio"},
+                "objects": [{"python_path": "adi.Pluto", "kind": "remote_handle"}],
+                "methods": [],
+            }
+            import hashlib
+
+            canonical = json.dumps(body, sort_keys=True, separators=(",", ":"))
+            return {**body, "schema_hash": "sha256:" + hashlib.sha256(canonical.encode()).hexdigest()}
+
+        def open_session(self, token, schema_hash):
+            opened.append((token, schema_hash))
+            return {"session_id": "pluto-sess", "device_handle": "pluto-root"}
+
+        def invoke(self, session_id, handle, method, args, *, overload_id):
+            assert (session_id, handle, overload_id) == ("pluto-sess", "pluto-root", "request")
+            return getattr(fake_radio, method)(args["request"]), {}
+
+        def close_session(self, session_id):
+            self.closed.append(session_id)
+            return True
+
+    transports = []
+
+    def make_transport(*, token):
+        t = FakeV2Transport(token=token)
+        transports.append(t)
+        return t
+
+    import importlib
+
+    monkeypatch.setattr(
+        importlib.import_module("remoterf.core.dynamic_v2_transport"),
+        "DynamicV2Transport",
+        make_transport,
+    )
+
+    pluto = FakePlutoRoot("pluto-tok")
+    app = App(pluto, "org.example.pluto_app", "rx", rate=2_000_000)
+    with app:
+        assert app.health(ping=1) == {"action": "health", "params": {"ping": 1}}
+        iq = app.capture(n=32)
+        assert iq.dtype == np.complex64 and len(iq) == 32
+    assert len(opened) == 1 and opened[0][0] == "pluto-tok"
+    assert fake_radio.released is True
+    assert transports[0].closed == ["pluto-sess"]
+
+
+def test_app_rejects_virtual_pluto_root():
+    with pytest.raises(IntegrationError) as caught:
+        App(FakePlutoRoot("virt", virtual=True), "org.example.pluto_app", "rx").start()
+    assert caught.value.code == "unsupported_device"
+
+
+def test_fetch_idl_keeps_v1_driver_for_pluto_integration_only_v2_schema(monkeypatch):
+    import importlib
+    from remoterf.common.grpc import grpc_pb2
+    from remoterf.common.utils import map_arg
+    from remoterf.drivers import dynamic_device
+
+    monkeypatch.setattr(
+        importlib.import_module("remoterf.drivers.dynamic_v2"),
+        "fetch_schema_v2",
+        lambda token: {
+            "schema_version": "2.0",
+            "device_type": "adalm_pluto",
+            "client_class": "Pluto",
+            "native_api": {"family": "pyadi-iio"},
+            "schema_hash": "sha256:v2pluto",
+        },
+    )
+    calls = []
+
+    def fake_rpc(*, function_name, args, connection=None):
+        calls.append(function_name)
+        v1 = {"schema_version": "1.0", "device_type": "adalm_pluto", "schema_hash": "sha256:v1pluto"}
+        return grpc_pb2.GenericRPCResponse(results={"schema": map_arg(json.dumps(v1))})
+
+    monkeypatch.setattr(importlib.import_module("remoterf.core.grpc_client"), "rpc_client", fake_rpc)
+    fetched = dynamic_device.fetch_idl(token="pluto-tok", prefer_v2=True)
+    assert fetched["schema_version"] == "1.0"
+    assert fetched["schema_hash"] == "sha256:v1pluto"
+    assert calls == ["IDL:get_drivers"]

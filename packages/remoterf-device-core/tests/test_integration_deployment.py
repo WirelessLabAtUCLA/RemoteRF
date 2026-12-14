@@ -210,3 +210,110 @@ def test_manifest_identifiers_fit_discovery_cursors_and_requests(installed, fiel
     definition, *_ = installed
     raw = {**definition.describe(), 'factory': definition.factory, field: value}
     assert_code('invalid_manifest', lambda: Manifest.from_dict(raw))
+
+
+def test_adapter_options_parsing_bounds_and_undeclared_ids(installed, tmp_path):
+    definition, *_ = installed
+    iid = definition.integration_id
+    assert Configuration().adapter_options == {}
+    assert limits_config(tmp_path, definition, {}).adapter_options == {}
+
+    # Valid entry for declared id; valid entry for undeclared id is silently ignored (no errors).
+    opts = {
+        iid: {'tx_duty_max_per_100': 30, 'closed_loop_peers': ['127.0.0.0/8']},
+        'org.missing.adapter': {'arbitrary': [1, 2, 3]},
+    }
+    config = limits_config(tmp_path, definition, {}, adapter_options=opts)
+    assert config.adapter_options == {iid: {'tx_duty_max_per_100': 30, 'closed_loop_peers': ['127.0.0.0/8']}}
+    assert config.errors == ()
+
+    # Exact 4096-byte compact JSON value passes; 4097 bytes fails closed.
+    # Compact JSON of {"a":"<N x>"} is 8 + N bytes.
+    exact_ok = {'a': 'x' * 4088}
+    assert len(json.dumps(exact_ok, sort_keys=True, separators=(',', ':')).encode('utf-8')) == 4096
+    cfg_4096 = limits_config(tmp_path, definition, {}, adapter_options={iid: exact_ok})
+    assert cfg_4096.adapter_options == {iid: exact_ok}
+
+    too_big = {'a': 'x' * 4089}
+    assert len(json.dumps(too_big, sort_keys=True, separators=(',', ':')).encode('utf-8')) == 4097
+    assert_code('invalid_configuration', lambda: limits_config(tmp_path, definition, {}, adapter_options={iid: too_big}))
+    # Oversized entry for an undeclared integration id STILL fails closed.
+    assert_code(
+        'invalid_configuration',
+        lambda: limits_config(tmp_path, definition, {}, adapter_options={'org.missing.adapter': too_big}),
+    )
+
+    # Exactly 64 entries passes; 65 entries fails closed.
+    sixty_four = {f'org.example.a{i}': {'v': i} for i in range(63)}
+    sixty_four[iid] = {'v': 99}
+    cfg_64 = limits_config(tmp_path, definition, {}, adapter_options=sixty_four)
+    assert cfg_64.adapter_options == {iid: {'v': 99}}
+
+    sixty_five = {f'org.example.a{i}': {} for i in range(65)}
+    assert_code('invalid_configuration', lambda: limits_config(tmp_path, definition, {}, adapter_options=sixty_five))
+
+
+@pytest.mark.parametrize('bad_opts', [
+    [],
+    'not-a-dict',
+    123,
+    {'org.example.adapter': []},
+    {'org.example.adapter': 'bad'},
+    {'org.example.adapter': 42},
+    {'org.example.adapter': None},
+    {'': {}},
+    {'org.missing.adapter': ['not-a-dict']},
+])
+def test_malformed_adapter_options_fail_closed(installed, tmp_path, bad_opts):
+    definition, *_ = installed
+    with pytest.raises(IntegrationError) as caught:
+        limits_config(tmp_path, definition, {}, adapter_options=bad_opts)
+    assert caught.value.code == 'invalid_configuration'
+    assert 'invalid adapter_options' in str(caught.value)
+
+
+def test_reserved_key_and_nested_adapter_options_fail_closed_as_invalid_configuration(installed, tmp_path):
+    definition, *_ = installed
+    iid = definition.integration_id
+    deep: dict = {'leaf': 1}
+    for _ in range(18):
+        deep = {'nested': deep}
+
+    for bad_opts in (
+        {iid: {'__remoterf_handle__': 'x'}},
+        {iid: {'__args__': [1]}},
+        {'__remoterf_handle__': {'ok': 1}},
+        {iid: deep},
+        {iid: {'bad': float('nan')}},
+    ):
+        (tmp_path / 'adapter.json').write_text(json.dumps({**definition.describe(), 'factory': definition.factory}))
+        # Use allow_nan=True to test NaN in JSON file as well.
+        (tmp_path / 'integrations.json').write_text(
+            json.dumps(dict(version=1, manifests=['adapter.json'], limits={}, adapter_options=bad_opts), allow_nan=True)
+        )
+        with pytest.raises(IntegrationError) as caught:
+            Configuration.load(tmp_path / 'integrations.json')
+        assert caught.value.code == 'invalid_configuration'
+        assert 'invalid adapter_options' in str(caught.value)
+
+
+def test_adapter_options_64x4096_aggregate_budget_succeeds_and_base_cap_preserved(installed, tmp_path):
+    definition, *_ = installed
+    iid = definition.integration_id
+    # 64 entries x 4096 bytes compact JSON = 262,144 bytes (> 64 KiB single-file cap!).
+    full_entry = {'a': 'x' * 4088}
+    assert len(json.dumps(full_entry, sort_keys=True, separators=(',', ':')).encode('utf-8')) == 4096
+    max_opts = {f'org.example.a{i:02d}': dict(full_entry) for i in range(63)}
+    max_opts[iid] = {'k': 'y' * 4088}
+    cfg = limits_config(tmp_path, definition, {}, adapter_options=max_opts)
+    assert cfg.adapter_options == {iid: {'k': 'y' * 4088}}
+
+    # Base non-adapter_options config exceeding 64 KiB still fails with payload_limit.
+    (tmp_path / 'integrations.json').write_text(
+        json.dumps(dict(version=1, manifests=['a' * 1000] * 64, cgroup_root='/' + 'x' * 5000))
+    )
+    assert_code('payload_limit', lambda: Configuration.load(tmp_path / 'integrations.json'))
+
+    # Raw file exceeding 384 KiB ceiling fails with payload_limit.
+    (tmp_path / 'integrations.json').write_text(' ' * (384 * 1024 + 10))
+    assert_code('payload_limit', lambda: Configuration.load(tmp_path / 'integrations.json'))

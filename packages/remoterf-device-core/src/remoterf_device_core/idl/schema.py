@@ -50,7 +50,7 @@ from types import SimpleNamespace
 from typing import Any, Dict, Optional
 
 from ..digest import schema_digest
-from .tags import normalize_tags
+from .tags import GRANT_ALL_TAG, INVERTED_TAG_PREFIX, is_inverted_tag, normalize_tags
 
 
 # ───────────────────────────────────────────────────────────────────
@@ -441,6 +441,9 @@ def idl_expose(_fn=None, *, kind: str = "call", doc: str = "", client_return: An
     if kind == "set" and client_return is not None:
         raise ValueError("idl_expose client_return is only supported for getters and calls")
     policy_tags = normalize_tags(tag)
+    for item in policy_tags:
+        if is_inverted_tag(item) and item[len(INVERTED_TAG_PREFIX):].strip() == GRANT_ALL_TAG:
+            raise ValueError(f"reserved policy tag is not allowed on methods: {item!r}")
 
     def _apply(fn):
         meta = {

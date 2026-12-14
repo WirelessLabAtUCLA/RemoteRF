@@ -39,6 +39,7 @@ import re
 import hashlib
 import json
 import math
+import signal
 import time
 import queue
 import grpc
@@ -54,7 +55,11 @@ from pathlib import Path
 from dataclasses import dataclass
 from typing import Dict, Any, Optional, Iterable, List, Tuple, NoReturn
 
-from remoterf_device_core.idl.tags import BLOCK_ALL_TAG, HOST_FUNCTION_TAGS_CAPABILITY
+from remoterf_device_core.idl.tags import (
+    BLOCK_ALL_TAG,
+    HOST_FUNCTION_TAGS_CAPABILITY,
+    clean_granted_tags,
+)
 
 from ..common.utils import device_name_key, get_devices_config_path, get_host_config_dir
 from ..common.utils.host_logging import error, exception, info, status, warn
@@ -154,6 +159,7 @@ except Exception:
 from .rpc_manager import rpc_manager  # type: ignore
 
 try:
+    from . import device_manager as _device_manager  # type: ignore
     from .device_manager import (  # type: ignore
         end_reservation,
         get_configured_devices,
@@ -163,6 +169,7 @@ try:
         reload_devices,
     )
 except Exception:
+    _device_manager = None
     end_reservation = None
     get_configured_devices = None
     get_device = None
@@ -460,6 +467,8 @@ class HostTunnelAgent:
         self._relay_supervisor = None
         self._relay_public_key = ""
         self._relay_command_runner = relay_command_runner
+        self._rpc_threads_lock = threading.Lock()
+        self._rpc_threads: set[threading.Thread] = set()
 
     def stop(self) -> None:
         info("Stop requested.")
@@ -467,10 +476,34 @@ class HostTunnelAgent:
         relay = getattr(self, "_relay_supervisor", None)
         if relay is not None:
             relay.stop()
+        direct = getattr(self, "_direct_host", None)
+        if direct is not None:
+            try:
+                direct.close_all()
+            except Exception:
+                exception("Direct path shutdown failed.", component="hostrf.tunnel_agent")
         try:
             self._out_q.put_nowait(None)
         except Exception:
             exception("Failed to enqueue stop sentinel.", component="hostrf.tunnel_agent")
+
+    def drain(self, *, grace_sec: float = 1.0) -> None:
+        """Wait up to ``grace_sec`` for in-flight tunneled RPC threads to finish."""
+        lock = getattr(self, "_rpc_threads_lock", None)
+        threads = getattr(self, "_rpc_threads", None)
+        if lock is None or threads is None:
+            return
+        deadline = time.monotonic() + max(0.0, float(grace_sec))
+        current = threading.current_thread()
+        while True:
+            with lock:
+                pending = [t for t in threads if t.is_alive() and t is not current]
+            if not pending:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return
+            pending[0].join(timeout=min(0.05, remaining))
 
     def _enqueue(self, frame: host_pb2.HostFrame, *, timeout: float = 2.0) -> bool:
         try:
@@ -583,6 +616,12 @@ class HostTunnelAgent:
             token_state = "set"
 
         try:
+            if (
+                _device_manager is not None
+                and not getattr(_device_manager, "_integrations_initialized", False)
+                and _device_manager._has_integration_state()
+            ):
+                _device_manager.initialize_integrations()
             if callable(reload_devices):
                 reload_devices()  # type: ignore[misc]
             if callable(get_configured_devices):
@@ -797,7 +836,14 @@ class HostTunnelAgent:
                     _set_kv(f"device.{gid}.schema_hash", schema_hash)
                 if callable(getattr(schema, "get_idl_v2", None)):
                     try:
-                        _set_kv(f"device.{gid}.schema_hash_v2", str(schema.get_idl_v2()["schema_hash"]))
+                        publish_v2 = True
+                        if schema_type == "adalm_pluto":
+                            from .dynamic_v2 import session_manager
+                            publish_v2 = session_manager._is_pluto_integration_eligible(
+                                gid, schema, {"schema": schema, "dtype": "adalm_pluto"}
+                            )
+                        if publish_v2:
+                            _set_kv(f"device.{gid}.schema_hash_v2", str(schema.get_idl_v2()["schema_hash"]))
                     except Exception:
                         exception(f"Failed computing schema v2 hash for gid={gid}", component="hostrf.tunnel_agent")
                 info(
@@ -1021,9 +1067,10 @@ class HostTunnelAgent:
                 resync = payload.get("resync", False) is True
             except Exception as exc:
                 warn(f"Invalid {kind} payload: {exc}", component="hostrf.tunnel_agent")
-                bypass, tag, resync, blocked_tags = False, "", False, (BLOCK_ALL_TAG,)
+                bypass, tag, resync, blocked_tags, granted_tags = False, "", False, (BLOCK_ALL_TAG,), ()
             else:
                 blocked_tags = ()
+                granted_tags = ()
                 if "blocked_tags" in payload:
                     raw_tags = payload["blocked_tags"]
                     if isinstance(raw_tags, list) and all(
@@ -1036,8 +1083,25 @@ class HostTunnelAgent:
                             component="hostrf.tunnel_agent",
                         )
                         blocked_tags = (BLOCK_ALL_TAG,)
-            if blocked_tags:
-                prepare_reservation(gid, bypass=bypass, tag=tag, resync=resync, blocked_tags=blocked_tags)
+                if "granted_tags" in payload:
+                    raw_granted = payload["granted_tags"]
+                    if isinstance(raw_granted, list) and all(
+                        isinstance(item, str) and item.strip() for item in raw_granted
+                    ):
+                        granted_tags = clean_granted_tags(raw_granted)
+                    else:
+                        warn(
+                            f"Invalid {kind} granted_tags: {raw_granted!r}",
+                            component="hostrf.tunnel_agent",
+                        )
+                        granted_tags = ()
+            if blocked_tags or granted_tags:
+                prep_kwargs: Dict[str, Any] = {"bypass": bypass, "tag": tag, "resync": resync}
+                if blocked_tags:
+                    prep_kwargs["blocked_tags"] = blocked_tags
+                if granted_tags:
+                    prep_kwargs["granted_tags"] = granted_tags
+                prepare_reservation(gid, **prep_kwargs)
             else:
                 prepare_reservation(gid, bypass=bypass, tag=tag, resync=resync)  # queued: the boot runs off this loop
             info(f"Reservation started on device {gid}: preparing device.", component="hostrf")
@@ -1187,6 +1251,7 @@ class HostTunnelAgent:
 
             try:
                 args_map.pop("__rrf_blocked_tags", None)
+                args_map.pop("__rrf_granted_tags", None)
             except Exception:
                 pass
             try:
@@ -1369,12 +1434,28 @@ class HostTunnelAgent:
                                 epoch = (get_local_device_context(gid) or {}).get("epoch")
                             except ValueError:
                                 epoch = None
-                            threading.Thread(
-                                target=self._handle_rpc_request,
-                                args=(frame.rpc_request, epoch),
+
+                            def _run_rpc(rpc_req=frame.rpc_request, req_epoch=epoch) -> None:
+                                try:
+                                    self._handle_rpc_request(rpc_req, req_epoch)
+                                finally:
+                                    lock = getattr(self, "_rpc_threads_lock", None)
+                                    threads = getattr(self, "_rpc_threads", None)
+                                    if lock is not None and threads is not None:
+                                        with lock:
+                                            threads.discard(threading.current_thread())
+
+                            rpc_thread = threading.Thread(
+                                target=_run_rpc,
                                 daemon=True,
                                 name=f"rpc_{frame.rpc_request.req_id}",
-                            ).start()
+                            )
+                            lock = getattr(self, "_rpc_threads_lock", None)
+                            threads = getattr(self, "_rpc_threads", None)
+                            if lock is not None and threads is not None:
+                                with lock:
+                                    threads.add(rpc_thread)
+                            rpc_thread.start()
                         elif which == "meta_request":
                             threading.Thread(
                                 target=self._handle_meta_request,
@@ -1519,6 +1600,57 @@ def _parse_addr(addr: str) -> Tuple[str, int]:
     return host.strip(), int(port_s.strip())
 
 
+class _TerminationRequested(BaseException):
+    """Unwind host agent startup/run on SIGTERM without being swallowed."""
+
+
+def _shutdown_host(
+    agent: HostTunnelAgent | None,
+    *,
+    grace_sec: float = 1.0,
+    session_manager=None,
+    device_manager=None,
+) -> None:
+    """Synchronously fence admission, drain in-flight RPCs within a bounded
+    grace, close application integrations, and close inventory devices before
+    the host process exits."""
+    def _cleanup(name: str, action) -> None:
+        try:
+            action()
+        except BaseException:
+            exception(f"Shutdown cleanup failed: {name}", component="hostrf.tunnel_agent")
+
+    if session_manager is None:
+        try:
+            from .dynamic_v2 import session_manager as session_manager
+        except Exception:
+            session_manager = None
+    if device_manager is None:
+        device_manager = _device_manager
+
+    # Fence admission first, matching ServerRuntime.stop(): in-flight native
+    # calls retain their resources until the bounded grace expires.
+    if session_manager is not None:
+        _cleanup("native sessions", lambda: session_manager.close_all(stop_admission=True))
+    if agent is not None:
+        _cleanup("agent", agent.stop)
+        drain = getattr(agent, "drain", None)
+        if callable(drain):
+            _cleanup("in-flight rpcs", lambda: drain(grace_sec=grace_sec))
+    try:
+        from .dynamic_v2_bridge import _SAMPLE_BRIDGE
+    except Exception:
+        _SAMPLE_BRIDGE = None
+    if _SAMPLE_BRIDGE is not None:
+        _cleanup("sample bridge", _SAMPLE_BRIDGE.close_all)
+    # Run application runtime close synchronously BEFORE device close and
+    # process exit so bounded PoE safe-park completes before exiting.
+    if session_manager is not None:
+        _cleanup("application runtime", session_manager.integrations.close)
+    if device_manager is not None:
+        _cleanup("inventory devices", device_manager.close_local_devices)
+
+
 # -------------------------
 # Main
 # -------------------------
@@ -1578,15 +1710,38 @@ def main() -> None:
         component="hostrf.tunnel_agent",
     )
 
+    previous_sigterm = None
+    terminating = False
+    stopping = False
+    if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGTERM"):
+        def _handle_sigterm(signum, frame):
+            nonlocal terminating
+            if terminating:
+                return
+            terminating = True
+            if not stopping:
+                raise _TerminationRequested()
+
+        previous_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+
     agent = HostTunnelAgent(cfg)
     try:
+        if _device_manager is not None:
+            _device_manager.initialize_integrations()
         agent.run_forever()
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, _TerminationRequested):
         status("Stopping...", component="hostrf")
         agent.stop()
     except Exception:
         exception("Fatal error in main().", component="hostrf.tunnel_agent")
         raise
+    finally:
+        stopping = True
+        try:
+            _shutdown_host(agent)
+        finally:
+            if previous_sigterm is not None:
+                signal.signal(signal.SIGTERM, previous_sigterm)
 
 
 if __name__ == "__main__":

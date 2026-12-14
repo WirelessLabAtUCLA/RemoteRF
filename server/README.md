@@ -960,19 +960,31 @@ Drivers can annotate exposed RPCs with policy tags (`tag="TX"` or a tuple/list o
 
 Tags are compared case-insensitively. Built-in RF transmit entry points (ADALM-Pluto/MIMO including RF loopback, HackRF, USRP v1/v2 including transmitting application-integration calls, USRP Phaser, TI mmWave / AWR6843, and RFbeam K-MD7) are pre-tagged with `TX`.
 
-Admins can blacklist tags per user group interactively (`groups create` / `groups edit`) or via flags:
+A tag starting with `+` (for example `+SIDECAR`) is an **inverted (opt-in) tag**: methods carrying it are default-deny at every enforcement point (lab v1/v2, host v1/v2, and direct path) unless explicitly granted via the holder's `granted_tags`. Wildcard grants (`*` / `+*`) are rejected in `--whitelist-tags`, and `+*` is rejected as a declared method tag.
+
+Admins can manage blacklisted and whitelisted tags per user group interactively (`groups create` / `groups edit`) or via flags (whitelist inputs accept either `SIDECAR` or `+SIDECAR` and are stored without `+`):
 
 ```bash
 serverrf groups create rxonly --devices 0,1 --blacklist-tags TX --yes
 serverrf groups edit rxonly --blacklist-tags TX,FOO --yes
 serverrf groups edit rxonly --clear-blacklist-tags --yes
+
+serverrf groups create lab-sidecar --devices 0,1 --whitelist-tags SIDECAR --yes
+serverrf groups edit lab-sidecar --whitelist-tags +SIDECAR,DEBUG --yes
+serverrf groups edit lab-sidecar --clear-whitelist-tags --yes
+serverrf groups list --json
 ```
 
-Multi-group rule: for a reservation holder on a device, a tag is blocked only if **every** non-LAN-only user group granting that user access to the device blacklists it (non-blacklist wins, and LAN-only groups do not lift a blacklist). Admins, Power Users, members of the built-in `admin` group, and master-token calls are never blocked. If blocked-tag calculation fails or no group grants the device to a non-bypass holder, all tagged functions are blocked (fail closed).
+Multi-group rules:
 
-The effective blocked tag set is computed once per reservation (on holder change); editing a group's blacklisted tags takes effect from the next holder change or reservation.
+* **Normal (blacklisted) tags**: for a reservation holder on a device, a normal tag is blocked only if **every** eligible user group granting that user access to the device blacklists it (non-blacklist wins). Admins, Power Users, members of the built-in `admin` group, and master-token calls bypass normal blacklists.
+* **Inverted (`+`) tags**: every inverted tag is default-deny at enforcement time unless granted by membership in the built-in `admin` group, a lab master token, or **any** eligible non-LAN-only granting group's `whitelisted_tags`. **Admin and Power User roles do not bypass inverted tags**; only the built-in `admin` group, a master token, or a non-LAN-only granting group's whitelist grants them.
+* **LAN-only and federated rules**: non-LAN-only groups granting access to the device are evaluated first for blacklists, so a LAN-only group never lifts a non-LAN group's blacklist; LAN-only groups are consulted for blacklists only when no non-LAN group grants the device and the reservation is not federated. **`lan_only` groups never grant inverted tags** (their `whitelisted_tags` are ignored when computing grants), and `groups edit admin --lan-only` is refused.
+* **Fail closed**: if blocked-tag calculation fails or no eligible group grants the device to a non-bypass Normal User, all tagged functions are blocked (`*`); if granted-tag calculation fails or is missing/malformed on a host, granted tags default to empty (`()`), denying all inverted tags.
 
-Host devices require a host that advertises the `function_tags` capability. If a holder has a non-empty blocked tag set for a device on an older host, the lab refuses device calls and direct-path grants for that device until the host is updated.
+The effective blocked and granted tag sets are computed once per reservation (on holder change); editing a group's blacklisted or whitelisted tags takes effect from the next holder change or reservation.
+
+Host devices require a host that advertises the `function_tags` capability only when a holder has a non-empty `blocked_tags` set (plain blacklists); inverted tags never require a new host capability for v1 calls, and hosts fail closed on inverted tags when `granted_tags` is absent or malformed.
 
 ---
 

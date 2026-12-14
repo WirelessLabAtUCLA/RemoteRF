@@ -788,8 +788,12 @@ def test_failed_poe_power_off_preserves_active_frequencies_and_tx_active(monkeyp
     rpc(obj, "call_tx", np.zeros(16, dtype=np.complex64))
     monkeypatch.setattr(poe, "_iiod_up", lambda ip: False)
     monkeypatch.setattr(poe, "port_running", lambda **kw: False)
-    times = iter([0.0, poe.LINK_CHECK_S + 1.0])
-    monkeypatch.setattr(poe.time, "monotonic", lambda: next(times))
+    tick = [0.0]
+    def _advance_monotonic():
+        val = tick[0]
+        tick[0] += poe.LINK_CHECK_S + 1.0
+        return val
+    monkeypatch.setattr(poe.time, "monotonic", _advance_monotonic)
     with pytest.raises(RuntimeError, match="no Ethernet link"):
         rpc(obj, "call_power_cycle")
     assert vars(poe_dev)["_pluto"] is None
@@ -873,9 +877,13 @@ def test_deferred_poe_power_cut_in_power_up_clears_stale_active_frequencies(monk
     # 4. Deferred _poe(False) succeeds in prepare_for_holder() and _boot() fails -> Pluto is OFF, state cleared.
     poe_dev, obj = setup_failed_power_down()
     link_up[0] = False
-    times = iter([0.0, poe.LINK_CHECK_S + 1.0])
+    tick = [0.0]
+    def _advance_monotonic():
+        val = tick[0]
+        tick[0] += poe.LINK_CHECK_S + 1.0
+        return val
     with monkeypatch.context() as mp:
-        mp.setattr(poe.time, "monotonic", lambda: next(times))
+        mp.setattr(poe.time, "monotonic", _advance_monotonic)
         with pytest.raises(RuntimeError, match="no Ethernet link"):
             obj.prepare_for_holder()
     assert vars(poe_dev)["_pluto"] is None

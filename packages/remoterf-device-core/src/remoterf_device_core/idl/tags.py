@@ -20,6 +20,8 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 BLOCK_ALL_TAG = "*"
+GRANT_ALL_TAG = "*"  # wire value only (admin group / master token); never accepted from user input
+INVERTED_TAG_PREFIX = "+"
 HOST_FUNCTION_TAGS_CAPABILITY = "function_tags"
 OLD_HOST_TAGS_ERROR = (
     "this device's host is too old to enforce your group's restrictions; "
@@ -57,6 +59,51 @@ def normalize_tags(tag: Any) -> tuple[str, ...]:
     return tuple(out)
 
 
+def is_inverted_tag(tag: Any) -> bool:
+    """Return True when ``tag`` is an inverted (opt-in) tag starting with '+'."""
+    if not isinstance(tag, str):
+        return False
+    cleaned = tag.strip()
+    return len(cleaned) > len(INVERTED_TAG_PREFIX) and cleaned.startswith(INVERTED_TAG_PREFIX)
+
+
+def normalize_whitelisted_tags(tag: Any) -> tuple[str, ...]:
+    """Normalize whitelisted tag input, storing entries without a leading '+'.
+
+    Accepts either ``SIDECAR`` or ``+SIDECAR`` and deduplicates case-insensitively
+    while preserving the first occurrence's display spelling (without '+').
+    """
+    if tag is None:
+        return ()
+    if isinstance(tag, str):
+        items: Iterable[Any] = (tag,)
+    elif isinstance(tag, (list, tuple)):
+        items = tag
+    else:
+        raise TypeError("tag must be a string or a tuple/list of strings")
+
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        if not isinstance(item, str):
+            raise TypeError(f"tag must be a string, got {type(item).__name__}")
+        cleaned = item.strip()
+        if cleaned.startswith(INVERTED_TAG_PREFIX):
+            cleaned = cleaned[len(INVERTED_TAG_PREFIX):]
+        if (
+            not cleaned
+            or cleaned != cleaned.strip()
+            or cleaned.startswith(INVERTED_TAG_PREFIX)
+            or cleaned == GRANT_ALL_TAG
+        ):
+            raise ValueError(f"invalid whitelisted tag: {item!r}")
+        folded = cleaned.casefold()
+        if folded not in seen:
+            seen.add(folded)
+            out.append(cleaned)
+    return tuple(out)
+
+
 def clean_blocked_tags(blocked_tags: Any) -> tuple[str, ...]:
     """Normalize a blocked-tag collection, failing closed to (BLOCK_ALL_TAG,) if malformed."""
     if blocked_tags is None:
@@ -72,23 +119,51 @@ def clean_blocked_tags(blocked_tags: Any) -> tuple[str, ...]:
         return (BLOCK_ALL_TAG,)
 
 
+def clean_granted_tags(granted_tags: Any) -> tuple[str, ...]:
+    """Normalize granted inverted-tag names (no leading '+'), failing closed to () if malformed.
+
+    ``("*",)`` (GRANT_ALL_TAG) grants every inverted tag; only the lab sends it, for
+    admin-group holders and master tokens.
+    """
+    if granted_tags is None:
+        return ()
+    if isinstance(granted_tags, (str, bytes, Mapping)) or not isinstance(granted_tags, Iterable):
+        return ()
+    try:
+        items = tuple(granted_tags)
+        return normalize_tags(
+            tuple(item.strip()[len(INVERTED_TAG_PREFIX):] if is_inverted_tag(item) else item for item in items)
+        )
+    except (TypeError, ValueError):
+        return ()
+
+
 def find_blocked_tag(
     method_tags: Iterable[str],
     blocked_tags: Iterable[str],
+    granted_tags: Iterable[str] = (),
 ) -> str | None:
-    """Return the first matching method tag (display text) blocked by policy."""
-    if not method_tags or blocked_tags is None:
+    """Return the first method tag (display text) that policy refuses, or None.
+
+    Plain tags are refused when listed in ``blocked_tags`` (or ``*`` is). Inverted
+    ``+X`` tags are default-deny: refused unless ``X`` (or ``*``) is in ``granted_tags``.
+    """
+    if not method_tags:
         return None
-    cleaned_blocked = clean_blocked_tags(blocked_tags)
-    if not cleaned_blocked:
-        return None
-    blocked = {item.casefold() for item in cleaned_blocked}
+    blocked = {item.casefold() for item in clean_blocked_tags(blocked_tags)}
     block_all = BLOCK_ALL_TAG in blocked
+    granted = {item.casefold() for item in clean_granted_tags(granted_tags)}
+    grant_all = GRANT_ALL_TAG in granted
     for item in method_tags:
         if not isinstance(item, str):
             continue
         cleaned = item.strip()
-        if cleaned and (block_all or cleaned.casefold() in blocked):
+        if not cleaned:
+            continue
+        if is_inverted_tag(cleaned):
+            if not grant_all and cleaned[len(INVERTED_TAG_PREFIX):].casefold() not in granted:
+                return cleaned
+        elif block_all or cleaned.casefold() in blocked:
             return cleaned
     return None
 

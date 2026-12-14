@@ -101,15 +101,21 @@ _BATCH_MAX_OPS = 64
 _BATCH_VERBS = {"GET", "SET", "CALL0", "CALL1", "CALLN"}
 _BATCH_ROUTING_KEYS = {
     "a", "g", "gid", "token", "device_id", "device_name",
-    "__rrf_reservation_tag", "__rrf_blocked_tags", "__rrf_master_bypass",
+    "__rrf_reservation_tag", "__rrf_blocked_tags", "__rrf_granted_tags", "__rrf_master_bypass",
 }
 # <Prefix>:rx_n:CALL1 returns up to arg1 rx() buffers stacked on a new axis.
 _RX_N_MAX_BUFFERS = 64
 _RX_N_MAX_SAMPLES = 1 << 20
 
 
-def _check_v1_blocked_tags(schema: object, prop: str, verb: str, blocked_tags) -> None:
-    if not blocked_tags or schema is None:
+def _check_v1_blocked_tags(
+    schema: object,
+    prop: str,
+    verb: str,
+    blocked_tags,
+    granted_tags=(),
+) -> None:
+    if schema is None:
         return
     get_tags = getattr(schema, "get_method_tags", None)
     if not callable(get_tags):
@@ -117,7 +123,7 @@ def _check_v1_blocked_tags(schema: object, prop: str, verb: str, blocked_tags) -
     method_name = v1_method_name(prop, verb)
     if method_name is None:
         return
-    matched = find_blocked_tag(get_tags(method_name), blocked_tags)
+    matched = find_blocked_tag(get_tags(method_name), blocked_tags, granted_tags)
     if matched is not None:
         raise RemoteRFPolicyError(
             blocked_tag_message(v1_function_label(prop, verb), matched),
@@ -194,13 +200,20 @@ class RpcManager:
             return self._federated_rpc(federated, function_name=function_name, args=args)
 
         try:
-            with acquire_device(api_token, include_policy=True) as (gid, dev, blocked_tags, reservation):
+            with acquire_device(api_token, include_policy=True) as (
+                gid,
+                dev,
+                blocked_tags,
+                granted_tags,
+                reservation,
+            ):
                 return self._dispatch_acquired(
                     function_name=function_name,
                     args=args,
                     gid=gid,
                     dev=dev,
                     blocked_tags=blocked_tags,
+                    granted_tags=granted_tags,
                     reservation=reservation,
                 )
 
@@ -267,13 +280,14 @@ class RpcManager:
         try:
             with acquire_device_by_gid(
                 int(gid), expected_reservation=expected_reservation, include_policy=True
-            ) as (resolved, dev, blocked_tags, reservation):
+            ) as (resolved, dev, blocked_tags, granted_tags, reservation):
                 return self._dispatch_acquired(
                     function_name=function_name,
                     args=args,
                     gid=resolved,
                     dev=dev,
                     blocked_tags=blocked_tags,
+                    granted_tags=granted_tags,
                     reservation=reservation,
                 )
         except (RemoteRFPolicyError, ReservationChangedError) as exc:
@@ -287,6 +301,7 @@ class RpcManager:
         gid: int,
         dev: object,
         blocked_tags: tuple[str, ...] | None = None,
+        granted_tags: tuple[str, ...] | None = None,
         reservation: tuple[str, str] | None = None,
     ) -> dict:
         if reservation is not None:
@@ -296,6 +311,11 @@ class RpcManager:
             tuple(getattr(dev, "blocked_tags", ()) or ())
             if blocked_tags is None
             else tuple(blocked_tags)
+        )
+        effective_granted = (
+            tuple(getattr(dev, "granted_tags", ()) or ())
+            if granted_tags is None
+            else tuple(granted_tags)
         )
 
         self._validate_device_rpc_type(function_name=function_name, gid=gid, dev=dev)
@@ -320,6 +340,7 @@ class RpcManager:
                 gid=gid,
                 dev=dev,
                 blocked_tags=effective_blocked,
+                granted_tags=effective_granted,
                 reservation=reservation,
             )
         if prop == "rx_n" and verb == "CALL1" and "call_rx_n" not in calls and (
@@ -331,6 +352,7 @@ class RpcManager:
                 gid=gid,
                 dev=dev,
                 blocked_tags=effective_blocked,
+                granted_tags=effective_granted,
                 reservation=reservation,
             )
 
@@ -338,14 +360,17 @@ class RpcManager:
             return {"ip": map_arg(self._builtin_ip_fallback(gid=gid, dev=dev))}
 
         if isinstance(dev, VirtualDevice):
-            if effective_blocked:
+            if not getattr(dev, "is_master", False):
                 from .host_dynamic_v2 import lab_copy
                 local = lab_copy(gid, dev)
                 if local is not None:
-                    _check_v1_blocked_tags(local, prop, verb, effective_blocked)
+                    _check_v1_blocked_tags(
+                        local, prop, verb, effective_blocked, effective_granted
+                    )
             fwd_args = dict(args)
             fwd_args.pop('a', None)
             fwd_args.pop('__rrf_blocked_tags', None)
+            fwd_args.pop('__rrf_granted_tags', None)
             fwd_args.pop('__rrf_master_bypass', None)
             fwd_args['g'] = map_arg(int(gid))
             fwd_args['__rrf_reservation_tag'] = map_arg(dev.reservation_tag)
@@ -375,6 +400,7 @@ class RpcManager:
             gid=gid,
             dev=dev,
             blocked_tags=effective_blocked,
+            granted_tags=effective_granted,
             reservation=reservation,
         )
 
@@ -386,6 +412,7 @@ class RpcManager:
         gid: int,
         dev: object,
         blocked_tags: tuple[str, ...] | None = None,
+        granted_tags: tuple[str, ...] | None = None,
         reservation: tuple[str, str] | None = None,
     ) -> dict:
         """Every op is checked before any runs; the first failing op (raised,
@@ -427,6 +454,7 @@ class RpcManager:
                     gid=gid,
                     dev=dev,
                     blocked_tags=blocked_tags,
+                    granted_tags=granted_tags,
                     reservation=reservation,
                 )
                 failure = results.get('a', results.get('Error'))
@@ -449,6 +477,7 @@ class RpcManager:
         gid: int,
         dev: object,
         blocked_tags: tuple[str, ...] | None = None,
+        granted_tags: tuple[str, ...] | None = None,
         reservation: tuple[str, str] | None = None,
     ) -> dict:
         """``arg1`` rx() calls back to back under the held io_lock, each exactly
@@ -470,6 +499,7 @@ class RpcManager:
                     gid=gid,
                     dev=dev,
                     blocked_tags=blocked_tags,
+                    granted_tags=granted_tags,
                     reservation=reservation,
                 )
                 buffer = None if 'Error' in results or 'rx' not in results else unmap_arg(results['rx'])
@@ -531,6 +561,7 @@ class RpcManager:
         dev: object,
         gid: int | None = None,
         blocked_tags: tuple[str, ...] | None = None,
+        granted_tags: tuple[str, ...] | None = None,
         reservation: tuple[str, str] | None = None,
     ) -> dict:
         from contextlib import nullcontext
@@ -542,6 +573,7 @@ class RpcManager:
                 dev=dev,
                 gid=gid,
                 blocked_tags=blocked_tags,
+                granted_tags=granted_tags,
                 reservation=reservation,
             )
 
@@ -553,6 +585,7 @@ class RpcManager:
         dev: object,
         gid: int | None = None,
         blocked_tags: tuple[str, ...] | None = None,
+        granted_tags: tuple[str, ...] | None = None,
         reservation: tuple[str, str] | None = None,
     ) -> dict:
         _, prop, verb = function_name.split(':', 2)
@@ -563,18 +596,27 @@ class RpcManager:
             if blocked_tags is None
             else blocked_tags
         )
-        _check_v1_blocked_tags(dev, prop, verb, effective_blocked)
+        effective_granted = (
+            getattr(dev, "granted_tags", ())
+            if granted_tags is None
+            else granted_tags
+        )
+        _check_v1_blocked_tags(dev, prop, verb, effective_blocked, effective_granted)
 
-        if gid is not None and getattr(dev, "session_scoped", False) and getattr(dev, "device", None) is None:
-            # The legacy path is about to open the hardware lazily; a Dynamic
-            # v2 session left behind by an earlier run must not block it.
+        if gid is not None and (
+            getattr(dev, "session_scoped", False)
+            or callable(getattr(dev, "open_native_device", None))
+        ):
             from .dynamic_v2 import session_manager
 
-            session_manager.close_gid(gid)
-            if session_manager.cleanup_pending(gid):
-                raise RuntimeError("previous native cleanup is still in progress")
-            if reservation is not None:
-                verify_device_reservation(gid, reservation)
+            if getattr(dev, "device", None) is None or session_manager.busy(gid):
+                # The legacy path is about to use the hardware; a Dynamic
+                # v2 session left behind by an earlier run must not block it.
+                session_manager.close_gid(gid)
+                if session_manager.cleanup_pending(gid):
+                    raise RuntimeError("previous native cleanup is still in progress")
+                if reservation is not None:
+                    verify_device_reservation(gid, reservation)
 
         if verb == "GET":
             result = dev.dispatch(f"get_{prop}", {})
@@ -599,7 +641,7 @@ class RpcManager:
         if verb == "CALLN":
             reserved = {
                 "a", "g", "token", "device_id", "device_name", "wire",
-                "__rrf_reservation_tag", "__rrf_blocked_tags", "__rrf_master_bypass",
+                "__rrf_reservation_tag", "__rrf_blocked_tags", "__rrf_granted_tags", "__rrf_master_bypass",
             }
             call_args = {
                 str(key): unmap_arg(value)
@@ -710,7 +752,9 @@ class RpcManager:
                 local = lab_copy(gid, dev)
                 wants_v2 = "schema_versions" in args and "2.0" in list(unmap_arg(args["schema_versions"]) or [])
                 if local is not None and wants_v2 and callable(getattr(local, "get_idl_v2", None)):
-                    local = lab_copy(gid, dev, version="v2")
+                    v2_family = (local.get_idl_v2().get("native_api") or {}).get("family")
+                    if not v2_family or v2_family == "uhd-python":
+                        local = lab_copy(gid, dev, version="v2")
                 if local is None:
                     return self._fetch_host_idl(gid=gid, dev=dev, args=args)
 
@@ -727,17 +771,19 @@ class RpcManager:
             get_v2 = getattr(schema, "get_idl_v2", None)
             if "2.0" in requested_versions and callable(get_v2):
                 schema_v2 = get_v2()
-                return {
-                    'schema': map_arg(json.dumps(
-                        schema_v2, sort_keys=True, separators=(",", ":")
-                    )),
-                    'schema_version': map_arg("2.0"),
-                    'driver_version': map_arg(schema.driver_version),
-                    'schema_hash': map_arg(schema_v2["schema_hash"]),
-                    'device_type': map_arg(schema.device_type),
-                    'control_protocol_version': map_arg("2.0"),
-                    'streaming_protocol_version': map_arg("1.0"),
-                }
+                family = (schema_v2.get("native_api") or {}).get("family")
+                if not family or family == "uhd-python":
+                    return {
+                        'schema': map_arg(json.dumps(
+                            schema_v2, sort_keys=True, separators=(",", ":")
+                        )),
+                        'schema_version': map_arg("2.0"),
+                        'driver_version': map_arg(schema.driver_version),
+                        'schema_hash': map_arg(schema_v2["schema_hash"]),
+                        'device_type': map_arg(schema.device_type),
+                        'control_protocol_version': map_arg("2.0"),
+                        'streaming_protocol_version': map_arg("1.0"),
+                    }
 
             return {
                 'schema':         map_arg(schema.get_idl_json()),

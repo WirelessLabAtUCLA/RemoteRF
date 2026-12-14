@@ -32,7 +32,11 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
-from remoterf_device_core.idl.tags import OLD_HOST_TAGS_ERROR, clean_blocked_tags
+from remoterf_device_core.idl.tags import (
+    OLD_HOST_TAGS_ERROR,
+    clean_blocked_tags,
+    clean_granted_tags,
+)
 from remoterf_device_core.v2_errors import RemoteRFPolicyError
 
 from ..host import host_tunnel_server as hts
@@ -44,7 +48,7 @@ _REFRESH_SECONDS = 45
 _LAB_INFO_MAX_AGE_SECONDS = 15 * 24 * 60 * 60
 _OFFER_COOLDOWN_SECONDS = 60
 _OFFER_TIMEOUT_SECONDS = 8
-_refreshers: dict[tuple[str, int], tuple[object, object, threading.Timer]] = {}
+_refreshers: dict[tuple[str, int], tuple[object, object, threading.Timer, str]] = {}
 _refresh_lock = threading.Lock()
 _offer_inflight: dict[str, int] = {}
 _offer_cooldowns: dict[str, float] = {}
@@ -132,6 +136,7 @@ def issue_grant(
     reservation_end: float,
     tag: str = "",
     blocked_tags: tuple[str, ...] | list[str] = (),
+    granted_tags: tuple[str, ...] | list[str] = (),
 ) -> str:
     state_dir, state, _hostname = _identity()
     now = time.time()
@@ -148,6 +153,9 @@ def issue_grant(
     tags = list(clean_blocked_tags(blocked_tags))
     if tags:
         claims["blocked_tags"] = tags
+    granted = list(clean_granted_tags(granted_tags))
+    if granted:
+        claims["granted_tags"] = granted
     return jwt.encode(
         claims, load_private_key(state_dir), algorithm="EdDSA",
         headers={"typ": "remoterf-host-grant"},
@@ -163,6 +171,7 @@ def _start_refresher(
     session,
     tag: str = "",
     blocked_tags: tuple[str, ...] | list[str] = (),
+    granted_tags: tuple[str, ...] | list[str] = (),
 ) -> None:
     key = (host_id, int(gid))
     with _refresh_lock:
@@ -179,7 +188,7 @@ def _start_refresher(
                 return
             timer = threading.Timer(_REFRESH_SECONDS, refresh)
             timer.daemon = True
-            _refreshers[key] = (marker, session, timer)
+            _refreshers[key] = (marker, session, timer, str(rid))
             timer.start()
 
     def stop() -> None:
@@ -216,6 +225,7 @@ def _start_refresher(
             schedule()
             return
         clean_blocked = clean_blocked_tags(blocked_tags)
+        clean_granted = clean_granted_tags(granted_tags)
         if clean_blocked and not hts.host_supports_function_tags(host_id, registry=registry):
             logger.warning("host direct grant refresh refused for %s: host lacks function_tags capability", host_id)
             try:
@@ -228,11 +238,14 @@ def _start_refresher(
             stop()
             return
         try:
-            grant = (
-                issue_grant(host_id, gid, rid, reservation_end, tag, clean_blocked)
-                if clean_blocked
-                else issue_grant(host_id, gid, rid, reservation_end, tag)
-            )
+            if clean_granted:
+                grant = issue_grant(
+                    host_id, gid, rid, reservation_end, tag, clean_blocked, clean_granted
+                )
+            elif clean_blocked:
+                grant = issue_grant(host_id, gid, rid, reservation_end, tag, clean_blocked)
+            else:
+                grant = issue_grant(host_id, gid, rid, reservation_end, tag)
         except Exception as exc:
             logger.warning("host direct grant refresh unavailable for %s: %s", host_id, exc)
             schedule()
@@ -252,8 +265,32 @@ def _start_refresher(
     timer = threading.Timer(_REFRESH_SECONDS, refresh)
     timer.daemon = True
     with _refresh_lock:
-        _refreshers[key] = (marker, session, timer)
+        _refreshers[key] = (marker, session, timer, str(rid))
     timer.start()
+
+
+def revoke_device(host_id: str, gid: int) -> bool:
+    """Cancel any direct-path grant refresher for ``(host_id, gid)`` and revoke
+    its active grant on the host so policy changes take effect immediately."""
+    key = (str(host_id), int(gid))
+    with _refresh_lock:
+        entry = _refreshers.pop(key, None)
+    if entry is None:
+        return False
+    entry[2].cancel()
+    rid = entry[3] if len(entry) > 3 else ""
+    registry = hts.get_tunnel_registry(create=False)
+    if registry is not None and rid:
+        try:
+            registry.send_control(
+                str(host_id),
+                kind="revoke",
+                device_id=str(int(gid)),
+                payload={"rid": str(rid), "at": time.time()},
+            )
+        except Exception as exc:
+            logger.warning("host direct policy revoke unavailable for %s: %s", host_id, exc)
+    return True
 
 
 def _start_offer(host_id: str) -> bool:
@@ -308,11 +345,13 @@ def offer(
     still_live,
     tag: str = "",
     blocked_tags: tuple[str, ...] | list[str] = (),
+    granted_tags: tuple[str, ...] | list[str] = (),
 ) -> dict | None:
     """Ask the owning Host to answer ICE, leaving callers to use lab fallback."""
     host_id = str(getattr(device, "host_id", "") or "")
     gid = int(getattr(device, "gid"))
     clean_blocked = clean_blocked_tags(blocked_tags)
+    clean_granted = clean_granted_tags(granted_tags)
     registry = hts.get_tunnel_registry(create=False)
     if clean_blocked and not hts.host_supports_function_tags(host_id, registry=registry):
         raise RemoteRFPolicyError(OLD_HOST_TAGS_ERROR)
@@ -335,11 +374,14 @@ def offer(
     failed = False
     try:
         def ask():
-            grant = (
-                issue_grant(host_id, gid, rid, reservation_end, tag, clean_blocked)
-                if clean_blocked
-                else issue_grant(host_id, gid, rid, reservation_end, tag)
-            )
+            if clean_granted:
+                grant = issue_grant(
+                    host_id, gid, rid, reservation_end, tag, clean_blocked, clean_granted
+                )
+            elif clean_blocked:
+                grant = issue_grant(host_id, gid, rid, reservation_end, tag, clean_blocked)
+            else:
+                grant = issue_grant(host_id, gid, rid, reservation_end, tag)
             return registry.request_control(
                 host_id, kind="direct_offer", device_id=str(gid), timeout=_OFFER_TIMEOUT_SECONDS,
                 payload={"ice": ice, "grant": grant},
@@ -370,7 +412,11 @@ def offer(
         slot = getattr(registry, "relay_slot_for_host", lambda _host_id: None)(host_id)
         if isinstance(relay, dict) and slot is not None:
             answer["relay"] = {"session": relay["session"], "endpoint": slot["endpoint"]}
-        if clean_blocked:
+        if clean_granted:
+            _start_refresher(
+                host_id, gid, rid, reservation_end, still_live, session, tag, clean_blocked, clean_granted
+            )
+        elif clean_blocked:
             _start_refresher(host_id, gid, rid, reservation_end, still_live, session, tag, clean_blocked)
         else:
             _start_refresher(host_id, gid, rid, reservation_end, still_live, session, tag)

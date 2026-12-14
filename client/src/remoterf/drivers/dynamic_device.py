@@ -34,6 +34,7 @@ On first device init, pass device_id to also check for schema updates:
 
 from __future__ import annotations
 
+import ast
 import importlib
 import json
 import keyword
@@ -103,7 +104,9 @@ def fetch_idl(
         from ..core.v2_errors import RemoteRFProtocolError, RemoteRFReservationError, RemoteRFTransportError
 
         try:
-            return _lab_schema(fetch_schema_v2(str(token)))
+            schema_v2 = _lab_schema(fetch_schema_v2(str(token)))
+            if _is_v2_client_driver(schema_v2):
+                return schema_v2
         except (RemoteRFProtocolError, RemoteRFReservationError):
             # The selected device may only publish v1 (for example Pluto), or
             # the token drives a partner lab's device, which an older home
@@ -138,6 +141,19 @@ def fetch_idl(
 
         raise RuntimeError(explain(str(unmap_arg(resp.results['error']))))
     schema = _lab_schema(json.loads(unmap_arg(resp.results['schema'])))
+    if str(schema.get("schema_version")) == "2.0" and not _is_v2_client_driver(schema):
+        if 'schema_versions' in args:
+            retry_args = {k: v for k, v in args.items() if k != 'schema_versions'}
+            resp = rpc_client(function_name="IDL:get_drivers", args=retry_args)
+            if 'error' in resp.results:
+                from ..core.messages import explain
+
+                raise RuntimeError(explain(str(unmap_arg(resp.results['error']))))
+            schema = _lab_schema(json.loads(unmap_arg(resp.results['schema'])))
+        if str(schema.get("schema_version")) == "2.0" and not _is_v2_client_driver(schema):
+            raise RuntimeError(
+                "The deployment sent an integration-only v2 schema where a v1 driver is required."
+            )
     if 'federated' in resp.results:
         if token is not None:
             # A partner lab answered: device calls with this token can punch to it.
@@ -150,6 +166,12 @@ def fetch_idl(
             # _write_v1_driver_files); a v2 schema is hashed, so left as is.
             schema["federated"] = True
     return schema
+
+
+def _is_v2_client_driver(schema: dict) -> bool:
+    """True when a v2 schema is a full generated v2 client driver (UHD), not an integration-only v2 surface."""
+    family = (schema.get("native_api") or {}).get("family")
+    return not family or family == "uhd-python"
 
 
 def _lab_schema(schema):
@@ -1544,6 +1566,12 @@ def _write_v1_driver_files(schema: dict) -> Path:
         return pkg_dir
     pkg_dir.mkdir(exist_ok=True)
     remote_path.write_text(_codegen(schema), encoding="utf-8")
+    stale_stub = pkg_dir / f"{device_type}_remote.pyi"
+    if stale_stub.exists():
+        try:
+            stale_stub.unlink()
+        except OSError:
+            pass
     init_lines = [
         *_GPL_NOTICE_LINES,
         "from importlib import import_module as _import_module",
@@ -1592,6 +1620,10 @@ def _write_v2_driver_files(schema: dict) -> Path:
     from .dynamic_v2 import render_stub, validate_schema_v2
 
     validate_schema_v2(schema)
+    if not _is_v2_client_driver(schema):
+        raise ValueError(
+            f"schema v2 for {schema.get('device_type')!r} is integration-only and cannot generate a v2 client driver"
+        )
 
     device_type = _require_package_name(
         schema.get("device_type", "unknown"),
@@ -1755,9 +1787,19 @@ def _schema_device_type(schema: dict) -> str:
 
 def _is_v2_driver(path: Path) -> bool:
     try:
-        return "build_uhd_bindings" in path.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8")
     except OSError:
         return False
+    if "build_uhd_bindings" not in text:
+        return False
+    for line in text.splitlines():
+        if line.startswith("_SCHEMA ="):
+            try:
+                parsed = ast.literal_eval(line.split("=", 1)[1].strip())
+            except Exception:
+                return False
+            return isinstance(parsed, dict) and _is_v2_client_driver(parsed)
+    return True
 
 
 def _installed(device_type: str, schema_hash) -> bool:

@@ -20,6 +20,8 @@ adi.Pluto handle, so whatever a schema method touches powers the Pluto up and
 connects first; power_down() cuts its switch port.
 """
 
+import os
+from pathlib import Path
 import socket
 import struct
 import threading
@@ -35,6 +37,38 @@ OFF_S = 3  # long enough for the Pluto to lose power before it is switched back 
 # Reservations starting together (the top of an hour) power every Pluto at
 # once: keep the switch's API logins to a few at a time.
 _SWITCH_SESSIONS = threading.BoundedSemaphore(4)
+# Process-wide per-(switch, port) monotonic timestamp of the last confirmed
+# power-off so every subsequent power-on honours OFF_S even across PoePluto
+# instances (e.g. sidecar safe-park followed immediately by a new holder).
+_LAST_POWER_OFF_LOCK = threading.Lock()
+_LAST_POWER_OFF: dict[tuple[str, str], float] = {}
+
+
+def _port_key(switch, port) -> tuple[str, str]:
+    return (str(switch).strip(), str(port).strip())
+
+
+def _record_power_off(switch, port) -> None:
+    now = time.monotonic()
+    with _LAST_POWER_OFF_LOCK:
+        _LAST_POWER_OFF[_port_key(switch, port)] = now
+
+
+def _wait_off_dwell(switch, port) -> None:
+    key = _port_key(switch, port)
+    while True:
+        with _LAST_POWER_OFF_LOCK:
+            off_at = _LAST_POWER_OFF.get(key)
+        if off_at is None:
+            return
+        elapsed = time.monotonic() - off_at
+        remaining = OFF_S if elapsed < 0 else (OFF_S - elapsed)
+        if remaining > 0:
+            time.sleep(remaining)
+        with _LAST_POWER_OFF_LOCK:
+            if _LAST_POWER_OFF.get(key) == off_at:
+                _LAST_POWER_OFF.pop(key, None)
+                return
 
 
 class RouterOS:
@@ -87,13 +121,26 @@ class RouterOS:
                 return replies
 
 
-def set_poe(*, switch, user, password, port, on):
-    with _SWITCH_SESSIONS:
-        ros = RouterOS(switch, user, password)
+def set_poe(*, switch, user, password, port, on, timeout=None):
+    if on:
+        _wait_off_dwell(switch, port)
+    if timeout is None:
+        _SWITCH_SESSIONS.acquire()
+        ros_timeout = 5
+    else:
+        if not (timeout > 0) or not _SWITCH_SESSIONS.acquire(timeout=timeout):
+            raise TimeoutError(f"timed out waiting for switch session for {port}")
+        ros_timeout = timeout
+    try:
+        ros = RouterOS(switch, user, password, timeout=ros_timeout)
         try:
             ros.cmd("/interface/ethernet/poe/set", f"=.id={port}", f"=poe-out={'auto-on' if on else 'off'}")
         finally:
             ros.close()
+    finally:
+        _SWITCH_SESSIONS.release()
+    if not on:
+        _record_power_off(switch, port)
 
 
 def port_running(*, switch, user, password, port):
@@ -130,6 +177,7 @@ class PoePluto:
             _serial=str(serial or "").strip(),
             _switch={"switch": switch, "user": user, "password": password},
             _pluto=None,
+            _powered=False,
             _power_off_failed=False,
             _power_epoch=0,
             fault=None,  # message of the last failed boot; None once a boot succeeds
@@ -137,14 +185,27 @@ class PoePluto:
         )
 
     def __repr__(self):
-        return f"<PoE Pluto {self.uri} on {self._port}, {'on' if self._pluto is not None else 'off'}>"
+        on = self._pluto is not None or vars(self).get("_powered", False)
+        return f"<PoE Pluto {self.uri} on {self._port}, {'on' if on else 'off'}>"
 
-    def _poe(self, on):
+    def _poe(self, on, *, deadline=None):
+        if on:
+            _wait_off_dwell(self._switch["switch"], self._port)
         # The switch API occasionally times out; a lost power-off leaves the Pluto on.
         for attempt in range(3):
+            kwargs = dict(port=self._port, on=on, **self._switch)
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    if not on:
+                        vars(self)["_power_off_failed"] = True
+                    raise TimeoutError(f"PoE {'on' if on else 'off'} timed out on {self._port}")
+                kwargs["timeout"] = min(5.0, remaining)
             try:
-                res = set_poe(port=self._port, on=on, **self._switch)
+                res = set_poe(**kwargs)
+                vars(self)["_powered"] = bool(on)
                 if not on:
+                    _record_power_off(self._switch["switch"], self._port)
                     vars(self)["_power_epoch"] = vars(self).get("_power_epoch", 0) + 1
                 return res
             except OSError:
@@ -152,7 +213,15 @@ class PoePluto:
                     if not on:
                         vars(self)["_power_off_failed"] = True
                     raise
-                time.sleep(2)
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        if not on:
+                            vars(self)["_power_off_failed"] = True
+                        raise
+                    time.sleep(min(2.0, remaining * 0.25))
+                else:
+                    time.sleep(2)
             except Exception:
                 if not on:
                     vars(self)["_power_off_failed"] = True
@@ -162,7 +231,7 @@ class PoePluto:
     def power_state(self):
         if self.fault:
             return "fault"
-        return "on" if self._pluto is not None else "standby"
+        return "on" if (self._pluto is not None or vars(self).get("_powered", False)) else "standby"
 
     def power_up(self):
         with self._lock:
@@ -172,7 +241,6 @@ class PoePluto:
                 if vars(self).get("_power_off_failed"):
                     self._poe(False)
                     vars(self)["_power_off_failed"] = False
-                    time.sleep(OFF_S)
                 self._boot()
             except Exception as e:
                 vars(self)["fault"] = str(e)
@@ -182,43 +250,64 @@ class PoePluto:
 
     def _boot(self):
         self._poe(True)
-        started = time.monotonic()
-        link_checked = False
-        while not _iiod_up(self._ip):
-            waited = time.monotonic() - started
-            if waited > BOOT_TIMEOUT_S:
+        pluto = None
+        try:
+            started = time.monotonic()
+            link_checked = False
+            while not _iiod_up(self._ip):
+                waited = time.monotonic() - started
+                if waited > BOOT_TIMEOUT_S:
+                    raise RuntimeError(f"PoE Pluto {self.uri} did not boot within {BOOT_TIMEOUT_S} s on {self._port}")
+                if waited > LINK_CHECK_S and not link_checked:
+                    link_checked = True
+                    try:
+                        running = port_running(port=self._port, **self._switch)
+                    except Exception:
+                        running = True  # switch unreachable: keep waiting for IIOD
+                    if not running:
+                        raise RuntimeError(
+                            f"Pluto {self.uri}: PoE on {self._port} but no Ethernet link after {LINK_CHECK_S} s (cable/port/board fault)"
+                        )
+                time.sleep(1)
+            import adi
+
+            pluto = adi.Pluto(self.uri)
+            found = str(pluto._ctx.attrs.get("hw_serial", "")).strip()
+            if self._serial and found.lower() != self._serial.lower():
+                raise RuntimeError(f"{self.uri} on {self._port} is Pluto {found}, expected {self._serial}")
+            vars(self)["_pluto"] = pluto
+        except BaseException:
+            # Drop any partially opened context and cut PoE so a failed boot
+            # or adi.Pluto() error never leaks a powered radio.
+            pluto = None
+            try:
                 self._poe(False)
-                raise RuntimeError(f"PoE Pluto {self.uri} did not boot within {BOOT_TIMEOUT_S} s on {self._port}")
-            if waited > LINK_CHECK_S and not link_checked:
-                link_checked = True
-                try:
-                    running = port_running(port=self._port, **self._switch)
-                except Exception:
-                    running = True  # switch unreachable: keep waiting for IIOD
-                if not running:
-                    self._poe(False)
-                    raise RuntimeError(
-                        f"Pluto {self.uri}: PoE on {self._port} but no Ethernet link after {LINK_CHECK_S} s (cable/port/board fault)"
-                    )
-            time.sleep(1)
-        import adi
+            except Exception as off_err:
+                vars(self)["_power_off_failed"] = True
+                vars(self)["fault"] = f"PoE power-off failed on {self._port}: {off_err}"
+            raise
 
-        pluto = adi.Pluto(self.uri)
-        found = str(pluto._ctx.attrs.get("hw_serial", "")).strip()
-        if self._serial and found.lower() != self._serial.lower():
-            del pluto
-            self._poe(False)
-            raise RuntimeError(f"{self.uri} on {self._port} is Pluto {found}, expected {self._serial}")
-        vars(self)["_pluto"] = pluto
+    def release_context(self):
+        """Drop the lab's libiio context without cutting PoE power.
 
-    def power_down(self):
+        Leaves PoE power bookkeeping intact so the sidecar can take over the
+        powered radio and a subsequent power_down() still cuts the switch port.
+        """
+        with self._lock:
+            pluto = vars(self).get("_pluto")
+            if pluto is not None:
+                vars(self)["_powered"] = True
+                vars(self)["_pluto"] = None
+                del pluto
+
+    def power_down(self, *, deadline=None):
         """Cut power. The Pluto boots with default settings: sample rate, LOs,
         gains and rx_buffer_size are all reset by the next power_up()."""
         with self._lock:
             # Drop the handle while the Pluto can still answer its buffer teardown.
             vars(self)["_pluto"] = None
             try:
-                self._poe(False)
+                self._poe(False, deadline=deadline)
             except Exception as e:
                 # The port may still be powered: report a fault, not standby.
                 vars(self)["_power_off_failed"] = True
@@ -231,7 +320,6 @@ class PoePluto:
     def power_cycle(self):
         with self._lock:
             self.power_down()
-            time.sleep(OFF_S)
             self.power_up()
 
     # The server closes device handles on shutdown: leave the Pluto off.
@@ -252,6 +340,73 @@ def is_poe(init):
     return str(init.get("poe", init.get("POE", ""))).strip().lower() in ("true", "yes", "1")
 
 
+def _poe_password_roots(root: Path) -> tuple[Path, Path]:
+    """Return (base_root, host_root) in one consistent lookup order (base before host)."""
+    if root.name == "host":
+        return (root.parent, root)
+    return (root, root / "host")
+
+
+def _read_poe_password(config_root=None):
+    candidates = []
+    if config_root is not None:
+        base, host_dir = _poe_password_roots(Path(config_root))
+        candidates.extend((base / "poe_switch_password", host_dir / "poe_switch_password"))
+    else:
+        override = os.environ.get("REMOTERF_CONFIG_DIR")
+        if override:
+            base, host_dir = _poe_password_roots(Path(override).expanduser())
+            candidates.extend((base / "poe_switch_password", host_dir / "poe_switch_password"))
+        remoterf_root = get_remoterf_root()
+        candidates.append(remoterf_root / "poe_switch_password")
+        candidates.append(remoterf_root / "host" / "poe_switch_password")
+    seen = set()
+    for pw_file in candidates:
+        if pw_file in seen:
+            continue
+        seen.add(pw_file)
+        if pw_file.is_file():
+            return pw_file.read_text().strip()
+    return ""
+
+
+def make_poe_pluto(init, *, config_root=None):
+    """Construct a PoePluto from an init mapping without touching the switch."""
+    ip = str(init.get("ip") or "").strip()
+    port = str(init.get("poe_port") or "").strip()
+    if not ip or not port:
+        raise ValueError("a PoE Pluto needs init.ip and init.poe_port")
+    return PoePluto(
+        ip=ip,
+        port=port,
+        serial=init.get("serial", ""),
+        switch=str(init.get("poe_switch") or "192.168.88.1"),
+        user=str(init.get("poe_user") or "admin"),
+        password=_read_poe_password(config_root),
+    )
+
+
+def power_down_pluto_init(init, *, config_root=None, timeout=None):
+    """Cut PoE power for a Pluto init block, raising on any power-off failure."""
+    port = str(init.get("poe_port") or "").strip()
+    if not port:
+        raise ValueError("a PoE Pluto needs init.poe_port")
+    ip = str(init.get("ip") or "").strip()
+    pluto = PoePluto(
+        ip=ip,
+        port=port,
+        serial=init.get("serial", ""),
+        switch=str(init.get("poe_switch") or "192.168.88.1"),
+        user=str(init.get("poe_user") or "admin"),
+        password=_read_poe_password(config_root),
+    )
+    deadline = (time.monotonic() + timeout) if timeout is not None else None
+    pluto.power_down(deadline=deadline)
+    if vars(pluto).get("_power_off_failed"):
+        raise RuntimeError(f"PoE power-off failed on {pluto._port}")
+    return pluto
+
+
 def poe_pluto_from_init(init):
     """A PoE Pluto from a devices.yml ``init:`` block, switched off (its default state).
 
@@ -259,21 +414,9 @@ def poe_pluto_from_init(init):
     port, e.g. ether5), optional poe_switch (192.168.88.1) and poe_user (admin).
     The switch password is read from <config root>/poe_switch_password.
     """
-    ip = str(init.get("ip") or "").strip()
-    port = str(init.get("poe_port") or "").strip()
-    if not ip or not port:
-        raise ValueError("a PoE Pluto needs init.ip and init.poe_port")
-    pw_file = get_remoterf_root() / "poe_switch_password"
-    pluto = PoePluto(
-        ip=ip,
-        port=port,
-        serial=init.get("serial", ""),
-        switch=str(init.get("poe_switch") or "192.168.88.1"),
-        user=str(init.get("poe_user") or "admin"),
-        password=pw_file.read_text().strip() if pw_file.exists() else "",
-    )
+    pluto = make_poe_pluto(init)
     try:
         pluto.power_down()
     except Exception as e:
-        print(f"Warning: could not switch PoE Pluto {pluto.uri} off on {port}: {e}")
+        print(f"Warning: could not switch PoE Pluto {pluto.uri} off on {pluto._port}: {e}")
     return pluto

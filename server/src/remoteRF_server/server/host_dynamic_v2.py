@@ -22,12 +22,23 @@ import time
 from dataclasses import dataclass, field
 
 from remoterf_device_core.idl.tags import (
+    GRANT_ALL_TAG,
     OLD_HOST_TAGS_ERROR,
     blocked_tag_message,
     find_blocked_tag,
 )
 from remoterf_device_core.manifest import builtin_hashes
 from remoterf_device_core.integrations import IntegrationError
+from remoterf_device_core.integrations.payload import (
+    MAX_ENVELOPE_BYTES,
+    MAX_FETCH_REPLY_BYTES,
+    object_data,
+)
+from remoterf_device_core.integrations.wire import (
+    INTEGRATION_METHODS,
+    decode_request,
+    validate_response,
+)
 
 from ..common.grpc import grpc_pb2
 from ..common.idl.v2 import SCHEMA_VERSION, get_method_tags, get_schema_tags
@@ -45,10 +56,104 @@ from .device_manager import (
 )
 from .v2_errors import (
     RemoteRFPolicyError,
+    RemoteRFProtocolError,
     RemoteRFReservationError,
     RemoteRFSessionExpiredError,
     RemoteRFTransportError,
 )
+
+
+INTEGRATIONS_SCHEMA_OPT_IN = "2.0+integrations"
+_MAX_INTEGRATION_WIRE_OVERHEAD = 16 * 1024
+_MAX_ERROR_CODE_BYTES = 128
+_MAX_ERROR_MESSAGE_BYTES = 4096
+_MAX_ERROR_FIELD_BYTES = 256
+
+
+def _sanitize_integration_error(response, method: str):
+    if len(response.mutations) or response.HasField("result"):
+        raise IntegrationError(
+            "invalid_payload",
+            "integration error reply cannot carry result or mutations",
+        )
+    err = response.error
+    code = str(err.code or "")
+    if not code or len(code) > _MAX_ERROR_CODE_BYTES or len(code.encode("utf-8")) > _MAX_ERROR_CODE_BYTES:
+        raise IntegrationError("invalid_payload", "integration error code is invalid")
+    message = str(err.message or "")
+    if len(message.encode("utf-8")) > _MAX_ERROR_MESSAGE_BYTES:
+        raise IntegrationError("payload_limit", "integration error message exceeds its budget")
+    method_field = str(err.method or "")
+    if len(method_field.encode("utf-8")) > _MAX_ERROR_CODE_BYTES:
+        raise IntegrationError("invalid_payload", "integration error method is invalid")
+    native_exception = str(err.native_exception or "")
+    if len(native_exception.encode("utf-8")) > _MAX_ERROR_FIELD_BYTES:
+        raise IntegrationError("invalid_payload", "integration error native_exception is invalid")
+    uhd_version = str(err.uhd_version or "")
+    if len(uhd_version.encode("utf-8")) > _MAX_ERROR_CODE_BYTES:
+        raise IntegrationError("invalid_payload", "integration error uhd_version is invalid")
+    details_raw = str(err.details_json or "")
+    if details_raw:
+        if len(details_raw) > MAX_ENVELOPE_BYTES or len(details_raw.encode("utf-8")) > MAX_ENVELOPE_BYTES:
+            raise IntegrationError("payload_limit", "integration error details exceed budget")
+        try:
+            parsed_details = json.loads(details_raw)
+        except (ValueError, UnicodeError, RecursionError) as exc:
+            raise IntegrationError("invalid_payload", "invalid integration error details JSON") from exc
+        sanitized_details = object_data(parsed_details, max_bytes=MAX_ENVELOPE_BYTES)
+        details_json = json.dumps(sanitized_details, sort_keys=True, separators=(",", ":"))
+    else:
+        details_json = ""
+    return grpc_pb2.InvokeResponse(
+        error=grpc_pb2.ErrorEnvelope(
+            code=code,
+            message=message,
+            details_json=details_json,
+            method=method_field,
+            native_exception=native_exception,
+            uhd_version=uhd_version,
+            retryable=bool(err.retryable),
+            fatal_to_session=bool(err.fatal_to_session),
+        )
+    )
+
+
+def _sanitize_integration_response(response, method: str):
+    limit = (
+        MAX_FETCH_REPLY_BYTES
+        if method == "integration_fetch"
+        else MAX_ENVELOPE_BYTES
+    ) + _MAX_INTEGRATION_WIRE_OVERHEAD
+    if response.ByteSize() > limit:
+        raise IntegrationError("payload_limit", "integration reply exceeds wire budget")
+    if response.error.code:
+        return _sanitize_integration_error(response, method)
+    if response.HasField("error"):
+        raise IntegrationError(
+            "invalid_payload",
+            "successful integration reply cannot carry an error envelope",
+        )
+    sanitized = validate_response(response, method)
+    return grpc_pb2.InvokeResponse(
+        result=grpc_pb2.DynamicValue(
+            json_value=json.dumps(sanitized, sort_keys=True, separators=(",", ":"))
+        )
+    )
+
+
+def _root_type_id(schema_v2: dict | None) -> str:
+    if isinstance(schema_v2, dict):
+        for item in schema_v2.get("objects") or ():
+            if (
+                isinstance(item, dict)
+                and item.get("kind") == "remote_handle"
+                and (item.get("ownership") or {}).get("root")
+                and item.get("python_path")
+            ):
+                return str(item["python_path"])
+        if schema_v2.get("device_type") == "adalm_pluto":
+            return "adi.Pluto"
+    return "uhd.usrp.MultiUSRP"
 
 
 def lab_copy(gid: int, device: VirtualDevice, *, version: str = "v1"):
@@ -79,10 +184,12 @@ class HostSessionRoute:
     device_id: str
     reservation_tag: str = ""
     blocked_tags: tuple[str, ...] = ()
+    granted_tags: tuple[str, ...] = ()
     is_master: bool = False
     schema_v2: dict | None = None
     root_handle: str = ""
     handles: dict[str, str] = field(default_factory=dict)
+    closed: bool = False
 
 
 class HostDynamicV2Proxy:
@@ -119,10 +226,10 @@ class HostDynamicV2Proxy:
         with self._lock:
             return str(session_id) in self._sessions
 
-    def _route(self, session_id: str) -> HostSessionRoute:
+    def _route(self, session_id: str, *, allow_closed: bool = False) -> HostSessionRoute:
         with self._lock:
             route = self._sessions.get(str(session_id))
-        if route is None:
+        if route is None or (route.closed and not allow_closed):
             raise RemoteRFSessionExpiredError("unknown or closed Dynamic v2 host session")
         return route
 
@@ -132,12 +239,9 @@ class HostDynamicV2Proxy:
             raise RemoteRFPolicyError(OLD_HOST_TAGS_ERROR)
 
     def _ensure_lab_schema_v2(self, route: HostSessionRoute) -> dict | None:
-        if route.schema_v2 is not None or not route.blocked_tags:
+        if route.schema_v2 is not None or route.is_master:
             return route.schema_v2
-        device = self._virtual_for_gid(route.gid)
-        if device is None:
-            return None
-        local = lab_copy(route.gid, device, version="v2")
+        local = lab_copy(route.gid, route, version="v2")
         if local is None:
             return None
         schema_v2 = local.get_idl_v2()
@@ -151,7 +255,7 @@ class HostDynamicV2Proxy:
         owner: str | None,
         method_name: str,
     ) -> None:
-        if route.is_master or not route.blocked_tags:
+        if route.is_master:
             return
         schema_v2 = self._ensure_lab_schema_v2(route)
         if schema_v2 is None:
@@ -161,11 +265,16 @@ class HostDynamicV2Proxy:
             matched = find_blocked_tag(
                 get_method_tags(schema_v2, owner, method_name),
                 route.blocked_tags,
+                route.granted_tags,
             )
         else:
             for (_owner_type, name), method_tags in get_schema_tags(schema_v2).items():
                 if name == method_name:
-                    matched = find_blocked_tag(method_tags, route.blocked_tags)
+                    matched = find_blocked_tag(
+                        method_tags,
+                        route.blocked_tags,
+                        route.granted_tags,
+                    )
                     if matched is not None:
                         break
         if matched is not None:
@@ -253,20 +362,38 @@ class HostDynamicV2Proxy:
         gid, device = target
         blocked_tags = () if getattr(device, "is_master", False) else tuple(getattr(device, "blocked_tags", ()) or ())
         self._require_host_tag_support(device.host_id, blocked_tags)
+        include_integrations = INTEGRATIONS_SCHEMA_OPT_IN in request.schema_versions
         local = lab_copy(gid, device, version="v2")
         if local is not None:
             schema = local.get_idl_v2()
+            family = (schema.get("native_api") or {}).get("family")
+            if not include_integrations and family and family != "uhd-python":
+                raise RemoteRFProtocolError(
+                    f"device type {schema.get('device_type')!r} does not publish schema v2"
+                )
             return grpc_pb2.GetSchemaResponse(
                 schema_version=SCHEMA_VERSION,
                 schema_json=json.dumps(schema, sort_keys=True, separators=(",", ":")),
                 schema_hash=schema["schema_hash"],
             )
-        return self._forward(
+        response = self._forward(
             device,
             "GetSchema",
             request,
             grpc_pb2.GetSchemaResponse,
         )
+        if not include_integrations and not response.error.code and response.schema_json:
+            try:
+                parsed = json.loads(response.schema_json)
+            except Exception:
+                parsed = None
+            if isinstance(parsed, dict):
+                family = (parsed.get("native_api") or {}).get("family")
+                if family and family != "uhd-python":
+                    raise RemoteRFProtocolError(
+                        f"device type {parsed.get('device_type')!r} does not publish schema v2"
+                    )
+        return response
 
     def open(self, request):
         target = self.route_for_token(request.token)
@@ -275,8 +402,13 @@ class HostDynamicV2Proxy:
         gid, device = target
         is_master = bool(getattr(device, "is_master", False))
         blocked_tags = () if is_master else tuple(getattr(device, "blocked_tags", ()) or ())
+        granted_tags = (
+            (GRANT_ALL_TAG,)
+            if is_master
+            else tuple(getattr(device, "granted_tags", ()) or ())
+        )
         self._require_host_tag_support(device.host_id, blocked_tags)
-        local = lab_copy(gid, device, version="v2") if blocked_tags else None
+        local = lab_copy(gid, device, version="v2") if not is_master else None
         schema_v2 = local.get_idl_v2() if local is not None else None
         response = self._forward(
             device,
@@ -285,7 +417,14 @@ class HostDynamicV2Proxy:
             grpc_pb2.OpenSessionResponse,
         )
         if response.session_id and not response.error.code:
-            handles = {response.device_handle: "uhd.usrp.MultiUSRP"} if response.device_handle else {}
+            resp_schema = schema_v2
+            if resp_schema is None and response.schema_json:
+                try:
+                    resp_schema = json.loads(response.schema_json)
+                except Exception:
+                    resp_schema = None
+            root_type = _root_type_id(resp_schema)
+            handles = {response.device_handle: root_type} if response.device_handle else {}
             route = HostSessionRoute(
                 session_id=response.session_id,
                 gid=gid,
@@ -293,6 +432,7 @@ class HostDynamicV2Proxy:
                 device_id=device.device_id,
                 reservation_tag=device.reservation_tag,
                 blocked_tags=blocked_tags,
+                granted_tags=granted_tags,
                 is_master=is_master,
                 schema_v2=schema_v2,
                 root_handle=response.device_handle,
@@ -309,19 +449,38 @@ class HostDynamicV2Proxy:
 
     def invoke(self, request):
         route = self._route(request.session_id)
+        is_integration = request.method in INTEGRATION_METHODS
         self._require_host_tag_support(route.host_id, route.blocked_tags)
-        if route.blocked_tags:
+        if not route.is_master:
             with self._lock:
                 owner = route.handles.get(request.handle)
             if owner is None and request.handle == route.root_handle:
-                owner = "uhd.usrp.MultiUSRP"
+                owner = _root_type_id(route.schema_v2)
             self._check_lab_v2_blocked_tags(route, owner, request.method)
+        if is_integration:
+            try:
+                decode_request(request)
+            except IntegrationError as exc:
+                raise RemoteRFProtocolError(
+                    str(exc),
+                    details={"integration_code": exc.code},
+                    method=request.method,
+                ) from None
         response = self._forward(
             route,
             "Invoke",
             request,
             grpc_pb2.InvokeResponse,
         )
+        if is_integration:
+            try:
+                return _sanitize_integration_response(response, request.method)
+            except IntegrationError as exc:
+                raise RemoteRFProtocolError(
+                    str(exc),
+                    details={"integration_code": exc.code},
+                    method=request.method,
+                ) from None
         if (
             not response.error.code
             and response.HasField("result")
@@ -354,7 +513,7 @@ class HostDynamicV2Proxy:
                 route.handles.pop(request.handle, None)
 
     def close_session(self, request):
-        route = self._route(request.session_id)
+        route = self._route(request.session_id, allow_closed=True)
         try:
             return self._forward(
                 route,
@@ -369,7 +528,7 @@ class HostDynamicV2Proxy:
     def sample_frame(self, request):
         route = self._route(request.session_id)
         self._require_host_tag_support(route.host_id, route.blocked_tags)
-        if route.blocked_tags:
+        if not route.is_master:
             if request.direction == grpc_pb2.SAMPLE_DIRECTION_TX and request.kind in {
                 grpc_pb2.SAMPLE_FRAME_OPEN,
                 grpc_pb2.SAMPLE_FRAME_DATA,
@@ -412,6 +571,60 @@ class HostDynamicV2Proxy:
             except Exception:
                 with self._lock:
                     self._sessions.pop(session_id, None)
+
+    def close_gid_async(self, gid: int) -> list[str]:
+        with self._lock:
+            session_ids = []
+            for session_id, route in self._sessions.items():
+                if route.gid == int(gid):
+                    route.closed = True
+                    session_ids.append(session_id)
+        if session_ids:
+            threading.Thread(
+                target=self.close_gid, args=(int(gid), session_ids), daemon=True
+            ).start()
+        return session_ids
+
+    def sync_device_policy(
+        self,
+        gid: int,
+        *,
+        blocked_tags: tuple[str, ...] = (),
+        granted_tags: tuple[str, ...] = (),
+        dtype: str = "",
+    ) -> list[str]:
+        """Update non-master host proxy routes and close Pluto v2 sessions that
+        no longer carry the sidecar grant."""
+        gid = int(gid)
+        clean_blocked = tuple(blocked_tags or ())
+        clean_granted = tuple(granted_tags or ())
+        is_pluto_dtype = str(dtype or "").strip().lower() == "adalm_pluto"
+        to_close: list[str] = []
+        with self._lock:
+            for session_id, route in list(self._sessions.items()):
+                if route.gid != gid or route.is_master:
+                    continue
+                route.blocked_tags = clean_blocked
+                route.granted_tags = clean_granted
+                schema_v2 = route.schema_v2
+                is_pluto = is_pluto_dtype or (
+                    isinstance(schema_v2, dict) and schema_v2.get("device_type") == "adalm_pluto"
+                )
+                if is_pluto:
+                    root_type = _root_type_id(schema_v2)
+                    tags = (
+                        get_method_tags(schema_v2, root_type, "integration_start")
+                        if isinstance(schema_v2, dict)
+                        else ()
+                    ) or ("TX", "+SIDECAR")
+                    if find_blocked_tag(tags, clean_blocked, clean_granted) is not None:
+                        route.closed = True
+                        to_close.append(session_id)
+        if to_close:
+            threading.Thread(
+                target=self.close_gid, args=(gid, to_close), daemon=True
+            ).start()
+        return to_close
 
     def close_all(self) -> int:
         with self._lock:

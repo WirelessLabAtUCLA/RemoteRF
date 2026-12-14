@@ -19,7 +19,7 @@ from __future__ import annotations
 import queue
 import threading
 
-from remoterf_device_core.idl.tags import clean_blocked_tags
+from remoterf_device_core.idl.tags import clean_blocked_tags, clean_granted_tags
 
 from ..common.grpc import grpc_pb2
 from ..common.utils import map_arg, unmap_arg
@@ -177,14 +177,18 @@ def run_bridge(
     args: dict,
     gid: int,
     blocked_tags: tuple[str, ...] = (),
+    granted_tags: tuple[str, ...] | None = None,
     master_bypass: bool = False,
 ) -> dict:
     """Execute one serialized v2 protobuf request for a trusted server tunnel."""
-    from .dynamic_v2 import GRANT_BLOCKED_TAGS, GRANT_MASTER_BYPASS
+    from .dynamic_v2 import GRANT_BLOCKED_TAGS, GRANT_GRANTED_TAGS, GRANT_MASTER_BYPASS
 
     operation = str(operation or "")
     wire = _wire_arg(args)
     token = GRANT_BLOCKED_TAGS.set(clean_blocked_tags(blocked_tags))
+    granted_token = GRANT_GRANTED_TAGS.set(
+        None if granted_tags is None else clean_granted_tags(granted_tags)
+    )
     bypass_token = GRANT_MASTER_BYPASS.set(bool(master_bypass))
     try:
         try:
@@ -200,6 +204,7 @@ def run_bridge(
                 raise
     finally:
         GRANT_MASTER_BYPASS.reset(bypass_token)
+        GRANT_GRANTED_TAGS.reset(granted_token)
         GRANT_BLOCKED_TAGS.reset(token)
     return {"wire": map_arg(response.SerializeToString())}
 

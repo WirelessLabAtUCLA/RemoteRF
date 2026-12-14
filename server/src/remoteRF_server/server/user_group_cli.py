@@ -22,7 +22,7 @@ import re
 from datetime import datetime
 from pathlib import Path
 
-from remoterf_device_core.idl.tags import normalize_tags
+from remoterf_device_core.idl.tags import normalize_tags, normalize_whitelisted_tags
 
 from ..common.utils.panel import print_table
 from .global_onboarding import invite, lan_endpoint
@@ -90,6 +90,10 @@ def _names(raw: str) -> List[str]:
 
 def _tags(raw: str) -> List[str]:
     return list(normalize_tags(_names(raw)))
+
+
+def _whitelist_tags(raw: str) -> List[str]:
+    return list(normalize_whitelisted_tags(_names(raw)))
 
 def make_user_group_local(session) -> None:
     def _prompt_str(msg: str) -> Optional[str]:
@@ -193,6 +197,15 @@ def make_user_group_local(session) -> None:
         return
     blacklisted_tags = _tags(tags_raw) if tags_raw else []
 
+    wl_tags_raw = _prompt_str("Whitelisted inverted tags (e.g. SIDECAR | Enter for none, c to cancel): ")
+    if wl_tags_raw is None:
+        return
+    try:
+        whitelisted_tags = _whitelist_tags(wl_tags_raw) if wl_tags_raw else []
+    except ValueError as exc:
+        print(f"Invalid whitelisted tags: {exc}")
+        return
+
     # Off the LAN means through the Global relay: codes for a LAN-only group
     # cannot be redeemed there and its members cannot log in there.
     lan_only = not _prompt_yes_no("Reachable from outside your network (via Global)? (Y/n): ", default_no=False)
@@ -219,6 +232,7 @@ def make_user_group_local(session) -> None:
     print(f"  lifetime_sec             : {lifetime_sec}")
     print(f"  max_days_ahead           : {horizon_days or 'no limit'}")
     print(f"  blacklisted_tags         : {', '.join(blacklisted_tags) or 'none'}")
+    print(f"  whitelisted_tags         : {', '.join(whitelisted_tags) or 'none'}")
     print(f"  lan_only                 : {'yes' if lan_only else 'no'}")
     print(f"  public                   : {'yes' if public else 'no'}")
     if partners:
@@ -237,6 +251,7 @@ def make_user_group_local(session) -> None:
         lan_only=lan_only,
         max_horizon_sec=horizon_days * 86400,
         blacklisted_tags=blacklisted_tags,
+        whitelisted_tags=whitelisted_tags,
     )
 
     if group_id is not None:
@@ -286,7 +301,7 @@ def remove_user_group_local(session) -> None:
     else:
         print(f"Failed to delete user group {group_id}.")
 
-def list_user_groups_local(session) -> None:
+def list_user_groups_local(session=None, *, json_output: bool = False) -> None:
 
     def _prompt_yes_no(msg: str, default_no: bool = True) -> bool:
         s = (session.prompt(msg) or "").strip().lower()
@@ -300,13 +315,27 @@ def list_user_groups_local(session) -> None:
     groups: List[Dict[str, Any]] = user_group_handler.get_all_user_groups(include_users=include_users) or []
     from .federation import cluster
 
+    if json_output:
+        from .json_output import print_json
+
+        print_json([
+            {
+                **group,
+                "shared_with": list(cluster.shared_with(group["group_id"])),
+            }
+            for group in groups
+        ])
+        return
+
     for group in groups:
         group["devices_whitelist"] = group.get("devices_whitelist") or "all"
         group["blacklisted_tags"] = ", ".join(group.get("blacklisted_tags") or []) or "-"
+        group["whitelisted_tags"] = ", ".join(group.get("whitelisted_tags") or []) or "-"
         group["shared_with"] = ", ".join(cluster.shared_with(group["group_id"])) or "-"
     columns = [
-        "group_id", "group_name", "devices_whitelist", "blacklisted_tags", "max_reservation_time_sec",
-        "max_reservations", "lifetime_sec", "max_horizon_sec", "lan_only", "shared_with", "created_at",
+        "group_id", "group_name", "devices_whitelist", "blacklisted_tags", "whitelisted_tags",
+        "max_reservation_time_sec", "max_reservations", "lifetime_sec", "max_horizon_sec",
+        "lan_only", "shared_with", "created_at",
     ] + (["users"] if include_users else [])
     print_table("User groups", groups, columns, empty="No user groups found.")
 
@@ -430,6 +459,17 @@ def edit_user_group_local(session) -> None:
         return
     blacklisted_tags = _tags(tags_raw) if tags_raw else None
 
+    wl_tags_raw = _prompt_raw(
+        "New whitelisted inverted tags (e.g. SIDECAR | none to clear | Enter unchanged, c cancel): "
+    )
+    if wl_tags_raw is None:
+        return
+    try:
+        whitelisted_tags = _whitelist_tags(wl_tags_raw) if wl_tags_raw else None
+    except ValueError as exc:
+        print(f"Invalid whitelisted tags: {exc}")
+        return
+
     from .federation import cluster
 
     share = None  # unchanged
@@ -452,6 +492,7 @@ def edit_user_group_local(session) -> None:
         and horizon_days is None
         and lan_only is None
         and blacklisted_tags is None
+        and whitelisted_tags is None
         and share is None
     ):
         print("No changes specified. Nothing to do.")
@@ -473,6 +514,7 @@ def edit_user_group_local(session) -> None:
     print(f"  max_days_ahead          : {(horizon_days or 'no limit') if horizon_days is not None else '(unchanged)'}")
     print(f"  lan_only                : {('yes' if lan_only else 'no') if lan_only is not None else '(unchanged)'}")
     print(f"  blacklisted_tags        : {(', '.join(blacklisted_tags) or 'none') if blacklisted_tags is not None else '(unchanged)'}")
+    print(f"  whitelisted_tags        : {(', '.join(whitelisted_tags) or 'none') if whitelisted_tags is not None else '(unchanged)'}")
     print(f"  shared_with             : {(', '.join(share) or 'nothing') if share is not None else '(unchanged)'}")
 
     if not _prompt_yes_no("Proceed? (y/n): "):
@@ -486,7 +528,7 @@ def edit_user_group_local(session) -> None:
             print(f"Sharing unchanged: {exc}")
             return
     if not any(v is not None for v in (group_name, devices_whitelist, max_res_time, max_reservations,
-                                         lifetime_sec, horizon_days, lan_only, blacklisted_tags)):
+                                         lifetime_sec, horizon_days, lan_only, blacklisted_tags, whitelisted_tags)):
         return
 
     ok = user_group_handler.edit_user_group(
@@ -499,6 +541,7 @@ def edit_user_group_local(session) -> None:
         lan_only=lan_only,
         max_horizon_sec=None if horizon_days is None else horizon_days * 86400,
         blacklisted_tags=blacklisted_tags,
+        whitelisted_tags=whitelisted_tags,
     )
 
     if ok:
@@ -830,6 +873,7 @@ def export_user_groups_csv_local() -> Optional[Path]:
         "group_name", "name",
         "devices_whitelist",
         "blacklisted_tags",
+        "whitelisted_tags",
         "max_reservation_time_sec",
         "max_reservations",
         "lifetime_sec",

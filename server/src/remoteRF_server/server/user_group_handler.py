@@ -24,7 +24,11 @@ from pathlib import Path
 from functools import wraps
 from typing import Optional, Tuple, List
 
-from remoterf_device_core.idl.tags import BLOCK_ALL_TAG, normalize_tags
+from remoterf_device_core.idl.tags import (
+    BLOCK_ALL_TAG,
+    normalize_tags,
+    normalize_whitelisted_tags,
+)
 
 from ..common.utils import *
 from .federation.migrations import ADMIN_GROUP, migrate_gate_f_usergroups_schema
@@ -111,6 +115,29 @@ def _parse_blacklisted_tags(raw) -> list[str]:
         return [BLOCK_ALL_TAG]
 
 
+def _parse_whitelisted_tags(raw) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return []
+        try:
+            parsed = json.loads(text)
+        except Exception:
+            return []
+    elif isinstance(raw, (list, tuple)):
+        parsed = list(raw)
+    else:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    try:
+        return list(normalize_whitelisted_tags(parsed))
+    except (TypeError, ValueError):
+        return []
+
+
 class UserGroupHandler:
     '''
     Handles user groups and enrollment codes.
@@ -189,6 +216,23 @@ class UserGroupHandler:
         self.db.commit()
         self.db.close()
         self.lock = threading.RLock()
+        self._policy_version = 0
+
+    def _bump_policy_version(self) -> None:
+        self._policy_version = int(getattr(self, "_policy_version", 0)) + 1
+
+    def _notify_policy_change(self) -> None:
+        try:
+            from . import reservation as _res
+
+            if getattr(_res, "user_group_handler", None) is not self:
+                return
+            handler = getattr(_res, "reservation_handler", None)
+            reeval = getattr(handler, "reevaluate_active_holders", None)
+            if callable(reeval):
+                reeval()
+        except Exception:
+            logger.warning("Failed re-evaluating active holders after group edit", exc_info=True)
 
     @db_connection
     def create_user_group(
@@ -202,6 +246,7 @@ class UserGroupHandler:
         lan_only: bool = False,
         max_horizon_sec: int = DEFAULT_HORIZON_SEC,
         blacklisted_tags: list[str] | None = None,
+        whitelisted_tags: list[str] | None = None,
     ) -> Optional[int]:
         try:
             if not isinstance(group_name, str) or not group_name.strip():
@@ -227,6 +272,16 @@ class UserGroupHandler:
                 except (TypeError, ValueError):
                     return None
 
+            if whitelisted_tags is None:
+                wl_tags_list: list[str] = []
+            else:
+                if isinstance(whitelisted_tags, str) or not isinstance(whitelisted_tags, (list, tuple)):
+                    return None
+                try:
+                    wl_tags_list = list(normalize_whitelisted_tags(whitelisted_tags))
+                except (TypeError, ValueError):
+                    return None
+
             try:
                 max_reservation_time_sec = int(max_reservation_time_sec)
                 max_reservations = int(max_reservations)
@@ -244,13 +299,14 @@ class UserGroupHandler:
 
             devices_json = json.dumps(devices_whitelist)
             tags_json = json.dumps(tags_list)
+            wl_tags_json = json.dumps(wl_tags_list)
 
             # ---- insert ----
             self.cursor.execute(
                 """
                 INSERT INTO UserGroups
-                (group_name, devices_whitelist, max_reservation_time_sec, max_reservations, lifetime_sec, created_at, lan_only, max_horizon_sec, blacklisted_tags)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (group_name, devices_whitelist, max_reservation_time_sec, max_reservations, lifetime_sec, created_at, lan_only, max_horizon_sec, blacklisted_tags, whitelisted_tags)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     group_name.strip(),
@@ -262,6 +318,7 @@ class UserGroupHandler:
                     int(bool(lan_only)),
                     max_horizon_sec,
                     tags_json,
+                    wl_tags_json,
                 ),
             )
             group_id = self.cursor.lastrowid
@@ -381,13 +438,15 @@ class UserGroupHandler:
         login here that no other group holds goes with it."""
         members = self._group_members(group_id)
         deleted = self._delete_user_group(group_id=group_id)
-        if deleted and members:
-            try:
-                from .reservation import reservation_handler
+        if deleted:
+            if members:
+                try:
+                    from .reservation import reservation_handler
 
-                reservation_handler.drop_orphans(members)
-            except Exception:  # noqa: BLE001 - the group is gone either way
-                pass
+                    reservation_handler.drop_orphans(members)
+                except Exception:  # noqa: BLE001 - the group is gone either way
+                    pass
+            self._notify_policy_change()
         return deleted
 
     @db_connection
@@ -423,12 +482,12 @@ class UserGroupHandler:
             self.cursor.execute("DELETE FROM EnrollmentCodes WHERE group_id = ?", (group_id,))
             self.cursor.execute("DELETE FROM UsersLookup WHERE group_id = ?", (group_id,))
             self.cursor.execute("DELETE FROM UserGroups WHERE group_id = ?", (group_id,))
+            self._bump_policy_version()
 
             return True
         except Exception:
             return False
 
-    @db_connection
     def edit_user_group(
         self,
         *,
@@ -441,6 +500,41 @@ class UserGroupHandler:
         lan_only: bool = None,
         max_horizon_sec: int = None,
         blacklisted_tags: list[str] = None,
+        whitelisted_tags: list[str] = None,
+    ) -> bool:
+        updated = self._edit_user_group(
+            group_id=group_id,
+            group_name=group_name,
+            devices_whitelist=devices_whitelist,
+            max_reservation_time_sec=max_reservation_time_sec,
+            max_reservations=max_reservations,
+            lifetime_sec=lifetime_sec,
+            lan_only=lan_only,
+            max_horizon_sec=max_horizon_sec,
+            blacklisted_tags=blacklisted_tags,
+            whitelisted_tags=whitelisted_tags,
+        )
+        if updated and any(
+            field is not None
+            for field in (whitelisted_tags, blacklisted_tags, lan_only, devices_whitelist)
+        ):
+            self._notify_policy_change()
+        return updated
+
+    @db_connection
+    def _edit_user_group(
+        self,
+        *,
+        group_id: int,
+        group_name: str = None,
+        devices_whitelist: list[int] = None,
+        max_reservation_time_sec: int = None,
+        max_reservations: int = None,
+        lifetime_sec: int = None,
+        lan_only: bool = None,
+        max_horizon_sec: int = None,
+        blacklisted_tags: list[str] = None,
+        whitelisted_tags: list[str] = None,
     ) -> bool:
         try:
             try:
@@ -459,6 +553,7 @@ class UserGroupHandler:
                 or devices_whitelist
                 or (lifetime_sec is not None and int(lifetime_sec) != 0)
                 or bool(blacklisted_tags)
+                or bool(lan_only)
             ):
                 return False
 
@@ -536,12 +631,23 @@ class UserGroupHandler:
                 sets.append("blacklisted_tags = ?")
                 params.append(json.dumps(tags_list))
 
+            if whitelisted_tags is not None:
+                if isinstance(whitelisted_tags, str) or not isinstance(whitelisted_tags, (list, tuple)):
+                    return False
+                try:
+                    wl_tags_list = list(normalize_whitelisted_tags(whitelisted_tags))
+                except (TypeError, ValueError):
+                    return False
+                sets.append("whitelisted_tags = ?")
+                params.append(json.dumps(wl_tags_list))
+
             if not sets:
                 return False
 
             params.append(group_id)
             sql = f"UPDATE UserGroups SET {', '.join(sets)} WHERE group_id = ?"
             self.cursor.execute(sql, tuple(params))
+            self._bump_policy_version()
             return True
         except Exception:
             return False
@@ -551,7 +657,12 @@ class UserGroupHandler:
         try:
             include_users = bool(include_users)
 
-            self.cursor.execute("""
+            cols = {
+                str(r[1])
+                for r in self.cursor.execute("PRAGMA table_info(UserGroups)").fetchall() or []
+            }
+            wl_col = "whitelisted_tags" if "whitelisted_tags" in cols else "'[]'"
+            self.cursor.execute(f"""
                 SELECT
                     group_id,
                     group_name,
@@ -562,7 +673,8 @@ class UserGroupHandler:
                     created_at,
                     lan_only,
                     max_horizon_sec,
-                    blacklisted_tags
+                    blacklisted_tags,
+                    {wl_col}
                 FROM UserGroups
                 ORDER BY group_id ASC
             """)
@@ -617,6 +729,7 @@ class UserGroupHandler:
                     "lan_only": bool(r[7]),
                     "max_horizon_sec": int(r[8]),
                     "blacklisted_tags": _parse_blacklisted_tags(r[9]),
+                    "whitelisted_tags": _parse_whitelisted_tags(r[10]),
                     "created_at": str(created_at) if created_at is not None else None,
                 }
                 if include_users:
@@ -909,17 +1022,24 @@ class UserGroupHandler:
                 "DELETE FROM EnrollmentCodes WHERE code_name = ? AND uses <= 0",
                 (code_name,),
             )
+            if group_id >= 0:
+                self._bump_policy_version()
 
             return True
         except Exception:
             return False
 
-    @db_connection
     def forget_user(self, *, uid: int | None = None) -> None:
         """Drop an account's group memberships, and the principal a proxy
         hangs off; None drops everyone's (a purge)."""
+        self._forget_user(uid=uid)
+        self._notify_policy_change()
+
+    @db_connection
+    def _forget_user(self, *, uid: int | None = None) -> None:
         where, args = ("", ()) if uid is None else (" WHERE {} = ?", (int(uid),))
         self.cursor.execute("DELETE FROM UsersLookup" + where.format("user_id"), args)
+        self._bump_policy_version()
         for table in ("FederatedPrincipals", "GlobalAccountLinks"):
             try:
                 self.cursor.execute(f"DELETE FROM {table}" + where.format("local_account_id"), args)
@@ -1109,6 +1229,72 @@ class UserGroupHandler:
             return (False, [])
 
     @db_connection
+    def get_users_whitelisted_tags(
+        self, *, uid: int, device_id: int
+    ) -> tuple[bool, bool, list[str]]:
+        """(allowed, is_admin_group, whitelisted_tags) for ``uid`` on ``device_id``.
+
+        Only groups that grant access to ``device_id`` participate, and an
+        inverted tag is granted when ANY such group whitelists it (union,
+        case-insensitive). Members of ``admin`` have ``is_admin_group=True``
+        and bypass all tag restrictions.
+        """
+        try:
+            uid = int(uid)
+            device_id = int(device_id)
+            if uid < 0 or device_id < 0:
+                return (False, False, [])
+
+            group_ids = self._user_group_ids(uid)
+            if not group_ids:
+                return (False, False, [])
+
+            cols = {
+                str(r[1])
+                for r in self.cursor.execute("PRAGMA table_info(UserGroups)").fetchall() or []
+            }
+            wl_col = "whitelisted_tags" if "whitelisted_tags" in cols else "'[]'"
+            lan_col = "lan_only" if "lan_only" in cols else "0"
+            placeholders = ",".join(["?"] * len(group_ids))
+            self.cursor.execute(
+                f"SELECT group_name, devices_whitelist, {wl_col}, {lan_col} FROM UserGroups WHERE group_id IN ({placeholders})",
+                tuple(group_ids),
+            )
+            rows = self.cursor.fetchall()
+            if not rows:
+                return (False, False, [])
+
+            allowed = False
+            seen: set[str] = set()
+            whitelisted: list[str] = []
+
+            for group_name, wl_str, tags_raw, is_lan_only in rows:
+                if group_name == ADMIN_GROUP:
+                    return (True, True, [])
+                whitelist = _parse_devices_whitelist(wl_str)
+                if not whitelist_allows(whitelist, device_id):
+                    continue
+                allowed = True
+                if is_lan_only:
+                    continue
+                for tag in _parse_whitelisted_tags(tags_raw):
+                    folded = tag.casefold()
+                    if folded not in seen:
+                        seen.add(folded)
+                        whitelisted.append(tag)
+
+            if not allowed:
+                return (False, False, [])
+            return (True, False, whitelisted)
+        except Exception:
+            logger.exception(
+                "Failed querying whitelisted function tags for uid=%r device_id=%r",
+                uid,
+                device_id,
+            )
+            raise
+
+    @db_connection
     def get_users_max_reservations(self, *, uid: int, device_id: int) -> tuple[bool, int]:
         # if the same device shows up in multiple groups, return the highest max_reservations
         try:
@@ -1289,8 +1475,14 @@ class UserGroupHandler:
         except Exception:
             return (False, 0, 0, -1)
         
-    @db_connection
     def check_expiration_and_cleanup(self) -> dict:
+        result = self._check_expiration_and_cleanup()
+        if result.get("expired_groups_deleted", 0) > 0:
+            self._notify_policy_change()
+        return result
+
+    @db_connection
+    def _check_expiration_and_cleanup(self) -> dict:
         def _parse_dt(v):
             if v is None:
                 return None
@@ -1391,6 +1583,8 @@ class UserGroupHandler:
                         groups_deleted += 1
                 except Exception:
                     continue
+            if groups_deleted > 0:
+                self._bump_policy_version()
 
             return {
                 "expired_groups_deleted": groups_deleted,

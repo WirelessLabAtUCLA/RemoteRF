@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "remoterf-device-core"
-version = "0.1.25"
+version = "0.1.26"
 description = "RemoteRF device protocol, IDL and built-in driver schemas shared by the lab Server and Host"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -34,4 +34,9 @@ drivers = ["remoterf-device-core[bluetooth,gps,krakensdr,rfbeam_kmd7,ti_awr6843,
 where = ["src"]
 
 [tool.setuptools.package-data]
-remoterf_device_core = ["schemas.json", "grpc/*.proto", "drivers/ti_awr6843/configs/*.cfg"]
+remoterf_device_core = [
+  "schemas.json",
+  "grpc/*.proto",
+  "drivers/ti_awr6843/configs/*.cfg",
+  "adapters/pluto_fastslot/integration.json",
+]

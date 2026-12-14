@@ -36,11 +36,16 @@ from .schema import (
 from .tags import (
     BLOCK_ALL_TAG,
     HOST_FUNCTION_TAGS_CAPABILITY,
+    INVERTED_TAG_PREFIX,
     OLD_HOST_TAGS_ERROR,
     blocked_tag_message,
     clean_blocked_tags,
     find_blocked_tag,
+    clean_granted_tags,
+    GRANT_ALL_TAG,
+    is_inverted_tag,
     normalize_tags,
+    normalize_whitelisted_tags,
     v1_function_label,
     v1_method_name,
 )

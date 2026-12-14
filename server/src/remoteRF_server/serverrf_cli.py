@@ -2111,7 +2111,7 @@ def cmd_devices_wipe(argv: List[str]) -> int:
 def cmd_groups_list(argv):
     from remoteRF_server.server.user_group_cli import list_user_groups_local
 
-    list_user_groups_local(_prompt_session())
+    list_user_groups_local(None, json_output="--json" in argv)
 
 
 def _comma_tags(raw: object, flag: str = "--blacklist-tags") -> List[str]:
@@ -2121,6 +2121,15 @@ def _comma_tags(raw: object, flag: str = "--blacklist-tags") -> List[str]:
     if not parts:
         raise ValueError(f"{flag} must list at least one tag")
     return list(normalize_tags(parts))
+
+
+def _comma_whitelist_tags(raw: object, flag: str = "--whitelist-tags") -> List[str]:
+    from remoterf_device_core.idl.tags import normalize_whitelisted_tags
+
+    parts = [part.strip() for part in re.split(r"[\s,]+", str(raw or "")) if part.strip()]
+    if not parts:
+        raise ValueError(f"{flag} must list at least one tag")
+    return list(normalize_whitelisted_tags(parts))
 
 
 def cmd_groups_create(argv):
@@ -2135,7 +2144,7 @@ def cmd_groups_create(argv):
 
     parsed, error = _parse_create_args(
         argv,
-        value_flags={"devices", "max-reservations", "max-time", "horizon", "lifetime", "share", "blacklist-tags"},
+        value_flags={"devices", "max-reservations", "max-time", "horizon", "lifetime", "share", "blacklist-tags", "whitelist-tags"},
         bool_flags={"yes", "json", "lan-only", "public"},
     )
     if error:
@@ -2158,6 +2167,7 @@ def cmd_groups_create(argv):
         horizon = _bounded_int(flags.get("horizon", str(7 * 86400)), "--horizon", minimum=0)
         lifetime = _bounded_int(flags.get("lifetime", "0"), "--lifetime", minimum=0)
         blacklisted_tags = _comma_tags(flags["blacklist-tags"]) if "blacklist-tags" in flags else []
+        whitelisted_tags = _comma_whitelist_tags(flags["whitelist-tags"]) if "whitelist-tags" in flags else []
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
@@ -2177,6 +2187,7 @@ def cmd_groups_create(argv):
         lan_only=lan_only,
         max_horizon_sec=horizon,
         blacklisted_tags=blacklisted_tags,
+        whitelisted_tags=whitelisted_tags,
     )
     if group_id is None:
         now = groups.user_group_handler.get_all_user_groups(include_users=False) or []
@@ -2207,6 +2218,7 @@ def cmd_groups_create(argv):
             "group_id": int(group_id), "group_name": name,
             "devices_whitelist": created_group.get("devices_whitelist", devices),
             "blacklisted_tags": created_group.get("blacklisted_tags", blacklisted_tags),
+            "whitelisted_tags": created_group.get("whitelisted_tags", whitelisted_tags),
             "max_reservations": created_group.get("max_reservations", max_reservations),
             "max_reservation_time_sec": created_group.get("max_reservation_time_sec", max_time),
             "max_horizon_sec": created_group.get("max_horizon_sec", horizon),
@@ -2233,8 +2245,8 @@ def cmd_groups_edit(argv):
         return 1
     parsed, error = _parse_create_args(
         argv,
-        value_flags={"name", "devices", "max-reservations", "max-time", "lifetime", "horizon", "share", "blacklist-tags"},
-        bool_flags={"yes", "json", "lan-only", "no-lan-only", "clear-blacklist-tags"},
+        value_flags={"name", "devices", "max-reservations", "max-time", "lifetime", "horizon", "share", "blacklist-tags", "whitelist-tags"},
+        bool_flags={"yes", "json", "lan-only", "no-lan-only", "clear-blacklist-tags", "clear-whitelist-tags"},
     )
     if error:
         print(f"ERROR: {error}", file=sys.stderr)
@@ -2248,6 +2260,9 @@ def cmd_groups_edit(argv):
         return 1
     if "blacklist-tags" in flags and "clear-blacklist-tags" in flags:
         print("ERROR: --blacklist-tags and --clear-blacklist-tags are mutually exclusive", file=sys.stderr)
+        return 1
+    if "whitelist-tags" in flags and "clear-whitelist-tags" in flags:
+        print("ERROR: --whitelist-tags and --clear-whitelist-tags are mutually exclusive", file=sys.stderr)
         return 1
     change_flags = set(flags) - {"yes", "json"}
     if not change_flags:
@@ -2280,6 +2295,12 @@ def cmd_groups_edit(argv):
             blacklisted_tags = _comma_tags(flags["blacklist-tags"])
         else:
             blacklisted_tags = None
+        if flags.get("clear-whitelist-tags"):
+            whitelisted_tags = []
+        elif "whitelist-tags" in flags:
+            whitelisted_tags = _comma_whitelist_tags(flags["whitelist-tags"])
+        else:
+            whitelisted_tags = None
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
@@ -2300,7 +2321,7 @@ def cmd_groups_edit(argv):
             print(f"ERROR: sharing unchanged: {exc}", file=sys.stderr)
             return 1
 
-    fields = (name, devices, max_time, max_reservations, lifetime, horizon, lan_only, blacklisted_tags)
+    fields = (name, devices, max_time, max_reservations, lifetime, horizon, lan_only, blacklisted_tags, whitelisted_tags)
     if any(value is not None for value in fields):
         ok = groups.user_group_handler.edit_user_group(
             group_id=group_id,
@@ -2312,6 +2333,7 @@ def cmd_groups_edit(argv):
             lan_only=lan_only,
             max_horizon_sec=horizon,
             blacklisted_tags=blacklisted_tags,
+            whitelisted_tags=whitelisted_tags,
         )
         if not ok:
             print(f"ERROR: failed to update group {ref!r}", file=sys.stderr)

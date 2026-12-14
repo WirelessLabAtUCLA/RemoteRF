@@ -614,7 +614,391 @@ class ReservationBlockedTagsTests(unittest.TestCase):
 
         by_dev = {args[0]: kwargs for args, kwargs in set_calls}
         self.assertEqual(by_dev["3"], {"bypass": False, "blocked_tags": ("TX",)})
-        self.assertEqual(by_dev["4"], {"bypass": True})
+        self.assertEqual(by_dev["4"], {"bypass": True, "granted_tags": ("*",)})
+
+
+class _SidecarRadioSchema(_TaggedRadioSchema):
+    device_type = "sidecar_radio"
+    driver_version = "0.1.0"
+
+    def __init__(self):
+        super().__init__()
+        self.sidecar_calls = 0
+
+    @idl_expose(kind="call", tag="+SIDECAR")
+    def call_sidecar_op(self) -> str:
+        self.sidecar_calls += 1
+        return f"sidecar-{self.sidecar_calls}"
+
+
+def _build_sidecar_v2_schema():
+    from remoterf_device_core.idl.v2 import build_schema, method, object_type, overload
+
+    return build_schema(
+        device_type="sidecar_v2",
+        client_class="SidecarV2",
+        driver_version="0.1.0",
+        native_api={"name": "sidecar", "target_version": "1.0"},
+        hardware_profiles=["default"],
+        objects=[
+            object_type(
+                "sidecar.Radio",
+                kind="remote_handle",
+                mutability="remote_handle",
+                methods=["tx_op", "sidecar_op", "rx_op"],
+            )
+        ],
+        methods=[
+            method("tx_op", "sidecar.Radio", [overload("default", [])], tag="TX"),
+            method("sidecar_op", "sidecar.Radio", [overload("default", [])], tag="+SIDECAR"),
+            method("rx_op", "sidecar.Radio", [overload("default", [])]),
+        ],
+        errors=[],
+        capability_fields=[],
+        coverage={
+            "sidecar.Radio.tx_op": "implemented",
+            "sidecar.Radio.sidecar_op": "implemented",
+            "sidecar.Radio.rx_op": "implemented",
+        },
+    )
+
+
+class InvertedTagPolicyTests(unittest.TestCase):
+    def _make_groups_db(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        db_dir = Path(tmp.name)
+        from remoteRF_server.server import user_group_handler as ugh
+
+        with mock.patch.object(ugh, "get_db_dir", return_value=db_dir):
+            groups = ugh.UserGroupHandler()
+        return db_dir, groups
+
+    @staticmethod
+    def _enroll(groups: UserGroupHandler, uid: int, group_id: int, code: str) -> None:
+        groups.create_enrollment_codes(code_names=[code], group_id=group_id, uses=10, duration_sec=0)
+        assert groups.enroll_user_with_code(uid=uid, code_name=code)
+
+    def test_effective_policy_matrix_for_inverted_tags(self):
+        _db_dir, groups = self._make_groups_db()
+        (admin_row,) = [g for g in groups.get_all_user_groups(include_users=False) if g["group_name"] == "admin"]
+        g_admin = int(admin_row["group_id"])
+
+        g_global = int(groups.create_user_group(
+            group_name="global", devices_whitelist=[3], max_reservation_time_sec=600,
+            max_reservations=2, lifetime_sec=0, lan_only=False, blacklisted_tags=[], whitelisted_tags=[],
+        ))
+        g_global_notx = int(groups.create_user_group(
+            group_name="global-notx", devices_whitelist=[3], max_reservation_time_sec=600,
+            max_reservations=2, lifetime_sec=0, lan_only=False, blacklisted_tags=["TX"], whitelisted_tags=[],
+        ))
+        g_sidecar = int(groups.create_user_group(
+            group_name="sidecar-ok", devices_whitelist=[3], max_reservation_time_sec=600,
+            max_reservations=2, lifetime_sec=0, lan_only=False, blacklisted_tags=["TX"], whitelisted_tags=["+sidecar"],
+        ))
+        g_other_dev = int(groups.create_user_group(
+            group_name="sidecar-dev4", devices_whitelist=[4], max_reservation_time_sec=600,
+            max_reservations=2, lifetime_sec=0, lan_only=False, blacklisted_tags=[], whitelisted_tags=["SIDECAR"],
+        ))
+        g_lan_sidecar = int(groups.create_user_group(
+            group_name="lan-sidecar", devices_whitelist=[3], max_reservation_time_sec=600,
+            max_reservations=2, lifetime_sec=0, lan_only=True, blacklisted_tags=[], whitelisted_tags=["SIDECAR"],
+        ))
+        g_wild = int(groups.create_user_group(
+            group_name="wild-bl", devices_whitelist=[3], max_reservation_time_sec=600,
+            max_reservations=2, lifetime_sec=0, lan_only=False, blacklisted_tags=[BLOCK_ALL_TAG], whitelisted_tags=["SIDECAR"],
+        ))
+
+        # Enroll users for every matrix case:
+        # 1: global_user -> only in global
+        self._enroll(groups, 1, g_global, "M1")
+        # 2: global_notx_user -> global-notx + sidecar-dev4 (different device whitelist must not grant on dev 3)
+        self._enroll(groups, 2, g_global_notx, "M2A")
+        self._enroll(groups, 2, g_other_dev, "M2B")
+        # 3: whitelisted_user -> sidecar-ok + global (no TX blacklist, has SIDECAR whitelist)
+        self._enroll(groups, 3, g_global, "M3A")
+        self._enroll(groups, 3, g_sidecar, "M3B")
+        # 4: sidecar_notx_user -> sidecar-ok only (TX blacklisted, SIDECAR whitelisted)
+        self._enroll(groups, 4, g_sidecar, "M4")
+        # 5: admin_group_user -> admin group
+        self._enroll(groups, 5, g_admin, "M5")
+        # 6: admin_role_no_groups -> no groups
+        # 7: power_role_no_groups -> no groups
+        # 8: admin_role_with_whitelist -> sidecar-ok (blacklists TX, whitelists SIDECAR)
+        self._enroll(groups, 8, g_sidecar, "M8")
+        # 9: power_role_with_notx -> global-notx (blacklists TX, no whitelist)
+        self._enroll(groups, 9, g_global_notx, "M9")
+        # 10: remote_plus_lan_wl -> global (non-LAN, no wl) + lan-sidecar (LAN-only, has wl)
+        self._enroll(groups, 10, g_global, "M10A")
+        self._enroll(groups, 10, g_lan_sidecar, "M10B")
+        # 11: lan_only_wl -> ONLY lan-sidecar
+        self._enroll(groups, 11, g_lan_sidecar, "M11")
+        # 12: admin_role_lan_only -> Admin role + ONLY lan-sidecar
+        self._enroll(groups, 12, g_lan_sidecar, "M12")
+        # 13: admin_role_remote_plus_lan -> Admin role + global + lan-sidecar
+        self._enroll(groups, 13, g_global, "M13A")
+        self._enroll(groups, 13, g_lan_sidecar, "M13B")
+        # 14: admin_role_in_admin_group -> Admin role + admin group
+        self._enroll(groups, 14, g_admin, "M14")
+        # 15: wild_user -> wild-bl (blacklist '*' + whitelist SIDECAR)
+        self._enroll(groups, 15, g_wild, "M15")
+
+        uids = {
+            "global_user": 1,
+            "global_notx_user": 2,
+            "whitelisted_user": 3,
+            "sidecar_notx_user": 4,
+            "admin_group_user": 5,
+            "admin_role_no_groups": 6,
+            "power_role_no_groups": 7,
+            "admin_role_with_whitelist": 8,
+            "power_role_with_notx": 9,
+            "remote_plus_lan_wl": 10,
+            "lan_only_wl": 11,
+            "admin_role_lan_only": 12,
+            "admin_role_remote_plus_lan": 13,
+            "admin_role_in_admin_group": 14,
+            "wild_user": 15,
+        }
+        roles = {
+            "admin_role_no_groups": [["Admin"]],
+            "power_role_no_groups": [["Power User", 10, 3600, "[3]"]],
+            "admin_role_with_whitelist": [["Admin"]],
+            "power_role_with_notx": [["Power User", 10, 3600, "[3]"]],
+            "admin_role_lan_only": [["Admin"]],
+            "admin_role_remote_plus_lan": [["Admin"]],
+            "admin_role_in_admin_group": [["Admin"]],
+        }
+        fake_perms = mock.Mock()
+        fake_perms.get_perms.side_effect = lambda u: roles.get(u, [["Normal User"]])
+
+        handler = reservation.ReservationHandler.__new__(reservation.ReservationHandler)
+        handler.get_uid = mock.Mock(side_effect=lambda u: uids[u])
+
+        from remoterf_device_core.idl.tags import GRANT_ALL_TAG, find_blocked_tag
+
+        with mock.patch.object(reservation, "perms", fake_perms), \
+                mock.patch.object(reservation, "user_group_handler", groups):
+            # Normal user in global: no plain blacklist, no inverted grants -> +SIDECAR denied at enforcement.
+            self.assertEqual(handler._blocked_tags_for_holder_locked("global_user", 3), ())
+            self.assertEqual(handler._granted_tags_for_holder_locked("global_user", 3), ())
+            self.assertEqual(find_blocked_tag(("+SIDECAR",), (), ()), "+SIDECAR")
+
+            # Normal user with TX blacklist + whitelist on OTHER device: TX blocked, no SIDECAR grant on dev 3.
+            self.assertEqual(handler._blocked_tags_for_holder_locked("global_notx_user", 3), ("TX",))
+            self.assertEqual(handler._granted_tags_for_holder_locked("global_notx_user", 3), ())
+
+            # Group with whitelist: SIDECAR granted, no TX blacklist.
+            self.assertEqual(handler._blocked_tags_for_holder_locked("whitelisted_user", 3), ())
+            self.assertEqual(handler._granted_tags_for_holder_locked("whitelisted_user", 3), ("sidecar",))
+            self.assertIsNone(find_blocked_tag(("+SIDECAR",), (), ("sidecar",)))
+
+            # Group with whitelist + TX blacklist: SIDECAR granted, TX still blocked.
+            self.assertEqual(handler._blocked_tags_for_holder_locked("sidecar_notx_user", 3), ("TX",))
+            self.assertEqual(handler._granted_tags_for_holder_locked("sidecar_notx_user", 3), ("sidecar",))
+            self.assertEqual(find_blocked_tag(("TX", "+SIDECAR"), ("TX",), ("sidecar",)), "TX")
+
+            # Built-in admin group: no blacklist, wildcard grant ('*',).
+            self.assertEqual(handler._blocked_tags_for_holder_locked("admin_group_user", 3), ())
+            self.assertEqual(handler._granted_tags_for_holder_locked("admin_group_user", 3), (GRANT_ALL_TAG,))
+
+            # Admin role and Power User role: bypass plain blacklist, do NOT grant inverted tags.
+            self.assertEqual(handler._blocked_tags_for_holder_locked("admin_role_no_groups", 3), ())
+            self.assertEqual(handler._granted_tags_for_holder_locked("admin_role_no_groups", 3), ())
+            self.assertEqual(handler._blocked_tags_for_holder_locked("power_role_no_groups", 3), ())
+            self.assertEqual(handler._granted_tags_for_holder_locked("power_role_no_groups", 3), ())
+
+            # Admin/Power User with granting group: TX blacklist ignored, non-LAN whitelist respected.
+            self.assertEqual(handler._blocked_tags_for_holder_locked("admin_role_with_whitelist", 3), ())
+            self.assertEqual(handler._granted_tags_for_holder_locked("admin_role_with_whitelist", 3), ("sidecar",))
+            self.assertEqual(handler._blocked_tags_for_holder_locked("power_role_with_notx", 3), ())
+            self.assertEqual(handler._granted_tags_for_holder_locked("power_role_with_notx", 3), ())
+            self.assertEqual(handler._blocked_tags_for_holder_locked("admin_role_in_admin_group", 3), ())
+            self.assertEqual(handler._granted_tags_for_holder_locked("admin_role_in_admin_group", 3), (GRANT_ALL_TAG,))
+
+            # D4: LAN-only groups NEVER grant inverted tags (even on LAN or for Admin role).
+            self.assertEqual(handler._granted_tags_for_holder_locked("remote_plus_lan_wl", 3), ())
+            self.assertEqual(handler._granted_tags_for_holder_locked("admin_role_remote_plus_lan", 3), ())
+            self.assertEqual(handler._granted_tags_for_holder_locked("lan_only_wl", 3), ())
+            self.assertEqual(handler._granted_tags_for_holder_locked("admin_role_lan_only", 3), ())
+            # Federated reservation still blocks lan_only user's plain calls via ('*',).
+            self.assertEqual(handler._blocked_tags_for_holder_locked("lan_only_wl", 3, relayed_only=True), (BLOCK_ALL_TAG,))
+
+            # Wildcard '*' in blacklist blocks all plain tags (e.g. TX) even if SIDECAR is whitelisted;
+            # inverted +SIDECAR is controlled independently by granted_tags (C1).
+            self.assertEqual(handler._blocked_tags_for_holder_locked("wild_user", 3), (BLOCK_ALL_TAG,))
+            self.assertEqual(handler._granted_tags_for_holder_locked("wild_user", 3), ("SIDECAR",))
+            self.assertEqual(find_blocked_tag(("TX", "+SIDECAR"), (BLOCK_ALL_TAG,), ("SIDECAR",)), "TX")
+            self.assertEqual(find_blocked_tag(("+SIDECAR",), (BLOCK_ALL_TAG,), ()), "+SIDECAR")
+            self.assertIsNone(find_blocked_tag(("+SIDECAR",), (BLOCK_ALL_TAG,), ("SIDECAR",)))
+
+            # Lookup error in granted-tags fails closed to ().
+            with mock.patch.object(groups, "get_users_whitelisted_tags", side_effect=RuntimeError("db err")):
+                with self.assertLogs(reservation.logger, level="ERROR"):
+                    self.assertEqual(handler._granted_tags_for_holder_locked("whitelisted_user", 3), ())
+
+    def test_update_devices_and_host_device_schema_for_inverted_tags(self):
+        db_dir, groups = self._make_groups_db()
+        (admin_row,) = [g for g in groups.get_all_user_groups(include_users=False) if g["group_name"] == "admin"]
+        g_global = int(groups.create_user_group(
+            group_name="global", devices_whitelist=[77], max_reservation_time_sec=600,
+            max_reservations=2, lifetime_sec=0, lan_only=False, blacklisted_tags=[], whitelisted_tags=[],
+        ))
+        g_lan_wl = int(groups.create_user_group(
+            group_name="lan-wl", devices_whitelist=[78], max_reservation_time_sec=600,
+            max_reservations=2, lifetime_sec=0, lan_only=True, blacklisted_tags=[], whitelisted_tags=["SIDECAR"],
+        ))
+        self._enroll(groups, 1, g_global, "H1")
+        self._enroll(groups, 2, g_lan_wl, "H2")
+        self._enroll(groups, 3, int(admin_row["group_id"]), "H3")
+
+        res_db_path = db_dir / "reservations.db"
+        now = datetime.now()
+        start_s = (now - timedelta(minutes=1)).isoformat()
+        end_s = (now + timedelta(minutes=10)).isoformat()
+        with sqlite3.connect(res_db_path) as conn:
+            conn.executescript(
+                """
+                CREATE TABLE Reservations (
+                    res_id INTEGER PRIMARY KEY, username TEXT, device_id INTEGER,
+                    start_time TEXT, end_time TEXT, salt TEXT, hash TEXT
+                );
+                CREATE TABLE FederatedReservations (res_id INTEGER PRIMARY KEY);
+                CREATE TABLE RetiredTokens (
+                    salt TEXT NOT NULL, hash TEXT NOT NULL, retired_at INTEGER NOT NULL,
+                    PRIMARY KEY (salt, hash)
+                );
+                """
+            )
+            conn.execute("INSERT INTO Reservations VALUES (1, 'alice', 77, ?, ?, 's1', 'h1')", (start_s, end_s))
+            conn.execute("INSERT INTO Reservations VALUES (2, 'bob', 78, ?, ?, 's2', 'h2')", (start_s, end_s))
+            conn.execute("INSERT INTO FederatedReservations VALUES (2)")
+            conn.execute("INSERT INTO Reservations VALUES (3, 'boss', 79, ?, ?, 's3', 'h3')", (start_s, end_s))
+
+        # Register host device 77 & 78 with _SidecarRadioSchema in device_manager._devices.
+        st77 = device_manager._DeviceState(
+            dev=device_manager.VirtualDevice(gid=77, host_id="host-a", device_id="77", kind="sidecar_radio"),
+            origin="host", online=True, salt="", hsh="", name="host-sc-77", ident="sc77", dtype="sidecar_radio",
+        )
+        st78 = device_manager._DeviceState(
+            dev=device_manager.VirtualDevice(gid=78, host_id="host-a", device_id="78", kind="sidecar_radio"),
+            origin="host", online=True, salt="", hsh="", name="host-sc-78", ident="sc78", dtype="sidecar_radio",
+        )
+        st79 = device_manager._DeviceState(
+            dev=_SidecarRadioSchema(),
+            origin="local", online=True, salt="", hsh="", name="local-sc-79", ident="sc79", dtype="sidecar_radio",
+        )
+        saved = {gid: device_manager._devices.get(gid) for gid in (77, 78, 79)}
+        with device_manager._state_lock:
+            device_manager._devices[77] = st77
+            device_manager._devices[78] = st78
+            device_manager._devices[79] = st79
+
+        handler = reservation.ReservationHandler.__new__(reservation.ReservationHandler)
+        handler.filepath = res_db_path
+        handler.lock = threading.RLock()
+        handler._clean_expired_reservations = mock.Mock()
+        handler._account_security_state_locked = mock.Mock(return_value="native")
+        uid_map = {"alice": 1, "bob": 2, "boss": 3}
+        handler.get_uid = mock.Mock(side_effect=lambda u: uid_map[u])
+        fake_perms = mock.Mock()
+        fake_perms.get_perms.return_value = [["Normal User"]]
+
+        set_calls = []
+        try:
+            with mock.patch.object(device_manager, "get_driver_class", side_effect=lambda dt: _SidecarRadioSchema if dt == "sidecar_radio" else (_ for _ in ()).throw(KeyError(dt))), \
+                    mock.patch.object(reservation, "perms", fake_perms), \
+                    mock.patch.object(reservation, "user_group_handler", groups), \
+                    mock.patch.object(reservation, "get_all_devices", return_value={77: (st77.dev, "", ""), 78: (st78.dev, "", ""), 79: (st79.dev, "", "")}), \
+                    mock.patch.object(reservation, "get_registered_devices", return_value={77: (st77.dev, "", ""), 78: (st78.dev, "", ""), 79: (st79.dev, "", "")}), \
+                    mock.patch.object(reservation, "set_device", side_effect=lambda *a, **kw: set_calls.append((a, kw))):
+                handler.update_devices()
+        finally:
+            with device_manager._state_lock:
+                for gid, old in saved.items():
+                    if old is None:
+                        device_manager._devices.pop(gid, None)
+                    else:
+                        device_manager._devices[gid] = old
+
+        by_dev = {args[0]: kwargs for args, kwargs in set_calls}
+        self.assertEqual(by_dev["77"], {"bypass": False})
+        self.assertEqual(by_dev["78"], {"bypass": False, "blocked_tags": (BLOCK_ALL_TAG,)})
+        self.assertEqual(by_dev["79"], {"bypass": True, "granted_tags": ("*",)})
+
+    def test_downstream_v1_and_v2_enforce_inverted_tag_and_wildcard(self):
+        rpc = RpcManager()
+        dev = _SidecarRadioSchema()
+        dev.bind(object())
+
+        # Default-deny: empty blocked_tags AND empty granted_tags blocks +SIDECAR while allowing TX + RX.
+        dev.blocked_tags = ()
+        dev.granted_tags = ()
+        with self.assertRaises(RemoteRFPolicyError) as ctx:
+            rpc._dispatch_native_schema(function_name="sidecar_radio:sidecar_op:CALL0", args={}, dev=dev)
+        self.assertEqual(str(ctx.exception), "sidecar_op is blocked for your user groups on this device (tag +SIDECAR)")
+        self.assertEqual(dev.sidecar_calls, 0)
+
+        # Normal TX and untagged RX remain allowed when +SIDECAR is not granted.
+        rpc._dispatch_native_schema(
+            function_name="sidecar_radio:tx_lo:SET", args={"tx_lo": map_arg(2_400_000_000)}, dev=dev
+        )
+        self.assertEqual(dev.tx_lo_val, 2_400_000_000)
+        res_rx = rpc._dispatch_native_schema(function_name="sidecar_radio:rx:CALL0", args={}, dev=dev)
+        self.assertEqual(unmap_arg(res_rx["rx"]), 1)
+
+        # Wildcard '*' in blocked_tags blocks all plain tags (TX); empty granted_tags blocks +SIDECAR.
+        dev.blocked_tags = (BLOCK_ALL_TAG,)
+        dev.granted_tags = ()
+        with self.assertRaises(RemoteRFPolicyError) as ctx:
+            rpc._dispatch_native_schema(function_name="sidecar_radio:sidecar_op:CALL0", args={}, dev=dev)
+        self.assertEqual(str(ctx.exception), "sidecar_op is blocked for your user groups on this device (tag +SIDECAR)")
+        with self.assertRaises(RemoteRFPolicyError) as ctx:
+            rpc._dispatch_native_schema(function_name="sidecar_radio:tx:CALL1", args={"arg1": map_arg([1])}, dev=dev)
+        self.assertEqual(str(ctx.exception), "tx is blocked for your user groups on this device (tag TX)")
+
+        # Granted holder can call +SIDECAR (case-insensitive); wildcard '*' still blocks TX.
+        dev.blocked_tags = (BLOCK_ALL_TAG,)
+        dev.granted_tags = ("sidecar",)
+        res_sc = rpc._dispatch_native_schema(function_name="sidecar_radio:sidecar_op:CALL0", args={}, dev=dev)
+        self.assertEqual(unmap_arg(res_sc["sidecar_op"]), "sidecar-1")
+        with self.assertRaises(RemoteRFPolicyError) as ctx:
+            rpc._dispatch_native_schema(function_name="sidecar_radio:tx:CALL1", args={"arg1": map_arg([1])}, dev=dev)
+        self.assertEqual(str(ctx.exception), "tx is blocked for your user groups on this device (tag TX)")
+
+        # Lab v2 proxy enforces '+SIDECAR' default-deny when granted_tags is empty.
+        proxy = host_dynamic_v2.HostDynamicV2Proxy()
+        v2_schema = _build_sidecar_v2_schema()
+        route = host_dynamic_v2.HostSessionRoute(
+            session_id="s-inv",
+            gid=7,
+            host_id="host-a",
+            device_id="7",
+            blocked_tags=(),
+            granted_tags=(),
+            is_master=False,
+            schema_v2=v2_schema,
+            root_handle="h-root",
+            handles={"h-root": "sidecar.Radio"},
+        )
+        with self.assertRaises(RemoteRFPolicyError) as ctx:
+            proxy._check_lab_v2_blocked_tags(route, "sidecar.Radio", "sidecar_op")
+        self.assertEqual(str(ctx.exception), "sidecar_op is blocked for your user groups on this device (tag +SIDECAR)")
+        # Normal TX method is allowed when blocked_tags is empty.
+        proxy._check_lab_v2_blocked_tags(route, "sidecar.Radio", "tx_op")
+        # Granting SIDECAR unlocks +SIDECAR on the proxy.
+        route.granted_tags = ("SIDECAR",)
+        proxy._check_lab_v2_blocked_tags(route, "sidecar.Radio", "sidecar_op")
+        # Wildcard '*' blocks plain TX; removing granted_tags blocks +SIDECAR.
+        route.blocked_tags = (BLOCK_ALL_TAG,)
+        with self.assertRaises(RemoteRFPolicyError):
+            proxy._check_lab_v2_blocked_tags(route, "sidecar.Radio", "tx_op")
+        route.granted_tags = ()
+        with self.assertRaises(RemoteRFPolicyError):
+            proxy._check_lab_v2_blocked_tags(route, "sidecar.Radio", "sidecar_op")
+        # Master bypasses even '*'.
+        route.is_master = True
+        proxy._check_lab_v2_blocked_tags(route, "sidecar.Radio", "sidecar_op")
 
 
 class DeviceManagerHostPropagationTests(unittest.TestCase):
@@ -1707,6 +2091,7 @@ class HostDirectGrantBlockedTagsTests(unittest.TestCase):
         old_vdev = device_manager.VirtualDevice(gid=7, host_id="host-old", device_id="7")
         with mock.patch.object(device_manager, "get_device_by_id", return_value=(old_vdev, "salt", "hash")), \
                 mock.patch.object(device_manager, "get_device_blocked_tags", return_value=("TX",)), \
+                mock.patch.object(device_manager, "get_device_granted_tags", return_value=()), \
                 mock.patch.object(host_direct, "offer", side_effect=RemoteRFPolicyError(OLD_HOST_TAGS_ERROR)), \
                 mock.patch.object(direct_path, "offer_bound") as offer_bound:
             with self.assertRaises(FederationBusinessError) as ctx:

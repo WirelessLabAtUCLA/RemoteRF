@@ -3,7 +3,7 @@
   "device_type": "adalm_pluto",
   "driver_version": "0.0.5",
   "v1": "sha256:93097fbb33d6680473ccb681d1854d031702b216ebd9f35dfd03d58eea797ad5",
-  "v2": null
+  "v2": "sha256:52f1fb90c0bf9b9d93a96c8f1e2f93571329cc6f8a5e8813b47a354998632daa"
  },
  {
   "device_type": "adalm_pluto_mimo",

@@ -651,13 +651,22 @@ class ServerDirectOpenHandler(_DeviceHandlerBase):
                 blocked_tags = device_manager.get_device_blocked_tags(
                     device_id, expected_reservation=expected
                 )
+                granted_tags = device_manager.get_device_granted_tags(
+                    device_id, expected_reservation=expected
+                )
                 from .. import host_direct
 
+                offer_kwargs = {
+                    "rid": str(reservation_id),
+                    "reservation_end": live["end_time"],
+                    "still_live": lambda: authorize("get_time_now") is None,
+                    "tag": device_manager.reservation_tag(live["salt"], live["hash"]),
+                    "blocked_tags": blocked_tags,
+                }
+                if granted_tags:
+                    offer_kwargs["granted_tags"] = granted_tags
                 answer = host_direct.offer(
-                    device, payload["ice"], rid=str(reservation_id), reservation_end=live["end_time"],
-                    still_live=lambda: authorize("get_time_now") is None,
-                    tag=device_manager.reservation_tag(live["salt"], live["hash"]),
-                    blocked_tags=blocked_tags,
+                    device, payload["ice"], **offer_kwargs,
                 )
                 if answer is not None:
                     return {**result, "status": "ok", "error_code": None, "payload": {"ice": json.dumps(answer)}}
