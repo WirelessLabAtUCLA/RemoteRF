@@ -1235,6 +1235,9 @@ def run_closed_loop(
                     _check_stop_and_deadline()
                     radio.tx(np.zeros(slot_samples, dtype=np.complex64))
                     _check_stop_and_deadline()
+                # Likewise create the RX buffer now: the first rx() otherwise starts its capture ~3 ms late.
+                radio.rx()
+                _check_stop_and_deadline()
 
                 csv_stream = _AtomicCsvStream(
                     out_dir,
@@ -1939,6 +1942,10 @@ def run_plan(
                     # does not incur buffer-creation latency (~15-17 ms on PoE Plutos).
                     _check_stop_and_deadline()
                     radio.tx(np.zeros(slot_samples, dtype=np.complex64))
+                    _check_stop_and_deadline()
+                if any(kind in ("r", "l") for kind, _, _ in parsed_tokens):
+                    # Likewise create the RX buffer now: the first rx() otherwise starts its capture ~3 ms late.
+                    radio.rx()
                     _check_stop_and_deadline()
 
                 csv_stream = _AtomicCsvStream(
