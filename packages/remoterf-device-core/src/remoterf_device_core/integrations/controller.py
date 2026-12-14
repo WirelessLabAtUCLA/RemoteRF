@@ -23,8 +23,11 @@ from remoterf_device_core.integrations.payload import MAX_REQUEST_BYTES
 from remoterf_device_core.integrations.artifacts import ARTIFACTS, MAX_FETCH_BYTES
 from remoterf_device_core.integrations.deployment import (
     Configuration,
+    _entry_device_type,
     _record_ipv4s,
     _valid_ipv4,
+    inventory_pluto,
+    inventory_serial,
     lenient_pluto_poe,
     read_object,
     scope_id,
@@ -689,6 +692,27 @@ def _power_off_unresolved_plutos(unresolved, records, root, *, timeout=None):
         raise IntegrationError('recovery_required', first_error)
 
 
+def _mismatched_gids(configuration, records):
+    by_gid = {}
+    for raw_gid, rec in records.items():
+        try:
+            by_gid[int(raw_gid)] = rec
+        except (TypeError, ValueError):
+            continue
+    mismatched = []
+    for gid, row in sorted(configuration.devices.items()):
+        rec = by_gid.get(gid)
+        if _entry_device_type(row) == 'adalm_pluto':
+            info = inventory_pluto(rec)
+            actual = info['physical_id'] if info is not None else None
+        else:
+            serial = inventory_serial(rec) if isinstance(rec, Mapping) else None
+            actual = f'usrp:serial:{serial}' if serial is not None else None
+        if actual != row.get('physical_id'):
+            mismatched.append(gid)
+    return mismatched
+
+
 def initialize(manager, access, records, root):
     """Run before startup inventory opens/preloads hardware; no auto recovery."""
     root = Path(root)
@@ -722,7 +746,25 @@ def initialize(manager, access, records, root):
         # Cut PoE power for every unresolved Pluto owner directly from devices.yml
         # BEFORE physical_mapping, scopes.json, or CgroupSupervisor can abort startup.
         _power_off_unresolved_plutos(unresolved, records, root)
-        mapping = configuration.physical_mapping(records, unresolved=unresolved)
+        fallback_warning = None
+        try:
+            mapping = configuration.physical_mapping(records, unresolved=unresolved)
+        except IntegrationError as exc:
+            if exc.code not in {'inventory_changed', 'ambiguous_hardware'} or not configuration.devices:
+                raise
+            try:  # diagnostics only: never let the log line abort startup
+                mismatched = _mismatched_gids(configuration, records) if exc.code == 'inventory_changed' else []
+            except Exception:
+                mismatched = []
+            if mismatched:
+                label = 'gid' if len(mismatched) == 1 else 'gids'
+                detail = f'{exc.code}, mismatched {label} {", ".join(str(g) for g in mismatched)}'
+            else:
+                detail = exc.code
+            fallback_warning = (config_path, detail, exc)  # logged only once startup goes ahead
+            configuration = Configuration(cgroup_root=configuration.cgroup_root)
+            config_error = config_error or 'invalid_configuration'
+            mapping = configuration.physical_mapping(records, unresolved=unresolved)
         access.configure(mapping, journal)
         process_file = state / 'processes' / 'scopes.json'
         persisted_processes = read_object(process_file).get('scopes') if process_file.exists() else {}
@@ -751,6 +793,13 @@ def initialize(manager, access, records, root):
                     orphan.close()
         supervisor_owners = set(supervisor.describe()['owners']) if supervisor is not None else set()
         _sweep_stale_work_dirs(state / 'work', unresolved, supervisor_owners=supervisor_owners)
+        if fallback_warning is not None:
+            _log.warning(
+                'integration configuration %s does not match device inventory (%s): %s; '
+                'application integrations are disabled until integrations.json matches the device inventory; '
+                'raw device access is unaffected',
+                *fallback_warning,
+            )
         manager.integrations = Controller(configuration, state_dir=state, journal=journal, supervisor=supervisor,
                                           unavailable=config_error, installed_mapping=mapping,
                                           device_contexts=configuration.device_contexts(records),
