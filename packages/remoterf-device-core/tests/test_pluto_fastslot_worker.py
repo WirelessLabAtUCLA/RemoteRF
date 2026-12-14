@@ -2594,3 +2594,156 @@ def test_f2_slotted_rx_buffer_prime_before_slot0_and_skipped_for_tx_only(tmp_pat
     )
     assert res_idle["ok"] is True and res_idle["rx_slots"] == 0
     assert radio_idle.rx_calls == []
+
+
+def test_n1_slotted_non_default_park_tx_lo_plumbed_to_setup(tmp_path):
+    """N1 (slotted): non-default limits.park_tx_lo (mid-TX-range or explicit) is plumbed
+    into _setup_radio_and_fastlock and holds tx_lo across every sample_rate/rf_bandwidth write."""
+    from remoterf_device_core.drivers.adalm_pluto.lockout_keys import parse_lockouts
+
+    class BwTrackPluto(FakePluto):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self._rx_bw = 18_000_000
+            self._tx_bw = 18_000_000
+            self.cal_writes: list[tuple[str, int, int]] = []
+
+        @FakePluto.sample_rate.setter
+        def sample_rate(self, value):
+            FakePluto.sample_rate.fset(self, value)
+            self.cal_writes.append(("sample_rate", value, self._tx_lo))
+
+        @property
+        def rx_rf_bandwidth(self):
+            return self._rx_bw
+
+        @rx_rf_bandwidth.setter
+        def rx_rf_bandwidth(self, value):
+            assert type(value) is int
+            self._rx_bw = value
+            self.cal_writes.append(("rx_rf_bandwidth", value, self._tx_lo))
+
+        @property
+        def tx_rf_bandwidth(self):
+            return self._tx_bw
+
+        @tx_rf_bandwidth.setter
+        def tx_rf_bandwidth(self, value):
+            assert type(value) is int
+            self._tx_bw = value
+            self.cal_writes.append(("tx_rf_bandwidth", value, self._tx_lo))
+
+    clock = FakeClock(step_s=0.00005)
+
+    # 1. TX-disabled device with 2.4..2.4835 GHz TX range -> default park is midpoint 2441.75 MHz.
+    lockouts_24 = parse_lockouts({
+        "tx_min_freq": 2_400_000_000,
+        "tx_max_freq": 2_483_500_000,
+        "tx_max_gain_db": -10.0,
+        "tx_enabled": False,
+    })
+    ser_24 = serialize_device_limits(lockouts_24)
+    assert ser_24["park_tx_lo"] == 2_441_750_000.0
+    cfg_24 = validate_configuration(
+        "slotted",
+        {
+            "sample_rate": 2_000_000,
+            "slot_samples": 512,
+            "slot_period_us": 1000,
+            "channels": [2_412_000_000],
+            "tx_gain_db": MIN_TX_GAIN_DB,
+            "rx_gain_db": 20.0,
+            "schedule": "r0",
+            "repeat": 1,
+        },
+        device_limits=ser_24,
+    )
+    job_24 = {
+        "mode": "run",
+        "job_id": "run-0001",
+        "selector": {"serial": "10447392da11", "uri": "ip:192.168.4.101"},
+        "device_limits": ser_24,
+        "profile": "slotted",
+        "configuration": cfg_24,
+        "action_timeout_s": 30.0,
+        "artifact_name": "run-0001.csv",
+    }
+    radio_24 = BwTrackPluto(fastlock=True)
+    radio_24._sample_rate = 30_720_000
+    radio_24._tx_lo = 1_500_000_000
+    res_24 = run_plan(job_24, radio=radio_24, artifacts_dir=tmp_path / "n1_24", clock=clock, sleep=clock.sleep)
+    assert res_24["ok"] is True
+    assert radio_24.cal_writes == [
+        ("sample_rate", 2_000_000, 2_441_750_000),
+        ("rx_rf_bandwidth", 2_000_000, 2_441_750_000),
+    ]
+    assert not any(lo in (915_000_000, 2_412_000_000) for kind, lo in radio_24.lo_writes if kind == "tx")
+    assert radio_24._tx_bw == 18_000_000
+    assert radio_24.tx_calls == []
+
+    # 2. Explicit park_tx_lo=905 MHz on an RX-only schedule (channels[0]=920 MHz).
+    job_905 = _make_job(
+        channels=[920_000_000],
+        schedule="r0",
+        repeat=1,
+        limits_override={"park_tx_lo": 905_000_000},
+    )
+    radio_905 = BwTrackPluto(fastlock=True)
+    radio_905._sample_rate = 30_720_000
+    radio_905._tx_lo = 1_500_000_000
+    res_905 = run_plan(job_905, radio=radio_905, artifacts_dir=tmp_path / "n1_905", clock=clock, sleep=clock.sleep)
+    assert res_905["ok"] is True
+    assert radio_905.cal_writes == [
+        ("sample_rate", 2_000_000, 905_000_000),
+        ("rx_rf_bandwidth", 2_000_000, 905_000_000),
+    ]
+    assert not any(lo in (915_000_000, 920_000_000) for kind, lo in radio_905.lo_writes if kind == "tx")
+    assert radio_905._tx_bw == 18_000_000
+    assert radio_905.tx_calls == []
+
+
+def test_n3_slotted_late_skip_clears_stale_lbt_clear_flag(tmp_path):
+    """N3: if slot 0 (l_rx) reads clear and stalls so slot 1 (l_tx) and slot 2 (next l_rx)
+    are late-skipped, slot 3 (following l_tx) MUST defer (lbt_defer, no TX) rather than
+    consuming the stale last_lbt_clear from slot 0."""
+    clock = FakeClock(step_s=0.00001)
+    quiet = np.zeros(512, dtype=np.complex128)
+
+    def stall_on_first_lbt_rx(idx: int) -> None:
+        # idx == 0 is the setup RX buffer prime; idx == 1 is slot 0 (l_rx).
+        if idx == 1:
+            # Stall 35 ms (>3 periods of 10 ms) so slot 1 (l_tx) and slot 2 (l_rx) are late-skipped,
+            # landing directly on slot 3 (l_tx) while last_lbt_clear from slot 0 would still be True
+            # unless the late-skip loop resets it.
+            clock.sleep(0.035)
+
+    radio = FakePluto(
+        fastlock=True,
+        rx_queue=[quiet, quiet],
+        on_rx=stall_on_first_lbt_rx,
+    )
+    job = _make_job(
+        channels=[915_000_000, 920_000_000],
+        schedule="l0:p0 l1:p0",
+        repeat=1,
+        slot_period_us=10_000,
+        lbt_threshold_db=-60.0,
+        adapter_options={"tx_duty_max_per_100": 100},
+    )
+    summary = run_plan(job, radio=radio, artifacts_dir=tmp_path / "n3_lbt", clock=clock, sleep=clock.sleep)
+    assert summary["ok"] is True
+    assert summary["slots"] == 4
+    assert summary["rx_slots"] == 1
+    assert summary["late_skipped"] == 2
+    assert summary["lbt_deferrals"] == 1
+    assert summary["tx_slots"] == 0
+    # Only the muted zero-buffer setup prime was sent to radio.tx(); no scheduled TX fired.
+    assert len(radio.tx_calls) == 1
+    assert radio.tx_calls[0]["tx_gain"] == MIN_TX_GAIN_DB
+    assert np.all(radio.tx_calls[0]["samples"] == 0)
+
+    with (tmp_path / "n3_lbt" / "run-0001.csv").open(encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    assert [r["kind"] for r in rows] == ["lbt_rx", "idle", "idle", "lbt_defer"]
+    assert [r["reason"] for r in rows] == ["", "late_skip", "late_skip", ""]
+    assert float(rows[0]["energy_dbfs"]) < -60.0

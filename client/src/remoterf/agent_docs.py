@@ -106,17 +106,20 @@ def example_script(device_type, class_name, handle, recipe, token_ref=None, impo
     if recipe == "sidecar_rx_slots":
         lines = [f'"""RemoteRF {recipe} script, device type {device_type}: {what}.',
                  "", "Receive-only schedule, but starting a sidecar run may briefly emit AD9361",
-                 "calibration energy (~0.75 s at the first channel, regardless of TX gain) when",
-                 "sample rate or RF bandwidth must change (same as a native sample_rate change),",
-                 "so it needs the same approval as transmitting.",
+                 "calibration energy (~0.75 s at the first channel for schedules that transmit,",
+                 "or at the device's park frequency for receive-only schedules, regardless of TX",
+                 "gain) when sample rate or RF bandwidth must change (same as a native",
+                 "sample_rate change), so it needs the same approval as transmitting.",
                  "", "Run it inside the reservation window. TOKEN defaults to the device handle,",
                  "which needs a saved RemoteRF login; set REMOTERF_TOKEN to use a token instead.", '"""']
     elif recipe == "sidecar_health":
         lines = [f'"""RemoteRF {recipe} script, device type {device_type}: {what}.',
                  "", "Health probe only (does not call run()). Starting a sidecar run may briefly",
-                 "emit AD9361 calibration energy (~0.75 s at the first channel, regardless of TX",
-                 "gain) when sample rate or RF bandwidth must change (same as a native sample_rate",
-                 "change), so a sidecar run needs the same approval as transmitting.",
+                 "emit AD9361 calibration energy (~0.75 s at the first channel for schedules that",
+                 "transmit, or at the device's park frequency for receive-only schedules,",
+                 "regardless of TX gain) when sample rate or RF bandwidth must change (same as a",
+                 "native sample_rate change), so a sidecar run needs the same approval as",
+                 "transmitting.",
                  "", "Run it inside the reservation window. TOKEN defaults to the device handle,",
                  "which needs a saved RemoteRF login; set REMOTERF_TOKEN to use a token instead.", '"""']
     else:
@@ -133,9 +136,10 @@ def example_script(device_type, class_name, handle, recipe, token_ref=None, impo
         note = ("Requires a sidecar-enabled PoE ADALM-Pluto and +SIDECAR access "
                 "(other devices refuse start(); see `remoterf guide sidecar`). "
                 "Starting a sidecar run may briefly emit AD9361 calibration energy (~0.75 s at "
-                "the first channel, regardless of TX gain) when sample rate or RF bandwidth must "
-                "change (same as a native sample_rate change), so it needs the same approval as "
-                "transmitting. ")
+                "the first channel for schedules that transmit, or at the device's park frequency "
+                "for receive-only schedules, regardless of TX gain) when sample rate or RF "
+                "bandwidth must change (same as a native sample_rate change), so it needs the "
+                "same approval as transmitting. ")
         lines += [import_line, "from remoterf.integrations import App", "",
                   f'TOKEN = os.environ.get("REMOTERF_TOKEN", {str(handle)!r})']
         if recipe == "sidecar_health":

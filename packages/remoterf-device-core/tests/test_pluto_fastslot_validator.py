@@ -1515,8 +1515,47 @@ def test_c2_park_tx_lo_parsing_defaults_and_serialization():
         {"park_tx_lo": float("nan")},
         {"park_tx_lo": 50e6},
         {"park_tx_lo": 6.1e9},
-        {"tx_enabled": False, "park_tx_lo": 150e6},
         {"tx_min_freq": 2_400_000_000, "tx_max_freq": 2_483_500_000, "tx_max_gain_db": -10.0, "park_tx_lo": 915e6},
     ):
         with pytest.raises(ValueError, match="park_tx_lo"):
             parse_device_limits(bad_limits)
+
+
+def test_n4_park_tx_lo_hardware_default_matches_70m_6g_lo_range():
+    """N4: without TX freq/gain limits, park_tx_lo validates against 70 MHz..6 GHz
+    (matching parse_lockouts) and roundtrips cleanly; explicit TX ranges still bound park_tx_lo."""
+    from remoterf_device_core.drivers.adalm_pluto.lockout_keys import parse_lockouts
+
+    for park_hz in (70e6, 150e6, 324_999_999.0, 3_800_000_001.0, 5.5e9, 6e9):
+        for raw_init in (
+            {"tx_enabled": False, "park_tx_lo": park_hz},
+            {"park_tx_lo": park_hz},
+            {"tx_enabled": False, "rx_allow": [[1_089_000_000, 1_091_000_000]], "park_tx_lo": park_hz},
+        ):
+            lockout_cfg = parse_lockouts(raw_init)
+            assert lockout_cfg is not None
+            assert lockout_cfg["park_tx_lo"] == park_hz
+
+            parsed_direct = parse_device_limits(raw_init)
+            parsed_lockout = parse_device_limits(lockout_cfg)
+            assert parsed_direct.park_tx_lo == park_hz
+            assert parsed_lockout == parsed_direct
+
+            ser = serialize_device_limits(lockout_cfg)
+            assert ser["park_tx_lo"] == park_hz
+            assert parse_device_limits(ser) == parsed_lockout
+
+    # Values just outside 70 MHz..6 GHz still fail closed in the hardware-default branch.
+    for bad_hz in (69_999_999.0, 6_000_000_001.0):
+        for raw_limits in ({"tx_enabled": False, "park_tx_lo": bad_hz}, {"park_tx_lo": bad_hz}):
+            with pytest.raises(ValueError, match="park_tx_lo"):
+                parse_device_limits(raw_limits)
+
+    # When explicit TX frequency limits ARE configured, park_tx_lo must remain inside them.
+    for bad_with_tx_range in (
+        {"tx_min_freq": 325e6, "tx_max_freq": 3.8e9, "tx_max_gain_db": 0.0, "park_tx_lo": 150e6},
+        {"tx_min_freq": 325e6, "tx_max_freq": 3.8e9, "tx_max_gain_db": 0.0, "tx_enabled": False, "park_tx_lo": 5.5e9},
+        {"tx_min_freq": 2.4e9, "tx_max_freq": 2.4835e9, "tx_max_gain_db": -10.0, "tx_enabled": False, "park_tx_lo": 915e6},
+    ):
+        with pytest.raises(ValueError, match="outside the configured TX range"):
+            parse_device_limits(bad_with_tx_range)

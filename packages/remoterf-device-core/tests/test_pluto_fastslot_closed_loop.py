@@ -3542,3 +3542,224 @@ def test_f2_closed_loop_rx_buffer_prime_before_handshake_and_slot0(tmp_path, mon
     assert len(radio_stop.rx_calls) == 1
     assert sock_stop.hellos == []
     assert all(val == MIN_TX_GAIN_DB for name, val in radio_stop.events if name == "tx_gain")
+
+
+def test_n1_closed_loop_non_default_park_tx_lo_plumbed_to_setup(tmp_path, monkeypatch):
+    """N1 (closed_loop): non-default limits.park_tx_lo (mid-TX-range or explicit) is plumbed
+    into _setup_radio_and_fastlock and holds tx_lo across every sample_rate/rf_bandwidth write."""
+    from remoterf_device_core.drivers.adalm_pluto.lockout_keys import parse_lockouts
+
+    monkeypatch.setattr(worker, "_phy", lambda: FakePhy)
+    key, key_b64 = _key_pair()
+
+    class BwTrackClPluto(FakePluto):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self._rx_bw = 18_000_000
+            self._tx_bw = 18_000_000
+            self.cal_writes: list[tuple[str, int, int]] = []
+
+        @FakePluto.sample_rate.setter
+        def sample_rate(self, value):
+            FakePluto.sample_rate.fset(self, value)
+            self.cal_writes.append(("sample_rate", value, self._tx_lo))
+
+        @property
+        def rx_rf_bandwidth(self):
+            return self._rx_bw
+
+        @rx_rf_bandwidth.setter
+        def rx_rf_bandwidth(self, value):
+            assert type(value) is int
+            self._rx_bw = value
+            self.cal_writes.append(("rx_rf_bandwidth", value, self._tx_lo))
+
+        @property
+        def tx_rf_bandwidth(self):
+            return self._tx_bw
+
+        @tx_rf_bandwidth.setter
+        def tx_rf_bandwidth(self, value):
+            assert type(value) is int
+            self._tx_bw = value
+            self.cal_writes.append(("tx_rf_bandwidth", value, self._tx_lo))
+
+    def _run_case(name: str, ser_limits: dict, channels: list[int], expected_park_hz: int):
+        sent = [False]
+
+        def on_hello(s: _InMemoryUdpSocket, nonce: bytes, _hello: control.Hello):
+            if not sent[0]:
+                sent[0] = True
+                s.inject(control.encode_decision(key, nonce, control.Decision(for_slot=0, act=control.ACT_LISTEN, ch=0, counter=1)))
+
+        sock = _InMemoryUdpSocket(key, ("127.0.0.1", 9999), on_hello=on_hello)
+        monkeypatch.setattr(worker.socket, "socket", lambda *a, **kw: sock)
+
+        opts = serialize_adapter_options({"closed_loop_peers": ["127.0.0.0/8"]})
+        cfg = validate_configuration(
+            CLOSED_LOOP_PROFILE,
+            {
+                "sample_rate": 2_000_000,
+                "slot_samples": 1024,
+                "slot_period_us": 10_000,
+                "channels": channels,
+                "tx_gain_db": MIN_TX_GAIN_DB,
+                "rx_gain_db": 25.0,
+                "sps": 4,
+                "power_levels_db": [0.0],
+                "max_slots": 1,
+                "controller": {"host": "127.0.0.1", "port": 9999, "key_b64": key_b64},
+                "heartbeat_ms": 500,
+                "default_action": "listen",
+            },
+            device_limits=ser_limits,
+            adapter_options=opts,
+        )
+        job = {
+            "mode": "run",
+            "job_id": "run-0001",
+            "selector": {"serial": "10447392da11", "uri": "ip:192.168.4.101"},
+            "device_limits": ser_limits,
+            "adapter_options": opts,
+            "profile": CLOSED_LOOP_PROFILE,
+            "configuration": cfg,
+            "action_timeout_s": 30.0,
+            "artifact_name": "run-0001.csv",
+        }
+        radio = BwTrackClPluto(fastlock=True)
+        radio._sample_rate = 30_720_000
+        radio._tx_lo = 1_500_000_000
+        clock = FakeClock(step_s=0.00001)
+        summary = worker.run_plan(job, radio=radio, artifacts_dir=tmp_path / name, clock=clock, sleep=clock.sleep)
+        assert summary["ok"] is True
+        assert summary["listen"] == 1
+        assert summary["tx"] == 0
+        assert radio.cal_writes == [
+            ("sample_rate", 2_000_000, expected_park_hz),
+            ("rx_rf_bandwidth", 2_000_000, expected_park_hz),
+        ]
+        assert not any(lo in (915_000_000, *channels) for kind, lo in radio.lo_writes if kind == "tx")
+        assert radio._tx_bw == 18_000_000
+        assert not any(op.startswith("tx_") for op, _ in radio.fastlock_ops)
+        assert radio.tx_calls == []
+
+    # 1. TX-disabled 2.4..2.4835 GHz device -> computed midpoint park 2441.75 MHz.
+    lockouts_24 = parse_lockouts({
+        "tx_min_freq": 2_400_000_000,
+        "tx_max_freq": 2_483_500_000,
+        "tx_max_gain_db": -10.0,
+        "tx_enabled": False,
+    })
+    ser_24 = serialize_device_limits(lockouts_24)
+    assert ser_24["park_tx_lo"] == 2_441_750_000.0
+    _run_case("n1_cl_24", ser_24, [2_412_000_000], 2_441_750_000)
+
+    # 2. Explicit park_tx_lo=905 MHz on a TX-disabled 902..928 MHz device.
+    ser_905 = _cl_limits(tx_enabled=False, park_tx_lo=905_000_000)
+    assert ser_905["park_tx_lo"] == 905_000_000.0
+    _run_case("n1_cl_905", ser_905, [920_000_000], 905_000_000)
+
+
+def test_n2_closed_loop_tx_allowed_channels_without_ch0_disables_tx_and_parks(tmp_path, monkeypatch):
+    """N2 (closed_loop): tx_allowed_channels=[1] (channel 0 not allowed) disables TX even when
+    tx_enabled=True: no tx() calls, no tx_lo write to channels, park_tx_lo used, invalid_decision reported."""
+    monkeypatch.setattr(worker, "_phy", lambda: FakePhy)
+    key, key_b64 = _key_pair()
+
+    class BwTrackClPluto(FakePluto):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self._rx_bw = 18_000_000
+            self._tx_bw = 18_000_000
+            self.cal_writes: list[tuple[str, int, int]] = []
+
+        @FakePluto.sample_rate.setter
+        def sample_rate(self, value):
+            FakePluto.sample_rate.fset(self, value)
+            self.cal_writes.append(("sample_rate", value, self._tx_lo))
+
+        @property
+        def rx_rf_bandwidth(self):
+            return self._rx_bw
+
+        @rx_rf_bandwidth.setter
+        def rx_rf_bandwidth(self, value):
+            assert type(value) is int
+            self._rx_bw = value
+            self.cal_writes.append(("rx_rf_bandwidth", value, self._tx_lo))
+
+        @property
+        def tx_rf_bandwidth(self):
+            return self._tx_bw
+
+        @tx_rf_bandwidth.setter
+        def tx_rf_bandwidth(self, value):
+            assert type(value) is int
+            self._tx_bw = value
+            self.cal_writes.append(("tx_rf_bandwidth", value, self._tx_lo))
+
+    sent = [False]
+
+    def on_hello(s: _InMemoryUdpSocket, nonce: bytes, _hello: control.Hello):
+        if not sent[0]:
+            sent[0] = True
+            s.inject(control.encode_decision(key, nonce, control.Decision(for_slot=0, act=control.ACT_LISTEN, ch=0, counter=1)))
+            s.inject(
+                control.encode_decision(
+                    key,
+                    nonce,
+                    control.Decision(
+                        for_slot=1,
+                        act=control.ACT_TX,
+                        ch=0,
+                        mcs=FakePhy.MCS_16QAM,
+                        pwr_idx=0,
+                        payload=b"blocked",
+                        counter=2,
+                    ),
+                )
+            )
+
+    sock = _InMemoryUdpSocket(key, ("127.0.0.1", 9999), on_hello=on_hello)
+    monkeypatch.setattr(worker.socket, "socket", lambda *a, **kw: sock)
+
+    job = _cl_job(
+        port=9999,
+        key_b64=key_b64,
+        channels=[920_000_000, 922_000_000],
+        max_slots=2,
+        slot_samples=1024,
+        slot_period_us=10_000,
+        heartbeat_ms=500,
+        default_action="listen",
+        limits_override={"tx_enabled": True, "tx_allowed_channels": [1], "park_tx_lo": 905_000_000},
+    )
+    radio = BwTrackClPluto(fastlock=True)
+    radio._sample_rate = 30_720_000
+    radio._tx_lo = 2_450_000_000
+    clock = FakeClock(step_s=0.00001)
+    summary = worker.run_plan(job, radio=radio, artifacts_dir=tmp_path / "n2_cl", clock=clock, sleep=clock.sleep)
+
+    assert summary["ok"] is True
+    assert summary["end_reason"] == "completed"
+    assert summary["listen"] == 1
+    assert summary["tx"] == 0
+    assert summary["idle"] == 1
+    assert summary["invalid_decisions"] == 1
+    assert radio.tx_calls == []
+    assert radio.cal_writes == [
+        ("sample_rate", 2_000_000, 905_000_000),
+        ("rx_rf_bandwidth", 2_000_000, 905_000_000),
+    ]
+    assert [lo for kind, lo in radio.lo_writes if kind == "tx"] == [905_000_000]
+    assert not any(lo in (920_000_000, 922_000_000) for kind, lo in radio.lo_writes if kind == "tx")
+    assert radio._tx_bw == 18_000_000
+    assert not any(op.startswith("tx_") for op, _ in radio.fastlock_ops)
+    assert all(val == MIN_TX_GAIN_DB for name, val in radio.events if name == "tx_gain")
+    obs_by_slot = {o.slot: o for o in sock.obs}
+    assert obs_by_slot[1].action == control.ACT_IDLE
+    assert obs_by_slot[1].reason == control.REASON_INVALID_DECISION
+    with (tmp_path / "n2_cl" / "run-0001.csv").open(encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    assert rows[1]["action"] == "idle"
+    assert rows[1]["reason"] == "invalid_decision"

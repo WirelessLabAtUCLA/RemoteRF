@@ -383,8 +383,12 @@ def parse_device_limits(device_limits) -> NormalizedLimits:
             else DEFAULT_MAX_SAMPLE_RATE_HZ
         )
         if raw_park_tx_lo is not None:
-            if not tx_limits.allows_freq(raw_park_tx_lo):
-                raise ValueError("park_tx_lo is outside the configured TX range")
+            # Match parse_lockouts (lockout_keys.py): without explicit TX frequency limits,
+            # allow park_tx_lo across the full 70 MHz..6 GHz LO range.
+            if not MIN_LO_HZ <= raw_park_tx_lo <= MAX_LO_HZ:
+                raise ValueError(
+                    f"park_tx_lo must be between {MIN_LO_HZ:g} and {MAX_LO_HZ:g}"
+                )
             park_tx_lo = raw_park_tx_lo
         else:
             park_tx_lo = DEFAULT_PARK_TX_LO_HZ
@@ -404,14 +408,16 @@ def parse_device_limits(device_limits) -> NormalizedLimits:
 def serialize_device_limits(device_limits) -> dict:
     """Convert validated device_limits into a plain JSON-serializable dict for the worker."""
     parsed = parse_device_limits(device_limits)
+    has_explicit_tx = isinstance(device_limits, Mapping) and "tx_max_gain_db" in device_limits
     out: dict = {
-        "tx_allow": [[lo, hi] for lo, hi in parsed.tx_limits.allow],
-        "tx_max_gain_db": parsed.tx_max_gain_db,
         "tx_enabled": parsed.tx_enabled,
         "park_tx_lo": parsed.park_tx_lo,
     }
-    if parsed.tx_limits.deny:
-        out["tx_deny"] = [[lo, hi] for lo, hi in parsed.tx_limits.deny]
+    if has_explicit_tx:
+        out["tx_allow"] = [[lo, hi] for lo, hi in parsed.tx_limits.allow]
+        out["tx_max_gain_db"] = parsed.tx_max_gain_db
+        if parsed.tx_limits.deny:
+            out["tx_deny"] = [[lo, hi] for lo, hi in parsed.tx_limits.deny]
     if parsed.rx_limits.allow is not None:
         out["rx_allow"] = [[lo, hi] for lo, hi in parsed.rx_limits.allow]
     if parsed.rx_limits.deny:

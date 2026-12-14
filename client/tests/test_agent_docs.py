@@ -64,8 +64,11 @@ def test_guide_sidecar_section_and_cross_references():
         "explicit approval",
         "calibration energy",
         "0.75 s",
+        "park frequency",
+        "park_tx_lo",
     ):
         assert token in sidecar, f"missing {token!r} in sidecar guide"
+    assert "~0.75 s at the first channel," not in sidecar
     assert "Pluto_00@ucla" in sidecar and "Pluto_05@ucla" not in sidecar
     blocks = re.findall(r"```python\n(.*?)```", sidecar, re.S)
     assert len(blocks) == 2
@@ -200,8 +203,10 @@ def test_sidecar_recipes_render_and_execute_receive_only(device_type, monkeypatc
         assert not _TX_SCHEDULE.search(code)
         docstring = ast.get_docstring(ast.parse(code)) or ""
         assert "calibration energy" in docstring and "0.75 s" in docstring and "approval" in docstring
+        assert "park frequency" in docstring and "~0.75 s at the first channel," not in docstring
         assert "reservation 99" in ex["run_instructions"] and "+SIDECAR" in ex["run_instructions"]
         assert "calibration energy" in ex["run_instructions"] and "approval" in ex["run_instructions"]
+        assert "park frequency" in ex["run_instructions"] and "~0.75 s at the first channel," not in ex["run_instructions"]
 
         events = []
 
@@ -278,6 +283,7 @@ def test_mcp_catalogue_and_server_consistency_without_mcp_extra():
     catalogue = {spec["name"]: spec for spec in mcp_server.tool_catalogue()}
     assert "sidecar" in mcp_server._INSTRUCTIONS
     assert "calibration energy" in mcp_server._INSTRUCTIONS and "approval" in mcp_server._INSTRUCTIONS
+    assert "park frequency" in mcp_server._INSTRUCTIONS and "~0.75 s at the first channel," not in mcp_server._INSTRUCTIONS
 
     ex_spec = catalogue["remoterf_example_script"]
     recipe_prop = ex_spec["input_schema"]["properties"]["recipe"]
@@ -286,6 +292,7 @@ def test_mcp_catalogue_and_server_consistency_without_mcp_extra():
         assert name in ex_spec["description"]
     assert "receive-only" in ex_spec["description"].lower()
     assert "calibration energy" in ex_spec["description"] and "approval" in ex_spec["description"]
+    assert "park frequency" in ex_spec["description"] and "~0.75 s at the first channel," not in ex_spec["description"]
     assert "calibration energy" in recipe_prop["description"] and "approval" in recipe_prop["description"]
 
     api_desc = catalogue["remoterf_device_api"]["description"]

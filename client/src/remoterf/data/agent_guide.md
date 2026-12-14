@@ -321,11 +321,12 @@ Sidecar safety:
   admin bypass in the sidecar), `tx_enabled`, `tx_allowed_channels`, and rolling `tx_duty_max_per_100` cap — the worker
   refuses violations before touching hardware, mutes TX gain (`-89.75 dB`) first on every exit, and PoE power is cut before
   releasing ownership.
-- Starting a sidecar `run` may briefly emit AD9361 calibration energy (~0.75 s at the first channel, regardless of TX gain)
-  when the radio's sample rate or RF bandwidth must change — the same as a native `sample_rate` change — so any sidecar
-  `run` (even with a receive-only schedule such as `sidecar_rx_slots`) needs the user's explicit approval in the current
-  conversation, the same as transmitting or a reservation. Agents never start TX or a sidecar `run` on their own; MCP
-  example schedules are receive-only.
+- Starting a sidecar `run` may briefly emit AD9361 calibration energy (~0.75 s at the first channel for schedules that
+  transmit, or at the device's park frequency — `park_tx_lo`, default midpoint of the TX range or 915 MHz — for
+  receive-only schedules and TX-disabled devices, regardless of TX gain) when the radio's sample rate or RF bandwidth
+  must change — the same as a native `sample_rate` change — so any sidecar `run` (even with a receive-only schedule
+  such as `sidecar_rx_slots`) needs the user's explicit approval in the current conversation, the same as transmitting
+  or a reservation. Agents never start TX or a sidecar `run` on their own; MCP example schedules are receive-only.
 
 ## safety
 
