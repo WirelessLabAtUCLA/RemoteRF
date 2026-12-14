@@ -693,6 +693,46 @@ def test_pluto_extra_init_key_with_persisted_process_still_requires_recovery(tmp
     assert caught.value.code == "recovery_required"
 
 
+def test_pluto_extra_init_key_with_cgroup_root_keeps_supervisor_and_logs_actionable_warning(
+    tmp_path, monkeypatch, caplog
+):
+    from remoterf_device_core.hardware_access import AccessTable
+    from remoterf_device_core.integrations import supervision
+    from remoterf_device_core.integrations.controller import Controller, initialize
+
+    cgroup_root = tmp_path / "cgroup"
+    (tmp_path / "integrations.json").write_text(json.dumps({
+        "version": 1,
+        "enabled": True,
+        "cgroup_root": str(cgroup_root),
+        "devices": {
+            "101": {"device_type": "adalm_pluto", "serial": SERIAL_UPPER, "integrations": []},
+            "7": {"serial": "RADIO_MISSING", "integrations": []},
+        },
+    }))
+    sup_ctor = Mock(side_effect=IntegrationError("recovery_required", "untracked rrf scope"))
+    monkeypatch.setattr(supervision, "CgroupSupervisor", sup_ctor)
+    records = {
+        101: _poe_record(serial=SERIAL, ip="192.168.4.101", poe_port="ether2", multi_tap=True),
+        7: {"TYPE": "usrp", "INIT": {"serial": "RADIO_OTHER"}},
+    }
+    manager = types.SimpleNamespace(integrations=Controller())
+    with caplog.at_level("WARNING", logger="remoterf_device_core.integrations.controller"):
+        with pytest.raises(IntegrationError) as caught:
+            initialize(manager, AccessTable(), records, tmp_path)
+    assert caught.value.code == "recovery_required"
+    sup_ctor.assert_called_once_with(cgroup_root, tmp_path / "db" / "integrations" / "processes")
+    assert any(
+        "inventory_changed" in rec.message
+        and "mismatched gids 7, 101" in rec.message
+        and "application integrations are disabled until integrations.json matches the device inventory" in rec.message
+        and "raw device access is unaffected" in rec.message
+        for rec in caplog.records
+    )
+    journal = Journal(tmp_path / "db" / "integrations" / "ownership")
+    journal.close()
+
+
 def test_operator_recover_cuts_pluto_power_on_boot_mismatch_but_not_stale_lease(tmp_path, monkeypatch):
     state = tmp_path / "db" / "integrations"
     cgroup = tmp_path / "cgroup"

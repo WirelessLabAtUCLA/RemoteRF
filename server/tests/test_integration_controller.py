@@ -453,6 +453,165 @@ def test_unmatched_usrp_with_unresolved_owner_still_requires_recovery(tmp_path, 
         reopened.close()
 
 
+class _ReconcileScope:
+    def __init__(self, supervisor, owner, *, released):
+        self._supervisor = supervisor
+        self.owner = owner
+        self._released = released
+        self.closed = False
+
+    def resources_released(self):
+        return self._released
+
+    def close(self):
+        self.closed = True
+        self._supervisor.owners.pop(self.owner, None)
+
+
+class _ReconcileSupervisor:
+    def __init__(self, owners, *, released=True):
+        self.owners = dict(owners)
+        self.released = released
+        self.reopened = []
+        self.scopes = {}
+        self.disconnected = False
+        self.closed = False
+
+    def describe(self):
+        return {'owners': dict(self.owners)}
+
+    def reopen(self, owner):
+        self.reopened.append(owner)
+        scope = self.scopes.get(owner)
+        if scope is None:
+            scope = _ReconcileScope(self, owner, released=self.released)
+            self.scopes[owner] = scope
+        return scope
+
+    def disconnect(self):
+        self.disconnected = True
+
+    def close(self):
+        assert not self.owners
+        self.closed = True
+
+
+@pytest.mark.parametrize('error', ['recovery_required', 'journal_busy'])
+def test_unmatched_device_with_cgroup_root_still_runs_supervisor_checks(tmp_path, monkeypatch, caplog, error):
+    from remoterf_device_core.integrations import supervision
+
+    cgroup_root = tmp_path / 'cgroup'
+    (tmp_path / 'integrations.json').write_text(json.dumps({
+        'version': 1,
+        'enabled': True,
+        'cgroup_root': str(cgroup_root),
+        'devices': {'7': {'serial': 'RADIO_MISSING', 'integrations': []}},
+    }))
+    sup_ctor = Mock(side_effect=IntegrationError(error, 'orphan resources'))
+    monkeypatch.setattr(supervision, 'CgroupSupervisor', sup_ctor)
+    manager = SimpleNamespace(integrations=control.Controller())
+    records = {7: {'TYPE': 'usrp', 'INIT': {'serial': 'RADIO_OTHER'}}}
+    with caplog.at_level('WARNING', logger='remoterf_device_core.integrations.controller'):
+        with pytest.raises(IntegrationError) as caught:
+            control.initialize(manager, AccessTable(), records, tmp_path)
+    assert caught.value.code == 'recovery_required'
+    sup_ctor.assert_called_once_with(cgroup_root, tmp_path / 'db' / 'integrations' / 'processes')
+    assert any(
+        'inventory_changed' in rec.message
+        and 'mismatched gid 7' in rec.message
+        and 'application integrations are disabled until integrations.json matches the device inventory' in rec.message
+        and 'raw device access is unaffected' in rec.message
+        for rec in caplog.records
+    )
+    journal = Journal(tmp_path / 'db' / 'integrations' / 'ownership')
+    journal.close()
+
+
+def test_unmatched_device_with_cgroup_root_reconciles_verified_empty_scope(tmp_path, monkeypatch):
+    from remoterf_device_core.integrations import supervision
+
+    cgroup_root = tmp_path / 'cgroup'
+    (tmp_path / 'integrations.json').write_text(json.dumps({
+        'version': 1,
+        'enabled': True,
+        'cgroup_root': str(cgroup_root),
+        'devices': {'7': {'serial': 'RADIO_MISSING', 'integrations': []}},
+    }))
+    state = tmp_path / 'db' / 'integrations'
+    proc_dir = state / 'processes'
+    proc_dir.mkdir(parents=True, exist_ok=True)
+    scope_row = {'name': 'rrf-' + '0' * 32, 'identity': [1, 3], 'state': 'released'}
+    (proc_dir / 'scopes.json').write_text(json.dumps({
+        'boot': '11111111-1111-1111-1111-111111111111',
+        'root': [1, 2],
+        'scopes': {'owner01': scope_row},
+    }))
+    fake_sup = _ReconcileSupervisor({'owner01': scope_row}, released=True)
+    sup_ctor = Mock(return_value=fake_sup)
+    monkeypatch.setattr(supervision, 'CgroupSupervisor', sup_ctor)
+    manager = SimpleNamespace(integrations=control.Controller())
+    access = AccessTable()
+    records = {7: {'TYPE': 'usrp', 'INIT': {'serial': 'RADIO_OTHER'}}}
+    controller = control.initialize(manager, access, records, tmp_path)
+    try:
+        sup_ctor.assert_called_once_with(cgroup_root, proc_dir)
+        assert fake_sup.reopened == ['owner01']
+        assert fake_sup.scopes['owner01'].closed is True
+        assert fake_sup.owners == {}
+        assert controller.capabilities()['enabled'] is False
+        assert controller.capabilities()['reason'] == 'invalid_configuration'
+        with access.native(7):
+            pass
+    finally:
+        controller.close()
+    assert fake_sup.closed is True
+
+
+@pytest.mark.parametrize('has_scopes_file', [False, True])
+def test_unmatched_device_with_cgroup_root_aborts_on_unreleased_unlinked_owner(
+    tmp_path, monkeypatch, has_scopes_file
+):
+    from remoterf_device_core.integrations import supervision
+
+    cgroup_root = tmp_path / 'cgroup'
+    (tmp_path / 'integrations.json').write_text(json.dumps({
+        'version': 1,
+        'enabled': True,
+        'cgroup_root': str(cgroup_root),
+        'devices': {'7': {'serial': 'RADIO_MISSING', 'integrations': []}},
+    }))
+    state = tmp_path / 'db' / 'integrations'
+    proc_dir = state / 'processes'
+    scope_row = {'name': 'rrf-' + '0' * 32, 'identity': [1, 3], 'state': 'ready'}
+    if has_scopes_file:
+        proc_dir.mkdir(parents=True, exist_ok=True)
+        (proc_dir / 'scopes.json').write_text(json.dumps({
+            'boot': '11111111-1111-1111-1111-111111111111',
+            'root': [1, 2],
+            'scopes': {'owner01': scope_row},
+        }))
+    orphan_work = state / 'work' / 'owner01'
+    orphan_work.mkdir(parents=True)
+    (orphan_work / 'worker.json').write_text('{}')
+
+    fake_sup = _ReconcileSupervisor({'owner01': scope_row}, released=False)
+    sup_ctor = Mock(return_value=fake_sup)
+    monkeypatch.setattr(supervision, 'CgroupSupervisor', sup_ctor)
+    manager = SimpleNamespace(integrations=control.Controller())
+    records = {7: {'TYPE': 'usrp', 'INIT': {'serial': 'RADIO_OTHER'}}}
+    with pytest.raises(IntegrationError) as caught:
+        control.initialize(manager, AccessTable(), records, tmp_path)
+    assert caught.value.code == 'recovery_required'
+    assert 'unlinked application processes' in str(caught.value)
+    sup_ctor.assert_called_once_with(cgroup_root, proc_dir)
+    assert fake_sup.reopened == ['owner01']
+    assert fake_sup.scopes['owner01'].closed is False
+    assert fake_sup.disconnected is True
+    assert orphan_work.is_dir()
+    journal = Journal(state / 'ownership')
+    journal.close()
+
+
 def test_orphan_owner_blocks_startup_even_after_configuration_removed(tmp_path):
     state = tmp_path / 'db' / 'integrations'
     journal = Journal(state / 'ownership')
