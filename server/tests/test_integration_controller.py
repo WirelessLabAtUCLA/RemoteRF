@@ -403,6 +403,56 @@ def test_broken_optional_configuration_keeps_raw_startup_working(tmp_path, text)
         controller.close()
 
 
+def test_unmatched_usrp_configuration_keeps_raw_startup_working(tmp_path, caplog):
+    (tmp_path / 'integrations.json').write_text(json.dumps({
+        'version': 1,
+        'enabled': True,
+        'devices': {'7': {'serial': 'RADIO_MISSING', 'integrations': []}},
+    }))
+    manager = SimpleNamespace(integrations=control.Controller())
+    access = AccessTable()
+    records = {7: {'TYPE': 'usrp', 'INIT': {'serial': 'RADIO_OTHER'}}}
+    with caplog.at_level('WARNING', logger='remoterf_device_core.integrations.controller'):
+        controller = control.initialize(manager, access, records, tmp_path)
+    try:
+        assert controller.capabilities()['enabled'] is False
+        assert controller.capabilities()['reason'] == 'invalid_configuration'
+        assert any('inventory_changed' in rec.message for rec in caplog.records)
+        with access.native(7):
+            pass
+    finally:
+        controller.close()
+
+
+def test_unmatched_usrp_with_unresolved_owner_still_requires_recovery(tmp_path, caplog):
+    (tmp_path / 'integrations.json').write_text(json.dumps({
+        'version': 1,
+        'enabled': True,
+        'devices': {'7': {'serial': 'RADIO_ONE', 'integrations': []}},
+    }))
+    state = tmp_path / 'db' / 'integrations'
+    journal = Journal(state / 'ownership')
+    journal.claim('usrp:serial:RADIO_ONE', {
+        'lease': 'lease-1',
+        'session': 'old',
+        'generation': 1,
+        'integration': 'org.example.adapter',
+    })
+    journal.close()
+    manager = SimpleNamespace(integrations=control.Controller())
+    records = {7: {'TYPE': 'usrp', 'INIT': {'serial': 'RADIO_OTHER'}}}
+    with caplog.at_level('WARNING', logger='remoterf_device_core.integrations.controller'):
+        with pytest.raises(IntegrationError) as caught:
+            control.initialize(manager, AccessTable(), records, tmp_path)
+    assert caught.value.code == 'recovery_required'
+    assert any('inventory_changed' in rec.message for rec in caplog.records)
+    reopened = Journal(state / 'ownership')
+    try:
+        assert 'usrp:serial:RADIO_ONE' in reopened.records()
+    finally:
+        reopened.close()
+
+
 def test_orphan_owner_blocks_startup_even_after_configuration_removed(tmp_path):
     state = tmp_path / 'db' / 'integrations'
     journal = Journal(state / 'ownership')

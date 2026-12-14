@@ -722,7 +722,20 @@ def initialize(manager, access, records, root):
         # Cut PoE power for every unresolved Pluto owner directly from devices.yml
         # BEFORE physical_mapping, scopes.json, or CgroupSupervisor can abort startup.
         _power_off_unresolved_plutos(unresolved, records, root)
-        mapping = configuration.physical_mapping(records, unresolved=unresolved)
+        try:
+            mapping = configuration.physical_mapping(records, unresolved=unresolved)
+        except IntegrationError as exc:
+            if exc.code not in {'inventory_changed', 'ambiguous_hardware'} or not configuration.devices:
+                raise
+            _log.warning(
+                'integration configuration %s does not match inventory (%s): %s',
+                config_path,
+                exc.code,
+                exc,
+            )
+            configuration = Configuration()
+            config_error = config_error or 'invalid_configuration'
+            mapping = configuration.physical_mapping(records, unresolved=unresolved)
         access.configure(mapping, journal)
         process_file = state / 'processes' / 'scopes.json'
         persisted_processes = read_object(process_file).get('scopes') if process_file.exists() else {}

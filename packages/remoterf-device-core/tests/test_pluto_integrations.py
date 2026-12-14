@@ -586,6 +586,113 @@ def test_startup_recovery_powers_off_pluto_before_mapping_and_supervisor_aborts(
     assert poe_calls == [("ether2", False, "swpass")]
 
 
+def test_pluto_extra_init_key_degrades_startup_and_keeps_raw_access(tmp_path, caplog):
+    from remoterf_device_core.hardware_access import AccessTable
+    from remoterf_device_core.integrations.controller import Controller, initialize
+
+    _pluto_config(tmp_path, gid="101", serial=SERIAL_UPPER, enabled=True)
+    records = {101: _poe_record(serial=SERIAL, ip="192.168.4.101", poe_port="ether2", multi_tap=True)}
+    manager = types.SimpleNamespace(integrations=Controller())
+    access = AccessTable()
+    with caplog.at_level("WARNING", logger="remoterf_device_core.integrations.controller"):
+        ctrl = initialize(manager, access, records, tmp_path)
+    try:
+        assert ctrl.capabilities()["enabled"] is False
+        assert ctrl.capabilities()["reason"] == "invalid_configuration"
+        assert any("inventory_changed" in rec.message for rec in caplog.records)
+        with access.native(101):
+            pass
+    finally:
+        ctrl.close()
+
+
+@pytest.mark.parametrize("conflicting", [
+    _poe_record(serial=SERIAL_UPPER, ip="192.168.4.102", poe_port="ether3"),  # duplicate serial
+    _poe_record(serial=OTHER_SERIAL, ip="192.168.4.101", poe_port="ether3"),  # duplicate IP
+])
+def test_ambiguous_pluto_hardware_degrades_startup_and_keeps_raw_access(tmp_path, caplog, conflicting):
+    from remoterf_device_core.hardware_access import AccessTable
+    from remoterf_device_core.integrations.controller import Controller, initialize
+
+    _pluto_config(tmp_path, gid="101", serial=SERIAL_UPPER, enabled=True)
+    records = {
+        101: _poe_record(serial=SERIAL, ip="192.168.4.101", poe_port="ether2"),
+        102: conflicting,
+    }
+    manager = types.SimpleNamespace(integrations=Controller())
+    access = AccessTable()
+    with caplog.at_level("WARNING", logger="remoterf_device_core.integrations.controller"):
+        ctrl = initialize(manager, access, records, tmp_path)
+    try:
+        assert ctrl.capabilities()["enabled"] is False
+        assert ctrl.capabilities()["reason"] == "invalid_configuration"
+        assert any("ambiguous_hardware" in rec.message for rec in caplog.records)
+        with access.native(101):
+            pass
+        with access.native(102):
+            pass
+    finally:
+        ctrl.close()
+
+
+def test_pluto_extra_init_key_with_unresolved_owner_still_requires_recovery_and_powers_off(
+    tmp_path, monkeypatch, caplog
+):
+    from remoterf_device_core.hardware_access import AccessTable
+    from remoterf_device_core.integrations.controller import Controller, initialize
+
+    (tmp_path / "poe_switch_password").write_text("swpass\n")
+    _pluto_config(tmp_path, gid="101", serial=SERIAL_UPPER, enabled=True)
+    state = tmp_path / "db" / "integrations"
+    physical_id = f"adalm_pluto:serial:{SERIAL}"
+    journal = Journal(state / "ownership")
+    journal.claim(physical_id, {
+        "lease": "old-lease",
+        "session": "old-session",
+        "generation": 1,
+        "integration": "org.example.pluto_app",
+        "resources": "owner01",
+    })
+    journal.close()
+
+    records = {101: _poe_record(serial=SERIAL, ip="192.168.4.101", poe_port="ether2", multi_tap=True)}
+    poe_calls = []
+    monkeypatch.setattr(poe, "set_poe", lambda **kw: poe_calls.append((kw["port"], kw["on"], kw["password"])))
+    monkeypatch.setattr(poe.time, "sleep", lambda _: None)
+
+    manager = types.SimpleNamespace(integrations=Controller())
+    with caplog.at_level("WARNING", logger="remoterf_device_core.integrations.controller"):
+        with pytest.raises(IntegrationError) as caught:
+            initialize(manager, AccessTable(), records, tmp_path)
+    assert caught.value.code == "recovery_required"
+    assert poe_calls == [("ether2", False, "swpass")]
+    assert any("inventory_changed" in rec.message for rec in caplog.records)
+    reopened = Journal(state / "ownership")
+    try:
+        assert physical_id in reopened.records()
+    finally:
+        reopened.close()
+
+
+def test_pluto_extra_init_key_with_persisted_process_still_requires_recovery(tmp_path):
+    from remoterf_device_core.hardware_access import AccessTable
+    from remoterf_device_core.integrations.controller import Controller, initialize
+
+    _pluto_config(tmp_path, gid="101", serial=SERIAL_UPPER, enabled=True)
+    proc_dir = tmp_path / "db" / "integrations" / "processes"
+    proc_dir.mkdir(parents=True, exist_ok=True)
+    (proc_dir / "scopes.json").write_text(json.dumps({
+        "boot": "11111111-1111-1111-1111-111111111111",
+        "root": [1, 2],
+        "scopes": {"owner01": {"name": "rrf-" + "0" * 32, "identity": [1, 3], "state": "ready"}},
+    }))
+    records = {101: _poe_record(serial=SERIAL, ip="192.168.4.101", poe_port="ether2", multi_tap=True)}
+    manager = types.SimpleNamespace(integrations=Controller())
+    with pytest.raises(IntegrationError) as caught:
+        initialize(manager, AccessTable(), records, tmp_path)
+    assert caught.value.code == "recovery_required"
+
+
 def test_operator_recover_cuts_pluto_power_on_boot_mismatch_but_not_stale_lease(tmp_path, monkeypatch):
     state = tmp_path / "db" / "integrations"
     cgroup = tmp_path / "cgroup"
