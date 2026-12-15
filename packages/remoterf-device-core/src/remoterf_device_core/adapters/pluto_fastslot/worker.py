@@ -65,6 +65,10 @@ HELLO_INTERVAL_S = 0.1
 MAX_DECISION_LEAD_SLOTS = 1024
 END_REPEAT_COUNT = 3
 MAX_DRAIN_PER_CALL = 256
+# The validator budgets 70% of slot_period_us; the extra 15% absorbs scheduling latency.
+# The guard bounds tx() call time + burst length (host clock) to 85% of the slot; on-air
+# emission lags tx() by the radio's push latency (~2 ms on PoE), so short slots can still spill.
+CLOSED_LOOP_TX_GUARD_FRACTION = 0.85
 _CLOSED_LOOP_CSV_FLUSH_BATCH = 256
 _CLOSED_LOOP_CSV_FLUSH_SLACK_S = 0.002
 ARTIFACT_NAME_RE = re.compile(r"run-\d{4,}\.csv")
@@ -988,6 +992,7 @@ def run_closed_loop(
             max_memory_mib=adapter_opts.wasm_max_memory_mib,
             max_fuel_per_slot=adapter_opts.wasm_max_fuel_per_slot,
             max_init_fuel=adapter_opts.wasm_max_init_fuel,
+            max_slot_wall_s=wasm_rt.slot_wall_budget_s(slot_period_us),
             clock=clock,
         )
         try:
@@ -1131,6 +1136,8 @@ def run_closed_loop(
     obs_sent_samples_us = array("d")
     wasm_samples_us = array("d")
     sample_rate_f = float(sample_rate)
+    tx_burst_s = float(slot_samples) / sample_rate_f
+    tx_window_s = CLOSED_LOOP_TX_GUARD_FRACTION * period_s
     prev_slot_start_s: float | None = None
     slot_idx = 0
     overruns = 0
@@ -1617,6 +1624,14 @@ def run_closed_loop(
                                     chosen_reason = control.REASON_HEARTBEAT_STALE
                                     chosen_ch = None
                                     controller_lost_mid_slot = True
+                                elif (
+                                    (tx_now - scheduled_s) + tx_burst_s
+                                    > tx_window_s + 4.0 * math.ulp(max(1.0, abs(tx_now), abs(scheduled_s)))
+                                ):
+                                    late_skipped += 1
+                                    chosen_act = control.ACT_IDLE
+                                    chosen_reason = control.REASON_LATE_SKIP
+                                    chosen_ch = None
                                 elif not duty.can_tx(tx_now, window_s, effective_duty_cap):
                                     duty_blocked += 1
                                     chosen_act = control.ACT_IDLE

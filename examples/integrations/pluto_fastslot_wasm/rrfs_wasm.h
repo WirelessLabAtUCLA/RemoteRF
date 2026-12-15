@@ -5,13 +5,13 @@
  * with zero host imports, deterministic per-call fuel caps, and a hard linear
  * memory cap (1..16 MiB).
  *
- * Build with clang (LLVM wasm32 target, zero libc/WASI imports):
+ * Build with clang (LLVM wasm32 target, zero libc/WASI imports;
+ * wasm-ld exports linear memory as "memory" by default):
  *
  *   clang --target=wasm32 -O3 -nostdlib -Wl,--no-entry \
  *     -Wl,--export=rrfs_buf_ptr \
  *     -Wl,--export=rrfs_init \
  *     -Wl,--export=rrfs_on_obs \
- *     -Wl,--export=memory \
  *     -o controller.wasm example_controller.c
  */
 #ifndef RRFS_WASM_H

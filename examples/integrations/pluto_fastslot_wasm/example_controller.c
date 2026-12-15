@@ -12,13 +12,13 @@
  *       * Otherwise hops round-robin across configured channels and schedules
  *         LISTEN for slot + 1.
  *
- * Compile to a zero-import WebAssembly binary:
+ * Compile to a zero-import WebAssembly binary (wasm-ld exports linear memory
+ * as "memory" by default):
  *
  *   clang --target=wasm32 -O3 -nostdlib -Wl,--no-entry \
  *     -Wl,--export=rrfs_buf_ptr \
  *     -Wl,--export=rrfs_init \
  *     -Wl,--export=rrfs_on_obs \
- *     -Wl,--export=memory \
  *     -o controller.wasm example_controller.c
  */
 #include "rrfs_wasm.h"

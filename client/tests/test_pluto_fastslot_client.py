@@ -7,7 +7,7 @@ import gzip
 import pytest
 
 from remoterf import integrations
-from remoterf.integrations import PlutoFastslot, load_wasm_controller
+from remoterf.integrations import IntegrationError, PlutoFastslot, load_wasm_controller
 from test_integrations_helper import FakeRadio
 
 
@@ -110,3 +110,21 @@ def test_pluto_fastslot_helper_slotted_closed_loop_and_fetch_csv():
     assert slotted._profile == "slotted"
     with pytest.raises(ValueError, match="profile"):
         PlutoFastslot(FakeRadio(), "bogus")
+
+
+def test_pluto_fastslot_run_raises_on_ok_false():
+    radio = FakeRadio(actions=("health", "run"))
+    responses = iter([
+        {"ok": False, "error": "another run is already in progress"},
+        {"ok": False},
+    ])
+    radio.result = lambda action, params: next(responses)
+
+    with PlutoFastslot(radio, "closed_loop", channels=[915_000_000], max_slots=1) as app:
+        with pytest.raises(IntegrationError, match="another run is already in progress") as err1:
+            app.run()
+        assert err1.value.code == "run_failed"
+
+        with pytest.raises(IntegrationError, match="run_failed") as err2:
+            app.run()
+        assert err2.value.code == "run_failed"

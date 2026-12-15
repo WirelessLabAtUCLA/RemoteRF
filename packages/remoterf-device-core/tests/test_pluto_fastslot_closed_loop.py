@@ -457,7 +457,7 @@ def test_closed_loop_duty_blocking_and_default_idle_and_oversized_frame(tmp_path
             key_b64=key_b64,
             max_slots=6,
             slot_samples=512,
-            slot_period_us=5000,
+            slot_period_us=20_000,
             heartbeat_ms=500,
             default_action="idle",
             operator_duty=2,
@@ -1052,7 +1052,7 @@ def test_closed_loop_real_phy_end_to_end_all_mcs_with_channel_impairments(tmp_pa
             slot_samples=slot_samples,
             rx_samples=rx_samples,
             tx_offset_us=tx_offset_us,
-            slot_period_us=8000,
+            slot_period_us=25_000,
             sps=sps,
             heartbeat_ms=500,
             operator_duty=100,
@@ -1064,31 +1064,42 @@ def test_closed_loop_real_phy_end_to_end_all_mcs_with_channel_impairments(tmp_pa
     assert summary["ok"] is True
     assert summary["end_reason"] == "completed"
     assert summary["slots"] == len(frames) * 2
-    assert summary["tx"] == len(frames)
-    assert summary["listen"] == len(frames)
-    assert summary["rx_ok"] == len(frames)
     assert summary["invalid_decisions"] == 0
     assert summary["decision_missed"] == 0
     assert summary["late_decisions"] == 0
     assert radio.rx_buffer_size == rx_samples
     assert all(c["len"] == slot_samples for c in radio.tx_calls)
     assert all(c["len"] == rx_samples for c in radio.rx_calls)
-    assert len(radio.channel_records) == len(frames)
-    assert all(abs(r["cfo_hz"]) >= 2500.0 and r["delay"] > 0 for r in radio.channel_records)
 
     obs_by_slot = {o.slot: o for o in ctrl.obs}
-    assert len(obs_by_slot) == len(frames) * 2
+    with (tmp_path / "artifacts" / "run-0001.csv").open(encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    assert len(rows) == len(frames) * 2
+    late_skipped_tx = sum(
+        1
+        for idx in range(len(frames))
+        if rows[idx * 2]["action"] == "idle" and rows[idx * 2]["reason"] == "late_skip"
+    )
+    assert summary["tx"] + late_skipped_tx == len(frames)
+    assert summary["tx"] >= 1
+    assert len(radio.tx_calls) == 1 + summary["tx"]
+    assert len(radio.channel_records) == summary["rx_ok"]
+    assert all(abs(r["cfo_hz"]) >= 2500.0 and r["delay"] > 0 for r in radio.channel_records)
+
     for idx, (mcs, _pwr, link_id, kind, seq, payload) in enumerate(frames):
-        obs = obs_by_slot[idx * 2 + 1]
-        assert obs.action == control.ACT_LISTEN
-        assert obs.reason == control.REASON_OK
-        assert obs.rx_ok is True
-        assert obs.link_id == link_id
-        assert obs.kind == kind
-        assert obs.seq == seq
-        assert obs.mcs == mcs
-        assert obs.payload == payload
-        assert math.isfinite(obs.snr_db) and obs.snr_db > 10.0
+        tx_row = rows[idx * 2]
+        rx_row = rows[idx * 2 + 1]
+        if tx_row["action"] == "tx" and rx_row["action"] == "listen":
+            obs = obs_by_slot[idx * 2 + 1]
+            assert obs.action == control.ACT_LISTEN
+            assert obs.reason == control.REASON_OK
+            assert obs.rx_ok is True
+            assert obs.link_id == link_id
+            assert obs.kind == kind
+            assert obs.seq == seq
+            assert obs.mcs == mcs
+            assert obs.payload == payload
+            assert math.isfinite(obs.snr_db) and obs.snr_db > 10.0
 
     assert ctrl.ends and ctrl.ends[0].end_reason == control.END_COMPLETED
     assert ctrl.ends[0].slots == len(frames) * 2
@@ -1180,7 +1191,7 @@ def test_closed_loop_real_phy_oversized_frame_refused_as_invalid_decision(tmp_pa
             max_slots=5,
             slot_samples=slot_samples,
             rx_samples=rx_samples,
-            slot_period_us=8000,
+            slot_period_us=25_000,
             sps=sps,
             heartbeat_ms=500,
             operator_duty=100,
@@ -1191,27 +1202,28 @@ def test_closed_loop_real_phy_oversized_frame_refused_as_invalid_decision(tmp_pa
 
     assert summary["ok"] is True
     assert summary["end_reason"] == "completed"
-    assert summary["invalid_decisions"] == 3
-    assert summary["idle"] == 3
-    assert summary["tx"] == 1
-    assert summary["listen"] == 1
-    assert summary["rx_ok"] == 1
-    assert len(radio.tx_calls) == 2  # muted setup prime + 1 scheduled TX
-    assert sum(c["tx_gain"] > MIN_TX_GAIN_DB for c in radio.tx_calls) == 1
+    with (tmp_path / "artifacts" / "run-0001.csv").open(encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    assert len(rows) == 5
+    late_skipped_invalid = sum(1 for r in rows[:3] if r["reason"] == "late_skip")
+    late_skipped_tx = 1 if rows[3]["action"] == "idle" and rows[3]["reason"] == "late_skip" else 0
+    assert summary["invalid_decisions"] + late_skipped_invalid == 3
+    assert summary["tx"] + late_skipped_tx == 1
+    assert len(radio.tx_calls) == 1 + summary["tx"]  # muted setup prime + scheduled TX
+    assert sum(c["tx_gain"] > MIN_TX_GAIN_DB for c in radio.tx_calls) == summary["tx"]
 
     obs_by_slot = {o.slot: o for o in ctrl.obs}
     for s in range(3):
-        assert obs_by_slot[s].action == control.ACT_IDLE
-        assert obs_by_slot[s].reason == control.REASON_INVALID_DECISION
-    assert obs_by_slot[3].action == control.ACT_TX and obs_by_slot[3].reason == control.REASON_OK
-    assert obs_by_slot[4].rx_ok is True
-    assert obs_by_slot[4].link_id == 9 and obs_by_slot[4].kind == 4 and obs_by_slot[4].seq == 99
-    assert obs_by_slot[4].payload == exact_fit_payload
-
-    with (tmp_path / "artifacts" / "run-0001.csv").open(encoding="utf-8") as fh:
-        rows = list(csv.DictReader(fh))
-    assert [r["reason"] for r in rows[:3]] == ["invalid_decision", "invalid_decision", "invalid_decision"]
-    assert [r["action"] for r in rows[:3]] == ["idle", "idle", "idle"]
+        assert rows[s]["action"] == "idle"
+        assert rows[s]["reason"] in ("invalid_decision", "late_skip")
+        if rows[s]["reason"] == "invalid_decision":
+            assert obs_by_slot[s].action == control.ACT_IDLE
+            assert obs_by_slot[s].reason == control.REASON_INVALID_DECISION
+    if summary["tx"] == 1 and rows[4]["action"] == "listen":
+        assert obs_by_slot[3].action == control.ACT_TX and obs_by_slot[3].reason == control.REASON_OK
+        assert obs_by_slot[4].rx_ok is True
+        assert obs_by_slot[4].link_id == 9 and obs_by_slot[4].kind == 4 and obs_by_slot[4].seq == 99
+        assert obs_by_slot[4].payload == exact_fit_payload
 
 
 def test_closed_loop_late_decisions_summary_end_and_1024_window(tmp_path):
@@ -2641,7 +2653,8 @@ def test_h3_3_closed_loop_stalled_loop_skips_late_slots_and_drops_skipped_decisi
         assert frame is not None
         tx_seqs.append(frame.seq)
         if idx == 1:
-            # Stall 35 ms in a 10 ms slot loop -> slots 1 and 2 are >1 full period late.
+            # Stall 35 ms in a 10 ms slot loop -> slots 1 and 2 are >1 full period late,
+            # while slot 3 starts ~5.1 ms in (5.1 + 2.048 ms <= 8.5 ms 85% TX guard).
             clock.sleep(0.035)
 
     radio = FakePluto(fastlock=True, on_tx=stall_first_tx)

@@ -93,6 +93,7 @@ _CLOSED_LOOP_END_REASONS = frozenset({
     "wasm_stopped",
     "wasm_trap",
     "wasm_fuel_exhausted",
+    "wasm_timeout",
 })
 
 

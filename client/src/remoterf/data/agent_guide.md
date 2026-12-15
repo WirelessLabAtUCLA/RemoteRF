@@ -209,13 +209,24 @@ Profiles, actions, and config keys (`remoterf.integrations.App`, `actions`: `hea
       `closed_loop_peer_denied`), `port` is `1024..65535`, `key_b64` is base64 of a `32`-byte HMAC key.
     - `wasm` (dict with `module_b64` <= 112 KiB ASCII base64 and optional `encoding`: `"raw"` or `"gzip"`, decompressed
       <= 256 KiB; helper `remoterf.integrations.load_wasm_controller(path_or_bytes, compress=True)` builds it): runs a
-      zero-import pure-compute `.wasm` controller inside the supervised worker (requires operator `wasm_enabled: true`,
-      capped by `wasm_max_memory_mib` `1..16` MiB default `4`, `wasm_max_fuel_per_slot` default `2_000_000`, and
-      `wasm_max_init_fuel` default `10_000_000`; `closed_loop_peers` is not needed and `heartbeat_ms` is rejected).
+      zero-import pure-compute `.wasm` controller inside the supervised worker. Operator `wasm_enabled: true` is a
+      separate, reduced-trust opt-in independent of `user_code` (keep the sidecar admin-only via `+SIDECAR` on
+      student-facing labs; `closed_loop_peers` is not needed and `heartbeat_ms` is rejected). Modules are bounded by
+      structural caps (`<= 256` functions, `<= 128` locals/func including params, `<= 24 KiB` body/func, `<= 32`
+      params/type, `<= 1` result/type) and compiled in a short-lived, resource-limited child process (`wasm_compile`
+      with minimal env retaining `OPENBLAS`/`OMP`/`MKL_NUM_THREADS=1`, closed fds, `RLIMIT_CORE=0`, `RLIMIT_CPU=3 s`,
+      Linux `RLIMIT_DATA=256 MiB`, `5 s` wall timeout, `16 MiB` serialized output cap; loaded in the worker via
+      `Module.deserialize`), single-threaded with pure-compute features only (MVP, SIMD, bulk memory, reference types;
+      multi-value, GC, exceptions, threads, tail-call, etc. disabled), `wasm_max_memory_mib` (`1..16` MiB, default `4`),
+      fuel (`wasm_max_fuel_per_slot` default `2_000_000`, `wasm_max_init_fuel` default `10_000_000`), and per-call
+      wall-clock budgets (`1 s` init, `5..100 ms` per slot derived from `slot_period_us`).
       `RRFS-WASM v1` exports `memory`, `rrfs_buf_ptr() -> i32` (`>= 512 B` buffer), `rrfs_init(hello_len) -> i32`
       (`<IBBBQ`), and `rrfs_on_obs(obs_len) -> i32` (`<IQBBBffB` + optional RX header/payload -> `<IBBBBBBHB` + payload
-      decision or `< 0` to stop with `wasm_stopped`; traps/fuel exhaustion mute TX and end with `wasm_trap` /
-      `wasm_fuel_exhausted`). Convenience client wrapper: `remoterf.integrations.PlutoFastslot`.
+      decision or `< 0` to stop with `wasm_stopped`). Failures before `rrfs_init` (compile limits, instantiation/`start`
+      section, `rrfs_buf_ptr`, including fuel or wall-budget exhaustion and traps there) reject the run with an error
+      before any RF (`PlutoFastslot.run()` raises `IntegrationError("run_failed")`) and produce no `end_reason`;
+      `wasm_trap`, `wasm_fuel_exhausted`, and `wasm_timeout` apply to `rrfs_init` and `rrfs_on_obs` only (immediately
+      muting TX and running `quiet_radio`). Convenience client wrapper: `remoterf.integrations.PlutoFastslot`.
   - `sps` (int, built-in PHY samples/symbol): default `4`, range `2..16`. Built-in PHY (`remoterf_device_core.adapters.pluto_fastslot.phy`)
     supports MCS `0` (BPSK), `1` (QPSK), `2` (16-QAM), payload `0..255` bytes, CRC-16. Both `slot_samples` and `rx_samples`
     must be `>= 122 * sps` (shortest 0-byte 16-QAM frame).
@@ -256,8 +267,10 @@ Artifacts and diagnostics:
   - A burst leaves the antenna about 2 ms after `tx()` is called (network push + DMA); a capture starts within about
     0.5 ms of `rx()` and spans `rx_samples / sample_rate` s (`rx_samples * 1e6 / sample_rate` µs).
   - A FastLock hop (`retune_us`) costs about 1.3-1.6 ms over the network and happens inside the slot before the radio
-    call. In `closed_loop` the TX also builds its frame before waiting for `tx_offset_us`, so it transmits at the later
-    of `tx_offset_us` and retune + build: the TX row's `call_us` shows when it really did.
+    call. In `closed_loop` the TX also builds its frame before waiting for `tx_offset_us`, so it attempts to transmit at
+    the later of `tx_offset_us` and retune + build — unless the burst (`call_us + slot_samples * 1e6 / sample_rate`)
+    would end past `85%` of `slot_period_us`, in which case the late-TX guard skips the burst as `idle` / `late_skip`
+    (`call_us` empty); when transmitted, the TX row's `call_us` shows when `tx()` was called.
   - Pulling a capture over the Pluto's Ethernet takes about as long as the capture (`rx_us` is about twice the window),
     then `demod_us` (about 2-3 ms on an x86 lab server, about 9 ms on a Raspberry Pi 4 host, for a 5 ms window). Keep
     retune + 2 x window + demod + 1 ms under `slot_period_us`, or listen slots start late and frames fall outside the window.
@@ -267,8 +280,14 @@ Artifacts and diagnostics:
 - Reading timing flags:
   - `overrun` (`1` in CSV, summed in summary `overruns`): slot work finished past `scheduled_s + slot_period_us`; widen
     `slot_period_us` or reduce `slot_samples`/`rx_samples`.
-  - `late_skip` (`reason == "late_skip"`, summed in `late_skipped`; runs as `idle` with `overrun=1`): the worker fell more
-    than one full `slot_period_us` behind and skipped ahead to the current slot index instead of bunching bursts.
+  - `late_skip` (`reason == "late_skip"`, summed in `late_skipped`; runs as `idle`): occurs in two cases —
+    (1) **skip-ahead** (both profiles; `overrun=1`, no `OBS` sent, `obs_sent_us` empty): the slot started more than one
+    full `slot_period_us` late so the worker skipped ahead to the current slot index instead of bunching bursts (widen
+    `slot_period_us` or reduce `rx_samples`);
+    (2) **late-TX guard** (`closed_loop` only; executed slot, `OBS` sent with reason `late_skip`, `obs_sent_us` populated,
+    `overrun` usually `0`, `call_us` empty): a TX burst would end past `85%` of `slot_period_us` (validator budgets `70%`,
+    runtime adds `15%` scheduling slack; on-air emission still lags `tx()` by ~2 ms on PoE) so `tx()` was skipped — check `tx_offset_us`, `slot_samples`, and retune/build
+    time (or widen `slot_period_us`).
   - `missed` (`reason == "missed_decision"`, summed in `decision_missed`; plus `late_decisions` for decisions arriving after
     slot start): no decision arrived before slot start so the worker ran `default_action`; pipeline decisions further ahead
     or widen `slot_period_us`.

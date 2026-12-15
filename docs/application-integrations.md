@@ -384,7 +384,11 @@ code-bearing actions without it. It is operator-only; no RPC can set it.
 > **Warning:** user code runs **unsandboxed as the lab server user** inside the
 > operation's cgroup (only the PID/memory limits apply). It can read and write
 > anything that user can. Keep `user_code` empty on any student-facing lab until
-> real sandboxing exists; it is for internal testing only.
+> real sandboxing exists; it is for internal testing only. Note that
+> `org.remoterf.pluto_fastslot`'s `wasm_enabled` option is a separate,
+> reduced-trust operator opt-in for pure-compute Wasm modules that does not
+> consult `user_code`; keep that sidecar admin-only (`+SIDECAR`) on
+> student-facing labs.
 
 Manifest paths are operator-controlled, relative to this config file
 or absolute. `cgroup_root` must be an absolute operator-created path. Config
@@ -661,10 +665,10 @@ fail closed with `invalid_configuration`:
 | `tx_duty_max_per_100` | int `1..100` | `50` | Maximum TX bursts allowed in any rolling `100 * slot_period` window across both profiles (persisted across runs per worker process). |
 | `closed_loop_peers` | list of `<= 16` IPv4/IPv6 CIDR strings | `[]` | Allowed remote UDP controller CIDRs; empty refuses `closed_loop` with `closed_loop_disabled`; `/0`, IPv4 prefixes shorter than `/8`, IPv6 prefixes shorter than `/16`, and non-unicast/dead CIDRs (multicast, unspecified `/32`/`/128`, `0.0.0.0/8`, IPv4 reserved, IPv6 link-local, IPv4-mapped IPv6) fail closed with `invalid_configuration`. Loopback CIDRs (`127.0.0.0/8`, `127.0.0.1/32`, `::1/128`) are allowed for controllers running on the same machine. |
 | `closed_loop_heartbeat_max_ms` | int `50..5000` | `1000` | Upper bound on run-configured `heartbeat_ms` dead-man timeout (UDP controller mode). |
-| `wasm_enabled` | bool | `false` | Enables sandboxed pure-compute WebAssembly (`.wasm`) `closed_loop` controllers without enabling unsandboxed `user_code`. When `false`, any `wasm` request fails closed with `wasm_disabled`. |
+| `wasm_enabled` | bool | `false` | Separate, reduced-trust operator opt-in (independent of `user_code`) enabling sandboxed pure-compute WebAssembly (`.wasm`) `closed_loop` controllers. Keep the sidecar admin-only (`+SIDECAR`) on student-facing labs. When `false`, any `wasm` request fails closed with `wasm_disabled`. |
 | `wasm_max_memory_mib` | int `1..16` | `4` | Hard linear-memory cap (`Store.set_limits`) per Wasm controller instance. |
-| `wasm_max_fuel_per_slot` | int `10000..50000000` | `2000000` | Deterministic per-slot instruction fuel cap for `rrfs_on_obs`. Exceeding it immediately mutes TX and ends with `wasm_fuel_exhausted`. |
-| `wasm_max_init_fuel` | int `10000..100000000` | `10000000` | Deterministic fuel cap for module instantiation (`start`) and `rrfs_init`. |
+| `wasm_max_fuel_per_slot` | int `10000..50000000` | `2000000` | Deterministic per-slot instruction fuel cap for `rrfs_on_obs` (paired with a per-slot wall-clock budget). Exceeding fuel immediately mutes TX and ends with `wasm_fuel_exhausted`; exceeding the wall budget ends with `wasm_timeout`. |
+| `wasm_max_init_fuel` | int `10000..100000000` | `10000000` | Deterministic fuel cap for module instantiation (`start`), `rrfs_buf_ptr`, and `rrfs_init` (failures before `rrfs_init` reject the run with an error before RF; failures inside `rrfs_init` end with `wasm_fuel_exhausted` / `wasm_timeout`). |
 
 ### `run` action parameters, rolling TX duty cap, start alignment, and gain-first quiet
 
@@ -685,12 +689,26 @@ fail closed with `invalid_configuration`:
   started within the last `100 * slot_period` of the current run (so inter-run
   gaps count as idle automatically, while back-to-back runs cannot defeat the
   cap). Any blocked TX becomes an idle slot with CSV reason `duty_blocked` and
-  increments `duty_blocked`. If a slot would start more than one full
-  `slot_period_us` late (for example after an `iiod` stall), the worker skips
-  ahead to the current slot index instead of catching up and bunching TX:
-  skipped slots are written to the CSV as `idle` with reason `late_skip`
-  (preserving `row count == slots`), counted in `late_skipped`, and in
-  `closed_loop` any queued decisions for skipped slots are dropped.
+  increments `duty_blocked`. `late_skip` rows (written as `idle` with reason
+  `late_skip` and counted in `late_skipped`, preserving `row count == slots`)
+  occur in two distinct cases:
+  1. **Skip-ahead (both profiles):** the slot started more than one full
+     `slot_period_us` late (for example after an `iiod` stall). The worker skips
+     ahead to the current slot index instead of catching up and bunching TX,
+     logging `idle` / `late_skip` with `overrun=1` and (in `closed_loop`) no
+     `OBS` (`obs_sent_us` empty) while dropping any queued decisions for skipped
+     slots.
+  2. **Late-TX guard (`closed_loop` only, both UDP and Wasm):** a scheduled TX
+     whose burst would end past `85%` of `slot_period_us` (the validator budgets
+     `70%` for `tx_offset_us + slot_samples / sample_rate`; the runtime guard
+     adds `15%` scheduling slack; it bounds `tx()` call time plus burst length on
+     the host clock, and on-air emission lags `tx()` by the radio's push latency,
+     about 2 ms on PoE, so the last `15%` is not guaranteed RF-quiet on short
+     slots). The slot still executes as `idle` with reason `late_skip`, `OBS` is
+     sent with reason `late_skip` (`obs_sent_us` and `retune_us` populated,
+     `call_us` empty), `overrun` is usually `0`, and `radio.tx()` is not called.
+     If this triggers, tune `tx_offset_us`, `slot_samples`, and retune/frame-build
+     time rather than only widening `slot_period_us`.
 - **Start alignment (`start_at_unix_ms`):** Optional positive integer Unix
   timestamp in milliseconds for both profiles (also accepted as a `run` action
   parameter, where `null` clears it). It is not re-checked against the wall clock
@@ -788,22 +806,48 @@ with `controller`).
   TX gain `-89.75 dB`, stops transmitting, runs `quiet_radio`, sends `END`, and
   publishes the CSV and summary with `end_reason: "controller_lost"`.
 - **Sandboxed WebAssembly controller (`wasm`, `RRFS-WASM v1` ABI):**
-  Install the optional `remoterf-device-core[wasm]` (`wasmtime>=20`) extra on the
-  server/host and set `wasm_enabled: true` under `adapter_options["org.remoterf.pluto_fastslot"]`
-  (safe on student-facing labs without enabling unsandboxed `user_code`; `closed_loop_peers`
-  is not required for `wasm`).
-  - **Upload & validation:** `wasm.module_b64` (<= 112 KiB ASCII base64) decodes
-    (with optional `encoding: "gzip"`, bounded streaming decompression <= 256 KiB
-    to prevent gzip bombs) to a WebAssembly v1 binary (`\0asm\x01\x00\x00\x00`).
-    Compilation happens **only** inside the cgroup-supervised worker process (never
-    in the server or host process).
-  - **Sandbox hardening:** `wasmtime` runs with `consume_fuel=True`,
-    `wasm_threads=False`, `wasm_multi_memory=False`, `wasm_memory64=False`,
-    `wasm_component_model=False`, zero host imports allowed (any declared import
-    is rejected before touching RF hardware), `Store.set_limits` enforcing
-    `wasm_max_memory_mib` (1–16 MiB), and per-call fuel caps (`wasm_max_init_fuel`,
-    `wasm_max_fuel_per_slot`). Every TX decision still passes the worker's
-    lockout, channel, MCS, payload-length, and rolling duty-cap checks.
+  Install the optional `remoterf-device-core[wasm]` (`wasmtime>=51`) extra on the
+  server/host and set `wasm_enabled: true` under `adapter_options["org.remoterf.pluto_fastslot"]`.
+  `wasm_enabled` is a separate, reduced-trust operator opt-in that is independent of
+  `integrations.json` `user_code` (`closed_loop_peers` is not required for `wasm`).
+  Recommend keeping the sidecar admin-only (`+SIDECAR`, default-deny) on
+  student-facing labs.
+  - **Upload, structural pre-check & compile child process:** `wasm.module_b64`
+    (<= 112 KiB ASCII base64) decodes (with optional `encoding: "gzip"`, bounded
+    streaming decompression <= 256 KiB to prevent gzip bombs) to a WebAssembly
+    v1 binary (`\0asm\x01\x00\x00\x00`). Compilation happens **only** inside a
+    short-lived, resource-limited Python child process
+    (`remoterf_device_core.adapters.pluto_fastslot.wasm_compile`) spawned by the
+    cgroup-supervised worker (never in the server or host process, and never
+    in-process inside the long-lived worker). Before spawning the child, a
+    pure-Python binary walker rejects malformed sections, declared imports, or
+    modules exceeding structural caps: `<= 256` functions, `<= 128` locals per
+    function (params + declared locals), `<= 24 KiB` body bytes per function,
+    `<= 32` params per function type, and `<= 1` result per function type. The
+    compile child runs with closed fds, piped stdio only, a minimal environment
+    (preserving `OPENBLAS_NUM_THREADS`, `OMP_NUM_THREADS`, `MKL_NUM_THREADS=1`
+    and passing the parent's `sys.path` explicitly), `RLIMIT_CORE=0`,
+    `RLIMIT_CPU=3 s`, and on Linux `RLIMIT_DATA=256 MiB` applied before
+    importing `wasmtime`, plus a `5 s` parent wall-clock timeout and a `16 MiB`
+    cap on serialized output. On success, the worker loads the serialized module
+    via `wasmtime.Module.deserialize` on an identically configured `Engine`; any
+    timeout, non-zero exit, signal termination, or oversized/invalid output
+    raises `ValueError` before any RF access.
+  - **Sandbox hardening & resource bounds:** `wasmtime` compiles single-threaded
+    (`parallel_compilation=False`) with `consume_fuel=True`,
+    `epoch_interruption=True`, and only the pure-compute proposal subset
+    (MVP, SIMD, bulk memory, reference types; `wasm_multi_value`, GC,
+    `gc_support`, function references, exceptions, stack switching, tail calls,
+    relaxed SIMD, custom page sizes, wide arithmetic, threads, multi-memory,
+    memory64, and component model are disabled), zero host imports allowed (any
+    declared import is rejected before touching RF hardware), `Store.set_limits`
+    enforcing `wasm_max_memory_mib` (1–16 MiB), deterministic per-call fuel caps
+    (`wasm_max_init_fuel`, `wasm_max_fuel_per_slot`), and epoch-interruption
+    per-call wall-clock budgets (`1 s` for instantiation/`rrfs_buf_ptr`/`rrfs_init`;
+    per-slot budget for `rrfs_on_obs` derived from `slot_period_us`, clamped to
+    `5..100 ms`). Every TX decision still passes the worker's lockout, channel,
+    MCS, payload-length, rolling duty-cap, and 85% slot-window late-TX guard
+    (validator budgets 70%; runtime allows 15% scheduling slack).
   - **`RRFS-WASM v1` exports & layouts:** The module must export linear memory
     `memory` and three `i32` functions:
     - `rrfs_buf_ptr() -> i32`: base offset in linear memory of a `>= 512`-byte
@@ -816,17 +860,24 @@ with `controller`).
       `> 0` (byte length of a `Decision` body `<IBBBBBBHB` + `payload[plen]`,
       same fields as UDP `DECISION` minus the `u64` counter, targeting `[s+1, s+1024]`),
       or `< 0` (stop cleanly with `end_reason: "wasm_stopped"`).
-    Traps or ABI length errors immediately mute TX (`-89.75 dB`), run `quiet_radio`,
-    and end with `end_reason: "wasm_trap"`; fuel exhaustion ends with
-    `end_reason: "wasm_fuel_exhausted"`.
+    Failures before `rrfs_init` — compile limits, module instantiation (`start`
+    section), or `rrfs_buf_ptr` (including fuel or wall-budget exhaustion and
+    traps there) — reject the run with an error before any RF access (the worker
+    returns `ok: false` and `PlutoFastslot.run()` raises `IntegrationError("run_failed")`)
+    and produce no `end_reason` or CSV. The `wasm_trap`, `wasm_fuel_exhausted`,
+    and `wasm_timeout` end reasons apply to `rrfs_init` and `rrfs_on_obs` only:
+    traps or ABI length errors there immediately mute TX (`-89.75 dB`), run
+    `quiet_radio`, and end with `end_reason: "wasm_trap"`; fuel exhaustion ends
+    with `end_reason: "wasm_fuel_exhausted"`; exceeding the per-call wall-clock
+    budget ends with `end_reason: "wasm_timeout"`.
   - **Client helper & C99 example:** Use `remoterf.integrations.PlutoFastslot` and
     `remoterf.integrations.load_wasm_controller(path_or_bytes, compress=True)`; see
     [examples/integrations/pluto_fastslot_wasm](../examples/integrations/pluto_fastslot_wasm/README.md).
 - **Artifacts and summary:** CSV columns are `slot,start_us,action,reason,ch,mcs,pwr_idx,payload_len,energy_dbfs,rx_ok,snr_db,decision_lead_us,duty_in_window,retune_us,overrun,rx_us,demod_us,obs_sent_us,call_us,frame_at_us,cfo_hz`
-  (plus `wasm_us` appended for Wasm runs; `rx_us` records the `radio.rx()` capture duration and `demod_us` records `phy.demodulate()` duration on `listen` slots, empty on `tx`/`idle`; `obs_sent_us` records slot start to OBS send/callback on executed slots, empty on `late_skip`; `retune_us` records per-direction LO/FastLock retune time).
+  (plus `wasm_us` appended for Wasm runs; `rx_us` records the `radio.rx()` capture duration and `demod_us` records `phy.demodulate()` duration on `listen` slots, empty on `tx`/`idle`; `obs_sent_us` records slot start to OBS send/callback on executed slots — including late-TX guard `late_skip` rows — and is empty only on skip-ahead `late_skip` rows where the slot started more than one period late and sent no OBS; `retune_us` records per-direction LO/FastLock retune time).
   Summary includes `slots`, `tx`, `listen`, `idle`, `decision_missed`,
   `late_decisions`, `duty_blocked`, `invalid_decisions`, `rx_ok`, `bad_datagrams`, `end_reason`
-  (`completed`, `controller_unreachable`, `controller_lost`, `wasm_stopped`, `wasm_trap`, or `wasm_fuel_exhausted`),
+  (`completed`, `controller_unreachable`, `controller_lost`, `wasm_stopped`, `wasm_trap`, `wasm_fuel_exhausted`, or `wasm_timeout`),
   `slot_period_us_p50`, `slot_period_us_p99`, `slot_period_us_max`, `overruns`,
   `late_skipped`, `retune_us_p50`, `retune_us_p99`, `rx_us_p50`, `rx_us_p99`,
   `demod_us_p50`, `demod_us_p99`, `obs_sent_us_p50`, `obs_sent_us_p99`

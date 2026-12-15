@@ -324,7 +324,12 @@ class PlutoFastslot(App):
         return self.call("health")
 
     def run(self, **params):
-        return self.call("run", **params)
+        result = self.call("run", **params)
+        if isinstance(result, dict) and result.get("ok") is False:
+            error = result.get("error")
+            msg = error if isinstance(error, str) and error else None
+            raise IntegrationError("run_failed", msg)
+        return result
 
     def fetch_csv(self, result):
         """Fetch and UTF-8-decode the run CSV from a ``run()`` summary dict or artifact name."""
