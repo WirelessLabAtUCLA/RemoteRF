@@ -10,10 +10,13 @@ import binascii
 from collections.abc import Mapping
 from dataclasses import dataclass
 from fractions import Fraction
+import gzip
+import io
 import ipaddress
 import math
 import re
 import time
+import zlib
 
 import numpy as np
 
@@ -108,12 +111,30 @@ MAX_CONTROLLER_PORT = 65535
 CONTROLLER_KEY_BYTES = 32
 DEFAULT_ACTIONS = frozenset({"listen", "idle"})
 
+MIN_WASM_MEMORY_MIB = 1
+MAX_WASM_MEMORY_MIB = 16
+DEFAULT_WASM_MEMORY_MIB = 4
+MIN_WASM_FUEL_PER_SLOT = 10_000
+MAX_WASM_FUEL_PER_SLOT = 50_000_000
+DEFAULT_WASM_FUEL_PER_SLOT = 2_000_000
+MIN_WASM_INIT_FUEL = 10_000
+MAX_WASM_INIT_FUEL = 100_000_000
+DEFAULT_WASM_INIT_FUEL = 10_000_000
+MAX_WASM_B64_BYTES = 112 * 1024  # 114_688 B (leaves >= 16 KiB headroom under 128 KiB request envelope)
+MAX_WASM_RAW_BYTES = 256 * 1024
+WASM_MAGIC_HEADER = b"\x00asm\x01\x00\x00\x00"
+WASM_ENCODINGS = frozenset({"raw", "gzip"})
+
 _TX_FREQ_KEYS = frozenset({"tx_min_freq", "tx_max_freq", "tx_allow", "tx_deny"})
 _ALLOWED_DEVICE_LIMIT_KEYS = ALL_LOCKOUT_KEYS | {"_freq_limits"}
 _ALLOWED_ADAPTER_OPTION_KEYS = frozenset({
     "tx_duty_max_per_100",
     "closed_loop_peers",
     "closed_loop_heartbeat_max_ms",
+    "wasm_enabled",
+    "wasm_max_memory_mib",
+    "wasm_max_fuel_per_slot",
+    "wasm_max_init_fuel",
 })
 
 ALLOWED_CONFIG_KEYS = frozenset({
@@ -145,6 +166,7 @@ ALLOWED_CLOSED_LOOP_KEYS = frozenset({
     "power_levels_db",
     "max_slots",
     "controller",
+    "wasm",
     "heartbeat_ms",
     "default_action",
     "tx_duty_max_per_100",
@@ -528,6 +550,10 @@ class AdapterOptions:
     tx_duty_max_per_100: int = DEFAULT_TX_DUTY_MAX_PER_100
     closed_loop_peers: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = ()
     closed_loop_heartbeat_max_ms: int = DEFAULT_CLOSED_LOOP_HEARTBEAT_MAX_MS
+    wasm_enabled: bool = False
+    wasm_max_memory_mib: int = DEFAULT_WASM_MEMORY_MIB
+    wasm_max_fuel_per_slot: int = DEFAULT_WASM_FUEL_PER_SLOT
+    wasm_max_init_fuel: int = DEFAULT_WASM_INIT_FUEL
 
 
 def parse_adapter_options(adapter_options) -> AdapterOptions:
@@ -598,10 +624,45 @@ def parse_adapter_options(adapter_options) -> AdapterOptions:
             f"closed_loop_heartbeat_max_ms must be an integer between {MIN_HEARTBEAT_MS} and {MAX_HEARTBEAT_MS}",
         )
 
+    wasm_enabled = adapter_options.get("wasm_enabled", False)
+    if type(wasm_enabled) is not bool:
+        raise IntegrationError("invalid_configuration", "wasm_enabled must be a bool")
+
+    wasm_max_memory_mib = adapter_options.get("wasm_max_memory_mib", DEFAULT_WASM_MEMORY_MIB)
+    if type(wasm_max_memory_mib) is not int or not MIN_WASM_MEMORY_MIB <= wasm_max_memory_mib <= MAX_WASM_MEMORY_MIB:
+        raise IntegrationError(
+            "invalid_configuration",
+            f"wasm_max_memory_mib must be an integer between {MIN_WASM_MEMORY_MIB} and {MAX_WASM_MEMORY_MIB}",
+        )
+
+    wasm_max_fuel_per_slot = adapter_options.get("wasm_max_fuel_per_slot", DEFAULT_WASM_FUEL_PER_SLOT)
+    if (
+        type(wasm_max_fuel_per_slot) is not int
+        or not MIN_WASM_FUEL_PER_SLOT <= wasm_max_fuel_per_slot <= MAX_WASM_FUEL_PER_SLOT
+    ):
+        raise IntegrationError(
+            "invalid_configuration",
+            f"wasm_max_fuel_per_slot must be an integer between {MIN_WASM_FUEL_PER_SLOT} and {MAX_WASM_FUEL_PER_SLOT}",
+        )
+
+    wasm_max_init_fuel = adapter_options.get("wasm_max_init_fuel", DEFAULT_WASM_INIT_FUEL)
+    if (
+        type(wasm_max_init_fuel) is not int
+        or not MIN_WASM_INIT_FUEL <= wasm_max_init_fuel <= MAX_WASM_INIT_FUEL
+    ):
+        raise IntegrationError(
+            "invalid_configuration",
+            f"wasm_max_init_fuel must be an integer between {MIN_WASM_INIT_FUEL} and {MAX_WASM_INIT_FUEL}",
+        )
+
     return AdapterOptions(
         tx_duty_max_per_100=tx_duty,
         closed_loop_peers=tuple(peers),
         closed_loop_heartbeat_max_ms=hb_max,
+        wasm_enabled=wasm_enabled,
+        wasm_max_memory_mib=wasm_max_memory_mib,
+        wasm_max_fuel_per_slot=wasm_max_fuel_per_slot,
+        wasm_max_init_fuel=wasm_max_init_fuel,
     )
 
 
@@ -612,6 +673,10 @@ def serialize_adapter_options(adapter_options) -> dict:
         "tx_duty_max_per_100": parsed.tx_duty_max_per_100,
         "closed_loop_peers": [str(net) for net in parsed.closed_loop_peers],
         "closed_loop_heartbeat_max_ms": parsed.closed_loop_heartbeat_max_ms,
+        "wasm_enabled": parsed.wasm_enabled,
+        "wasm_max_memory_mib": parsed.wasm_max_memory_mib,
+        "wasm_max_fuel_per_slot": parsed.wasm_max_fuel_per_slot,
+        "wasm_max_init_fuel": parsed.wasm_max_init_fuel,
     }
 
 
@@ -670,6 +735,73 @@ def _decode_controller_key(key_b64) -> bytes:
     return raw
 
 
+def _gunzip_bounded(data: bytes, max_bytes: int) -> bytes:
+    """Decompress gzip data with a strict streaming byte cap to prevent gzip bombs."""
+    if not data:
+        raise ValueError("wasm.module_b64 is not valid gzip data")
+    buf = io.BytesIO(data)
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        with gzip.GzipFile(fileobj=buf, mode="rb") as gz:
+            while True:
+                chunk = gz.read(min(16384, max_bytes - total + 1))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ValueError(
+                        f"decompressed wasm module exceeds maximum of {max_bytes} bytes"
+                    )
+                chunks.append(chunk)
+    except ValueError:
+        raise
+    except (OSError, EOFError, zlib.error):
+        raise ValueError("wasm.module_b64 is not valid gzip data") from None
+    return b"".join(chunks)
+
+
+def decode_wasm_module(wasm_cfg) -> tuple[bytes, str, str]:
+    """Validate and decode a closed_loop wasm dict, returning (wasm_bytes, module_b64, encoding)."""
+    if type(wasm_cfg) is not dict:
+        raise ValueError("wasm must be an object")
+    unknown = set(wasm_cfg) - {"module_b64", "encoding"}
+    if unknown:
+        raise ValueError(f"unknown wasm field(s): {', '.join(sorted(unknown))}")
+    if "module_b64" not in wasm_cfg:
+        raise ValueError("wasm.module_b64 is required")
+    module_b64 = wasm_cfg["module_b64"]
+    if type(module_b64) is not str or not module_b64:
+        raise ValueError("wasm.module_b64 must be a nonempty base64 string")
+    if len(module_b64) > MAX_WASM_B64_BYTES:
+        raise ValueError(f"wasm.module_b64 exceeds maximum of {MAX_WASM_B64_BYTES} bytes")
+    try:
+        raw_ascii = module_b64.encode("ascii")
+    except UnicodeEncodeError:
+        raise ValueError("wasm.module_b64 must be ASCII base64") from None
+    try:
+        decoded = base64.b64decode(raw_ascii, validate=True)
+    except (binascii.Error, ValueError):
+        raise ValueError("wasm.module_b64 is not valid base64") from None
+
+    encoding = wasm_cfg.get("encoding", "raw")
+    if type(encoding) is not str or encoding not in WASM_ENCODINGS:
+        raise ValueError("wasm.encoding must be 'raw' or 'gzip'")
+
+    if encoding == "gzip":
+        wasm_bytes = _gunzip_bounded(decoded, MAX_WASM_RAW_BYTES)
+    else:
+        wasm_bytes = decoded
+
+    if len(wasm_bytes) == 0 or len(wasm_bytes) > MAX_WASM_RAW_BYTES:
+        raise ValueError(
+            f"wasm module size {len(wasm_bytes)} must be between 1 and {MAX_WASM_RAW_BYTES} bytes"
+        )
+    if len(wasm_bytes) < len(WASM_MAGIC_HEADER) or wasm_bytes[: len(WASM_MAGIC_HEADER)] != WASM_MAGIC_HEADER:
+        raise ValueError("wasm module must begin with WebAssembly v1 magic header")
+    return wasm_bytes, module_b64, encoding
+
+
 def validate_configuration(
     profile: str,
     configuration: dict,
@@ -684,13 +816,25 @@ def validate_configuration(
     if profile not in VALID_PROFILES:
         raise ValueError(f"unsupported profile: {profile!r}")
     opts = parse_adapter_options(adapter_options)
-    if profile == CLOSED_LOOP_PROFILE and not opts.closed_loop_peers:
-        raise IntegrationError(
-            "closed_loop_disabled",
-            "closed_loop profile is disabled (no closed_loop_peers configured)",
-        )
     if type(configuration) is not dict:
         raise ValueError("configuration must be an object")
+    has_controller = profile == CLOSED_LOOP_PROFILE and "controller" in configuration
+    has_wasm = profile == CLOSED_LOOP_PROFILE and "wasm" in configuration
+    if profile == CLOSED_LOOP_PROFILE:
+        if has_controller and has_wasm:
+            raise ValueError("closed_loop accepts either 'controller' or 'wasm', not both")
+        if has_wasm:
+            if not opts.wasm_enabled:
+                raise IntegrationError(
+                    "wasm_disabled",
+                    "Wasm closed_loop controller is disabled (wasm_enabled is false)",
+                )
+        elif not opts.closed_loop_peers:
+            if has_controller or not opts.wasm_enabled:
+                raise IntegrationError(
+                    "closed_loop_disabled",
+                    "closed_loop profile is disabled (no closed_loop_peers configured)",
+                )
     allowed_keys = ALLOWED_CONFIG_KEYS if profile == PROFILE else ALLOWED_CLOSED_LOOP_KEYS
     unknown = set(configuration) - allowed_keys
     if unknown:
@@ -997,7 +1141,7 @@ def validate_configuration(
         max_slots = _exact_int(configuration["max_slots"], "max_slots")
         if not 1 <= max_slots <= MAX_TOTAL_SLOTS:
             raise ValueError(f"max_slots must be between 1 and {MAX_TOTAL_SLOTS}")
-        pre_slot_s = max(HELLO_TIMEOUT_S, start_wait_s)
+        pre_slot_s = start_wait_s if has_wasm else max(HELLO_TIMEOUT_S, start_wait_s)
         planned_us = pre_slot_s * 1_000_000.0 + max_slots * slot_period_us
         if planned_us > budget_s * 1_000_000.0:
             raise ValueError(
@@ -1007,88 +1151,111 @@ def validate_configuration(
         if slot_period_us > 0xFFFFFFFF:
             raise ValueError("slot_period_us exceeds protocol u32 limit")
 
-        if "controller" not in configuration:
-            raise ValueError("controller is required")
-        raw_ctrl = configuration["controller"]
-        if type(raw_ctrl) is not dict or set(raw_ctrl) != {"host", "port", "key_b64"}:
-            raise ValueError("controller must be an object with exact host, port, and key_b64 fields")
-        raw_host = raw_ctrl["host"]
-        if type(raw_host) is not str or not raw_host or raw_host.strip() != raw_host or "%" in raw_host:
-            raise ValueError("controller.host must be an IPv4 or IPv6 address literal")
-        try:
-            ctrl_addr = ipaddress.ip_address(raw_host)
-        except ValueError:
-            raise ValueError("controller.host must be an IPv4 or IPv6 address literal (DNS names not allowed)") from None
-        if isinstance(ctrl_addr, ipaddress.IPv6Address) and ctrl_addr.ipv4_mapped is not None:
-            raise ValueError("controller.host must not be an IPv4-mapped IPv6 address")
-        if ctrl_addr.is_unspecified or ctrl_addr.is_multicast:
-            raise ValueError("controller.host must be a usable unicast IP address")
-        if isinstance(ctrl_addr, ipaddress.IPv4Address):
-            if (
-                ctrl_addr.is_reserved
-                or ctrl_addr == _IPV4_LIMITED_BROADCAST
-                or ctrl_addr in _IPV4_THIS_NETWORK
-            ):
-                raise ValueError("controller.host must be a usable unicast IP address")
-        elif isinstance(ctrl_addr, ipaddress.IPv6Address):
-            if ctrl_addr.is_link_local or (ctrl_addr.is_reserved and not ctrl_addr.is_loopback):
-                raise ValueError("controller.host must be a usable unicast IP address")
-        matching_peers = [
-            net
-            for net in opts.closed_loop_peers
-            if ctrl_addr.version == net.version and ctrl_addr in net
-        ]
-        if not matching_peers:
-            raise IntegrationError(
-                "closed_loop_peer_denied",
-                "controller host is outside configured closed_loop_peers",
-            )
-        if isinstance(ctrl_addr, ipaddress.IPv4Address) and any(
-            net.prefixlen < 31 and ctrl_addr in (net.network_address, net.broadcast_address)
-            for net in matching_peers
-        ):
-            raise ValueError(
-                "controller.host must not be the network or broadcast address of a matching IPv4 peer CIDR"
-            )
-        ctrl_port = _exact_int(raw_ctrl["port"], "controller.port")
-        if not MIN_CONTROLLER_PORT <= ctrl_port <= MAX_CONTROLLER_PORT:
-            raise ValueError(f"controller.port must be between {MIN_CONTROLLER_PORT} and {MAX_CONTROLLER_PORT}")
-        raw_key = raw_ctrl["key_b64"]
-        _decode_controller_key(raw_key)
-
-        if "heartbeat_ms" in configuration:
-            heartbeat_ms = _exact_int(configuration["heartbeat_ms"], "heartbeat_ms")
-            if not MIN_HEARTBEAT_MS <= heartbeat_ms <= opts.closed_loop_heartbeat_max_ms:
-                raise ValueError(
-                    f"heartbeat_ms must be between {MIN_HEARTBEAT_MS} and {opts.closed_loop_heartbeat_max_ms}"
-                )
-        else:
-            heartbeat_ms = min(DEFAULT_HEARTBEAT_MS, opts.closed_loop_heartbeat_max_ms)
-
         default_action = configuration.get("default_action", "listen")
         if type(default_action) is not str or default_action not in DEFAULT_ACTIONS:
             raise ValueError("default_action must be 'listen' or 'idle'")
 
-        normalized = {
-            "sample_rate": sr_hz,
-            "slot_samples": slot_samples,
-            "rx_samples": rx_samples,
-            "tx_offset_us": tx_offset_us,
-            "slot_period_us": slot_period_us,
-            "channels": norm_channels,
-            "tx_gain_db": tx_gain_db,
-            "rx_gain_db": rx_gain_db,
-            "sps": sps,
-            "power_levels_db": norm_power_levels,
-            "max_slots": max_slots,
-            "controller": {
-                "host": str(ctrl_addr),
-                "port": ctrl_port,
-                "key_b64": raw_key,
-            },
-            "heartbeat_ms": heartbeat_ms,
-            "default_action": default_action,
-        }
+        if has_wasm:
+            if "heartbeat_ms" in configuration:
+                raise ValueError("heartbeat_ms is not allowed when using wasm controller")
+            _wasm_bytes, module_b64, wasm_encoding = decode_wasm_module(configuration["wasm"])
+            normalized = {
+                "sample_rate": sr_hz,
+                "slot_samples": slot_samples,
+                "rx_samples": rx_samples,
+                "tx_offset_us": tx_offset_us,
+                "slot_period_us": slot_period_us,
+                "channels": norm_channels,
+                "tx_gain_db": tx_gain_db,
+                "rx_gain_db": rx_gain_db,
+                "sps": sps,
+                "power_levels_db": norm_power_levels,
+                "max_slots": max_slots,
+                "wasm": {
+                    "module_b64": module_b64,
+                    "encoding": wasm_encoding,
+                },
+                "default_action": default_action,
+            }
+        else:
+            if "controller" not in configuration:
+                raise ValueError("either controller or wasm is required")
+            raw_ctrl = configuration["controller"]
+            if type(raw_ctrl) is not dict or set(raw_ctrl) != {"host", "port", "key_b64"}:
+                raise ValueError("controller must be an object with exact host, port, and key_b64 fields")
+            raw_host = raw_ctrl["host"]
+            if type(raw_host) is not str or not raw_host or raw_host.strip() != raw_host or "%" in raw_host:
+                raise ValueError("controller.host must be an IPv4 or IPv6 address literal")
+            try:
+                ctrl_addr = ipaddress.ip_address(raw_host)
+            except ValueError:
+                raise ValueError("controller.host must be an IPv4 or IPv6 address literal (DNS names not allowed)") from None
+            if isinstance(ctrl_addr, ipaddress.IPv6Address) and ctrl_addr.ipv4_mapped is not None:
+                raise ValueError("controller.host must not be an IPv4-mapped IPv6 address")
+            if ctrl_addr.is_unspecified or ctrl_addr.is_multicast:
+                raise ValueError("controller.host must be a usable unicast IP address")
+            if isinstance(ctrl_addr, ipaddress.IPv4Address):
+                if (
+                    ctrl_addr.is_reserved
+                    or ctrl_addr == _IPV4_LIMITED_BROADCAST
+                    or ctrl_addr in _IPV4_THIS_NETWORK
+                ):
+                    raise ValueError("controller.host must be a usable unicast IP address")
+            elif isinstance(ctrl_addr, ipaddress.IPv6Address):
+                if ctrl_addr.is_link_local or (ctrl_addr.is_reserved and not ctrl_addr.is_loopback):
+                    raise ValueError("controller.host must be a usable unicast IP address")
+            matching_peers = [
+                net
+                for net in opts.closed_loop_peers
+                if ctrl_addr.version == net.version and ctrl_addr in net
+            ]
+            if not matching_peers:
+                raise IntegrationError(
+                    "closed_loop_peer_denied",
+                    "controller host is outside configured closed_loop_peers",
+                )
+            if isinstance(ctrl_addr, ipaddress.IPv4Address) and any(
+                net.prefixlen < 31 and ctrl_addr in (net.network_address, net.broadcast_address)
+                for net in matching_peers
+            ):
+                raise ValueError(
+                    "controller.host must not be the network or broadcast address of a matching IPv4 peer CIDR"
+                )
+            ctrl_port = _exact_int(raw_ctrl["port"], "controller.port")
+            if not MIN_CONTROLLER_PORT <= ctrl_port <= MAX_CONTROLLER_PORT:
+                raise ValueError(f"controller.port must be between {MIN_CONTROLLER_PORT} and {MAX_CONTROLLER_PORT}")
+            raw_key = raw_ctrl["key_b64"]
+            _decode_controller_key(raw_key)
+
+            if "heartbeat_ms" in configuration:
+                heartbeat_ms = _exact_int(configuration["heartbeat_ms"], "heartbeat_ms")
+                if not MIN_HEARTBEAT_MS <= heartbeat_ms <= opts.closed_loop_heartbeat_max_ms:
+                    raise ValueError(
+                        f"heartbeat_ms must be between {MIN_HEARTBEAT_MS} and {opts.closed_loop_heartbeat_max_ms}"
+                    )
+            else:
+                heartbeat_ms = min(DEFAULT_HEARTBEAT_MS, opts.closed_loop_heartbeat_max_ms)
+
+            normalized = {
+                "sample_rate": sr_hz,
+                "slot_samples": slot_samples,
+                "rx_samples": rx_samples,
+                "tx_offset_us": tx_offset_us,
+                "slot_period_us": slot_period_us,
+                "channels": norm_channels,
+                "tx_gain_db": tx_gain_db,
+                "rx_gain_db": rx_gain_db,
+                "sps": sps,
+                "power_levels_db": norm_power_levels,
+                "max_slots": max_slots,
+                "controller": {
+                    "host": str(ctrl_addr),
+                    "port": ctrl_port,
+                    "key_b64": raw_key,
+                },
+                "heartbeat_ms": heartbeat_ms,
+                "default_action": default_action,
+            }
 
     if cfg_duty is not None:
         normalized["tx_duty_max_per_100"] = cfg_duty

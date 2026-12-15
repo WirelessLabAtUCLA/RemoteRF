@@ -201,11 +201,21 @@ Profiles, actions, and config keys (`remoterf.integrations.App`, `actions`: `hea
   - `repeat` (int): default `1`, range `1..10_000`; expanded total slots `<= 200_000`.
   - `lbt_threshold_db` (dBFS): default `-60.0`, range `[-200.0, 100.0]`.
   - `detect` (bool): default `False`; correlates RX slots against configured `waveforms` templates.
-- `closed_loop` profile (per-slot UDP controller + built-in burst PHY; `call("run", ...)` accepts optional `max_slots`, `start_at_unix_ms`):
+- `closed_loop` profile (per-slot UDP **or** sandboxed WebAssembly controller + built-in burst PHY; `call("run", ...)` accepts optional `max_slots`, `start_at_unix_ms`, and — when started with `wasm` — optional `wasm` to swap policy weights between episodes without restarting the worker):
   - `max_slots` (required int): `1..200_000`.
-  - `controller` (required dict with exact keys `host`, `port`, `key_b64`): `host` is a usable unicast IPv4/IPv6 literal
-    inside operator `closed_loop_peers` (no DNS names; empty peers fails with `closed_loop_disabled`, unmatched host with
-    `closed_loop_peer_denied`), `port` is `1024..65535`, `key_b64` is base64 of a `32`-byte HMAC key.
+  - Provide **exactly one** of `controller` (UDP) or `wasm` (in-worker WebAssembly sandbox):
+    - `controller` (dict with exact keys `host`, `port`, `key_b64`): `host` is a usable unicast IPv4/IPv6 literal
+      inside operator `closed_loop_peers` (no DNS names; empty peers fails with `closed_loop_disabled`, unmatched host with
+      `closed_loop_peer_denied`), `port` is `1024..65535`, `key_b64` is base64 of a `32`-byte HMAC key.
+    - `wasm` (dict with `module_b64` <= 112 KiB ASCII base64 and optional `encoding`: `"raw"` or `"gzip"`, decompressed
+      <= 256 KiB; helper `remoterf.integrations.load_wasm_controller(path_or_bytes, compress=True)` builds it): runs a
+      zero-import pure-compute `.wasm` controller inside the supervised worker (requires operator `wasm_enabled: true`,
+      capped by `wasm_max_memory_mib` `1..16` MiB default `4`, `wasm_max_fuel_per_slot` default `2_000_000`, and
+      `wasm_max_init_fuel` default `10_000_000`; `closed_loop_peers` is not needed and `heartbeat_ms` is rejected).
+      `RRFS-WASM v1` exports `memory`, `rrfs_buf_ptr() -> i32` (`>= 512 B` buffer), `rrfs_init(hello_len) -> i32`
+      (`<IBBBQ`), and `rrfs_on_obs(obs_len) -> i32` (`<IQBBBffB` + optional RX header/payload -> `<IBBBBBBHB` + payload
+      decision or `< 0` to stop with `wasm_stopped`; traps/fuel exhaustion mute TX and end with `wasm_trap` /
+      `wasm_fuel_exhausted`). Convenience client wrapper: `remoterf.integrations.PlutoFastslot`.
   - `sps` (int, built-in PHY samples/symbol): default `4`, range `2..16`. Built-in PHY (`remoterf_device_core.adapters.pluto_fastslot.phy`)
     supports MCS `0` (BPSK), `1` (QPSK), `2` (16-QAM), payload `0..255` bytes, CRC-16. Both `slot_samples` and `rx_samples`
     must be `>= 122 * sps` (shortest 0-byte 16-QAM frame).
@@ -225,8 +235,8 @@ Profiles, actions, and config keys (`remoterf.integrations.App`, `actions`: `hea
     `OBS`, `DECISION` targeting `0..1024` slots ahead with strictly increasing `u64` counter, `KEEPALIVE`, `END`).
 - Action timeout budget: per-integration `action_timeout_s` defaults to `30 s` (operator configurable `1..600 s`), and the
   validator reserves a `5 s` margin. Planned duration must stay within `action_timeout_s - 5 s`:
-  `start_wait_s + total_slots * slot_period_us / 1e6` in `slotted`, and
-  `max(5 s, start_wait_s) + max_slots * slot_period_us / 1e6` in `closed_loop` (`5 s` is the `HELLO` handshake timeout).
+  `start_wait_s + total_slots * slot_period_us / 1e6` in `slotted` and Wasm `closed_loop`, and
+  `max(5 s, start_wait_s) + max_slots * slot_period_us / 1e6` in UDP `closed_loop` (`5 s` is the `HELLO` handshake timeout).
 
 Artifacts and diagnostics:
 - Each `app.call("run")` writes `run-0001.csv`, `run-0002.csv`, ... named in `result["artifacts"]`. Fetch with
@@ -238,7 +248,8 @@ Artifacts and diagnostics:
   `duty_blocked`/`invalid_decision`/`heartbeat_stale`/`late_skip`), `ch`, `mcs`, `pwr_idx`, `payload_len`, `energy_dbfs`,
   `rx_ok`, `snr_db`, `decision_lead_us`, `duty_in_window`, `retune_us`, `overrun`, `rx_us`, `demod_us`, `obs_sent_us`,
   `call_us` (when `tx()`/`rx()` was called, µs after the scheduled slot start), `frame_at_us` (where a received preamble
-  sat, µs after the scheduled slot start, also when the CRC failed), `cfo_hz` (carrier offset of that frame).
+  sat, µs after the scheduled slot start, also when the CRC failed), `cfo_hz` (carrier offset of that frame), plus
+  `wasm_us` on Wasm runs (summary also includes `wasm_us_p50` and `wasm_us_p99`).
 - Timing on PoE Plutos (measured on the lab's PoE Plutos at 2 MS/s; use as a starting point, then read the CSV):
   - Radios started with the same `start_at_unix_ms` share one slot grid; `start_error_us` is how late this worker was,
     and slots it already missed are skipped (`late_skip`).

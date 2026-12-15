@@ -86,7 +86,14 @@ def _parse_marker(stdout_bytes: bytes) -> dict | None:
     return None
 
 
-_CLOSED_LOOP_END_REASONS = frozenset({"completed", "controller_unreachable", "controller_lost"})
+_CLOSED_LOOP_END_REASONS = frozenset({
+    "completed",
+    "controller_unreachable",
+    "controller_lost",
+    "wasm_stopped",
+    "wasm_trap",
+    "wasm_fuel_exhausted",
+})
 
 
 def _extract_run_summary(result: dict, artifact_name: str, *, profile: str = PROFILE) -> dict:
@@ -139,7 +146,16 @@ def _extract_run_summary(result: dict, artifact_name: str, *, profile: str = PRO
         summary[key] = float(val)
     if profile == CLOSED_LOOP_PROFILE:
         # Optional per-slot timing percentiles (absent or None when no slot of that kind ran).
-        for key in ("rx_us_p50", "rx_us_p99", "demod_us_p50", "demod_us_p99", "obs_sent_us_p50", "obs_sent_us_p99"):
+        for key in (
+            "rx_us_p50",
+            "rx_us_p99",
+            "demod_us_p50",
+            "demod_us_p99",
+            "obs_sent_us_p50",
+            "obs_sent_us_p99",
+            "wasm_us_p50",
+            "wasm_us_p99",
+        ):
             val = result.get(key)
             if val is None:
                 continue
@@ -379,11 +395,14 @@ class PlutoFastslot:
                 return {"ok": False, "error": "another run is already in progress"}
             if self._stopped or not self._ready or self._config is None or self._limits is None:
                 return {"ok": False, "error": "adapter is not running"}
-            allowed_params = (
-                {"max_slots", "start_at_unix_ms"}
-                if self._profile == CLOSED_LOOP_PROFILE
-                else {"repeat", "start_at_unix_ms"}
-            )
+            if self._profile == CLOSED_LOOP_PROFILE:
+                allowed_params = (
+                    {"max_slots", "start_at_unix_ms", "wasm"}
+                    if "wasm" in self._config
+                    else {"max_slots", "start_at_unix_ms"}
+                )
+            else:
+                allowed_params = {"repeat", "start_at_unix_ms"}
             extra = set(parameters) - allowed_params
             if extra:
                 allowed_desc = ", ".join(sorted(allowed_params))

@@ -591,7 +591,7 @@ def test_pluto_extra_init_key_degrades_startup_and_keeps_raw_access(tmp_path, ca
     from remoterf_device_core.integrations.controller import Controller, initialize
 
     _pluto_config(tmp_path, gid="101", serial=SERIAL_UPPER, enabled=True)
-    records = {101: _poe_record(serial=SERIAL, ip="192.168.4.101", poe_port="ether2", multi_tap=True)}
+    records = {101: _poe_record(serial=SERIAL, ip="192.168.4.101", poe_port="ether2", bogus_opt=True)}
     manager = types.SimpleNamespace(integrations=Controller())
     access = AccessTable()
     with caplog.at_level("WARNING", logger="remoterf_device_core.integrations.controller"):
@@ -655,7 +655,7 @@ def test_pluto_extra_init_key_with_unresolved_owner_still_requires_recovery_and_
     })
     journal.close()
 
-    records = {101: _poe_record(serial=SERIAL, ip="192.168.4.101", poe_port="ether2", multi_tap=True)}
+    records = {101: _poe_record(serial=SERIAL, ip="192.168.4.101", poe_port="ether2", bogus_opt=True)}
     poe_calls = []
     monkeypatch.setattr(poe, "set_poe", lambda **kw: poe_calls.append((kw["port"], kw["on"], kw["password"])))
     monkeypatch.setattr(poe.time, "sleep", lambda _: None)
@@ -686,7 +686,7 @@ def test_pluto_extra_init_key_with_persisted_process_still_requires_recovery(tmp
         "root": [1, 2],
         "scopes": {"owner01": {"name": "rrf-" + "0" * 32, "identity": [1, 3], "state": "ready"}},
     }))
-    records = {101: _poe_record(serial=SERIAL, ip="192.168.4.101", poe_port="ether2", multi_tap=True)}
+    records = {101: _poe_record(serial=SERIAL, ip="192.168.4.101", poe_port="ether2", bogus_opt=True)}
     manager = types.SimpleNamespace(integrations=Controller())
     with pytest.raises(IntegrationError) as caught:
         initialize(manager, AccessTable(), records, tmp_path)
@@ -713,7 +713,7 @@ def test_pluto_extra_init_key_with_cgroup_root_keeps_supervisor_checks_and_logs_
     sup_ctor = Mock(side_effect=IntegrationError("recovery_required", "untracked rrf scope"))
     monkeypatch.setattr(supervision, "CgroupSupervisor", sup_ctor)
     records = {
-        101: _poe_record(serial=SERIAL, ip="192.168.4.101", poe_port="ether2", multi_tap=True),
+        101: _poe_record(serial=SERIAL, ip="192.168.4.101", poe_port="ether2", bogus_opt=True),
         7: {"TYPE": "usrp", "INIT": {"serial": "RADIO_OTHER"}},
     }
     manager = types.SimpleNamespace(integrations=Controller())
@@ -783,3 +783,14 @@ def test_configuration_accepts_gid_zero_and_deferred_scope_defaults_to_30s(tmp_p
 
     scope = DeferredScope(supervisor=None, owner_id="owner", work_dir=tmp_path / "work")
     assert scope.stop_timeout == 30.0
+
+
+def test_inventory_pluto_accepts_bool_multi_tap_and_rejects_non_bool():
+    for val in (True, False):
+        info = inventory_pluto(_poe_record(multi_tap=val))
+        assert info is not None
+        assert info["physical_id"] == f"adalm_pluto:serial:{SERIAL}"
+        assert info["selector"] == {"serial": SERIAL, "uri": "ip:192.168.4.101"}
+
+    for bad_val in ("yes", 1, 0, None, [True]):
+        assert inventory_pluto(_poe_record(multi_tap=bad_val)) is None
