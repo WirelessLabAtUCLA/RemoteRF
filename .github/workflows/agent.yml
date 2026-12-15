@@ -276,7 +276,7 @@ jobs:
             Keep the change small and follow the existing code. Never touch .github/.
             Do not commit or push; leave the changes in the working tree. Another step commits them.
             Run the tests of every package you change and fix failures:
-            - server: cd server && pip install -e ../packages/remoterf-device-core -e ../packages/remoterf-federation-core -e . pytest && GRPC_PORT=50051 CERT_PORT=50052 XDG_CONFIG_HOME=$RUNNER_TEMP/cfg XDG_DATA_HOME=$RUNNER_TEMP/data pytest tests --ignore-glob='*hardware*' -q
+            - server: cd server && pip install -e '../packages/remoterf-device-core[wasm]' -e ../packages/remoterf-federation-core -e . pytest && GRPC_PORT=50051 CERT_PORT=50052 XDG_CONFIG_HOME=$RUNNER_TEMP/cfg XDG_DATA_HOME=$RUNNER_TEMP/data pytest tests --ignore-glob='*hardware*' -q
             - host: cd host && pip install -e ../packages/remoterf-device-core -e ../packages/remoterf-federation-core -e . pytest pyjwt && PYTHONPATH=src pytest tests -q
             - client: cd client && pip install -e . pytest && pytest tests --ignore=tests/integration -q
             If remoterf-federation also needs a change, do only the remoterf-core part and say what is missing.

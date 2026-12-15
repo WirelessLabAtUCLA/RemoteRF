@@ -41,6 +41,7 @@ from .validator import (
     HELLO_TIMEOUT_S,
     MAX_IQ_AMPLITUDE,
     MIN_TX_GAIN_DB,
+    decode_wasm_module,
     decode_waveform,
     parse_adapter_options,
     parse_device_limits,
@@ -64,6 +65,10 @@ HELLO_INTERVAL_S = 0.1
 MAX_DECISION_LEAD_SLOTS = 1024
 END_REPEAT_COUNT = 3
 MAX_DRAIN_PER_CALL = 256
+# The validator budgets 70% of slot_period_us; the extra 15% absorbs scheduling latency.
+# The guard bounds tx() call time + burst length (host clock) to 85% of the slot; on-air
+# emission lags tx() by the radio's push latency (~2 ms on PoE), so short slots can still spill.
+CLOSED_LOOP_TX_GUARD_FRACTION = 0.85
 _CLOSED_LOOP_CSV_FLUSH_BATCH = 256
 _CLOSED_LOOP_CSV_FLUSH_SLACK_S = 0.002
 ARTIFACT_NAME_RE = re.compile(r"run-\d{4,}\.csv")
@@ -79,6 +84,13 @@ def _phy():
     from . import phy
 
     return phy
+
+
+def _wasm_runtime():
+    """Load the Wasm controller sandbox lazily (closed_loop wasm path only)."""
+    from . import wasm_runtime
+
+    return wasm_runtime
 
 
 class _WorkerTerminated(BaseException):
@@ -768,8 +780,8 @@ def _csv_header(*, detect: bool, wf_names: list[str]) -> list[str]:
     return header
 
 
-def _closed_loop_csv_header() -> list[str]:
-    return [
+def _closed_loop_csv_header(*, wasm: bool = False) -> list[str]:
+    cols = [
         "slot",
         "start_us",
         "action",
@@ -792,6 +804,9 @@ def _closed_loop_csv_header() -> list[str]:
         "frame_at_us",
         "cfo_hz",
     ]
+    if wasm:
+        cols.append("wasm_us")
+    return cols
 
 
 class _AtomicCsvStream:
@@ -877,7 +892,7 @@ def run_closed_loop(
     parent_pid: int | None = None,
     duty_tracker: _RollingDutyTracker | None = None,
 ) -> dict:
-    """Re-validate job, run UDP closed-loop slot loop with dead-man mute, publish CSV."""
+    """Re-validate job, run UDP or Wasm closed-loop slot loop, publish CSV."""
     selector, limits, adapter_opts, cfg, action_timeout_s = _validate_job_common(
         job, wall_clock=wall_clock
     )
@@ -903,12 +918,21 @@ def run_closed_loop(
     sps = cfg["sps"]
     power_levels_db = list(cfg["power_levels_db"])
     max_slots = cfg["max_slots"]
-    ctrl_cfg = cfg["controller"]
-    ctrl_host = ctrl_cfg["host"]
-    ctrl_port = int(ctrl_cfg["port"])
-    key = base64.b64decode(ctrl_cfg["key_b64"].encode("ascii"), validate=True)
-    heartbeat_ms = int(cfg["heartbeat_ms"])
-    heartbeat_s = heartbeat_ms / 1000.0
+    is_wasm = "wasm" in cfg
+    if is_wasm:
+        wasm_bytes, _wasm_b64, _wasm_enc = decode_wasm_module(cfg["wasm"])
+        ctrl_host = ""
+        ctrl_port = 0
+        key = b""
+        heartbeat_s = 0.0
+    else:
+        wasm_bytes = b""
+        ctrl_cfg = cfg["controller"]
+        ctrl_host = ctrl_cfg["host"]
+        ctrl_port = int(ctrl_cfg["port"])
+        key = base64.b64decode(ctrl_cfg["key_b64"].encode("ascii"), validate=True)
+        heartbeat_ms = int(cfg["heartbeat_ms"])
+        heartbeat_s = heartbeat_ms / 1000.0
     default_action = cfg["default_action"]
     start_at_unix_ms = cfg.get("start_at_unix_ms")
 
@@ -946,60 +970,152 @@ def run_closed_loop(
     if _parent_dead():
         raise _WorkerTerminated("parent process exited")
 
+    start_s = float(start_at_unix_ms) / 1000.0 if start_at_unix_ms is not None else None
+    first_slot_unix_us = int(start_at_unix_ms) * 1000 if start_at_unix_ms is not None else 0
+    hello_msg = control.Hello(
+        slot_period_us=int(slot_period_us),
+        channels=len(channels),
+        power_levels=len(power_levels_db),
+        max_payload=max_payload,
+        first_slot_unix_us=first_slot_unix_us,
+    )
+
+    # Compile, verify (zero imports, exports, buffer bounds), and initialize Wasm BEFORE touching RF hardware.
+    wasm_rt = None
+    wasm_runner = None
+    init_decision_entry: tuple[control.Decision, float] | None = None
+    wasm_init_end_reason: str | None = None
+    if is_wasm:
+        wasm_rt = _wasm_runtime()
+        wasm_runner = wasm_rt.WasmControllerRunner(
+            wasm_bytes,
+            max_memory_mib=adapter_opts.wasm_max_memory_mib,
+            max_fuel_per_slot=adapter_opts.wasm_max_fuel_per_slot,
+            max_init_fuel=adapter_opts.wasm_max_init_fuel,
+            max_slot_wall_s=wasm_rt.slot_wall_budget_s(slot_period_us),
+            clock=clock,
+        )
+        try:
+            init_dec = wasm_runner.call_init(hello_msg)
+            if init_dec is not None and 0 <= init_dec.for_slot <= MAX_DECISION_LEAD_SLOTS:
+                init_decision_entry = (init_dec, clock())
+        except wasm_rt.WasmExecutionError as exc:
+            wasm_init_end_reason = exc.end_reason
+        except BaseException:
+            wasm_runner.close()
+            raise
+
+        if wasm_init_end_reason is not None:
+            wasm_runner.close()
+            csv_stream = _AtomicCsvStream(
+                out_dir,
+                artifact_name,
+                header=_closed_loop_csv_header(wasm=True),
+            )
+            csv_stream.publish()
+            return {
+                "event": "run",
+                "ok": True,
+                "profile": CLOSED_LOOP_PROFILE,
+                "slots": 0,
+                "duration_s": 0.0,
+                "tx": 0,
+                "listen": 0,
+                "idle": 0,
+                "decision_missed": 0,
+                "late_decisions": 0,
+                "duty_blocked": 0,
+                "invalid_decisions": 0,
+                "rx_ok": 0,
+                "bad_datagrams": 0,
+                "end_reason": wasm_init_end_reason,
+                "slot_period_us_p50": 0.0,
+                "slot_period_us_p99": 0.0,
+                "slot_period_us_max": 0.0,
+                "overruns": 0,
+                "late_skipped": 0,
+                "fastlock": False,
+                "retune_us_p50": 0.0,
+                "retune_us_p99": 0.0,
+                "rx_us_p50": 0.0,
+                "rx_us_p99": 0.0,
+                "demod_us_p50": 0.0,
+                "demod_us_p99": 0.0,
+                "obs_sent_us_p50": 0.0,
+                "obs_sent_us_p99": 0.0,
+                "wasm_us_p50": 0.0,
+                "wasm_us_p99": 0.0,
+                "start_error_us": None,
+                "artifacts": [artifact_name],
+            }
+
     owned = radio is None
-    if owned:
-        radio = _connect_pluto(selector["uri"])
     try:
-        # Verify hw_serial before opening the UDP socket or entering the quiet-on-error scope.
+        if owned:
+            radio = _connect_pluto(selector["uri"])
+        # Verify hw_serial before opening any UDP socket or entering the quiet-on-error scope.
         _verify_serial(radio, selector["serial"])
     except BaseException:
-        if owned:
+        if wasm_runner is not None:
+            wasm_runner.close()
+        if owned and radio is not None:
             _close_radio(radio)
         raise
-
-    run_nonce = control.generate_nonce()
-    ctrl_ip = ipaddress.ip_address(ctrl_host)
-    sock_family = socket.AF_INET6 if ctrl_ip.version == 6 else socket.AF_INET
-    bind_host = "::" if sock_family == socket.AF_INET6 else "0.0.0.0"
-    ctrl_addr = (ctrl_host, ctrl_port)
 
     sock = None
-    try:
-        sock = socket.socket(sock_family, socket.SOCK_DGRAM)
-        sock.bind((bind_host, 0))
-        sock.setblocking(False)
-    except BaseException:
-        if sock is not None:
-            sock.close()
-        if owned:
-            _close_radio(radio)
-        raise
-
-    so_timestampns = getattr(socket, "SO_TIMESTAMPNS", None)
-    scm_timestampns = getattr(socket, "SCM_TIMESTAMPNS", so_timestampns)
-    cmsg_space = getattr(socket, "CMSG_SPACE", None)
-    msg_trunc_flag = getattr(socket, "MSG_TRUNC", 0)
-    ancbufsize = max(128, cmsg_space(32)) if callable(cmsg_space) else 128
+    run_nonce = b""
+    ctrl_addr = ("", 0)
+    so_timestampns = None
+    scm_timestampns = None
+    msg_trunc_flag = 0
+    ancbufsize = 128
     use_rx_timestamp = False
-    if (
-        so_timestampns is not None
-        and scm_timestampns is not None
-        and hasattr(sock, "setsockopt")
-        and hasattr(sock, "recvmsg")
-    ):
+    if not is_wasm:
+        run_nonce = control.generate_nonce()
+        ctrl_ip = ipaddress.ip_address(ctrl_host)
+        sock_family = socket.AF_INET6 if ctrl_ip.version == 6 else socket.AF_INET
+        bind_host = "::" if sock_family == socket.AF_INET6 else "0.0.0.0"
+        ctrl_addr = (ctrl_host, ctrl_port)
+
         try:
-            sock.setsockopt(socket.SOL_SOCKET, so_timestampns, 1)
-            use_rx_timestamp = True
-        except OSError:
-            use_rx_timestamp = False
+            sock = socket.socket(sock_family, socket.SOCK_DGRAM)
+            sock.bind((bind_host, 0))
+            sock.setblocking(False)
+        except BaseException:
+            if sock is not None:
+                sock.close()
+            if owned:
+                _close_radio(radio)
+            raise
+
+        so_timestampns = getattr(socket, "SO_TIMESTAMPNS", None)
+        scm_timestampns = getattr(socket, "SCM_TIMESTAMPNS", so_timestampns)
+        cmsg_space = getattr(socket, "CMSG_SPACE", None)
+        msg_trunc_flag = getattr(socket, "MSG_TRUNC", 0)
+        ancbufsize = max(128, cmsg_space(32)) if callable(cmsg_space) else 128
+        if (
+            so_timestampns is not None
+            and scm_timestampns is not None
+            and hasattr(sock, "setsockopt")
+            and hasattr(sock, "recvmsg")
+        ):
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, so_timestampns, 1)
+                use_rx_timestamp = True
+            except OSError:
+                use_rx_timestamp = False
 
     def _send_udp(pkt: bytes) -> None:
+        if sock is None:
+            return
         try:
             sock.sendto(pkt, ctrl_addr)
         except OSError:
             pass
 
     def _send_end(reason_name: str, slots_done: int, late_count: int = 0) -> None:
+        if is_wasm or sock is None:
+            return
         code = control.END_REASON_CODES.get(reason_name, control.END_ERROR)
         pkt = control.encode_end(
             key,
@@ -1018,7 +1134,10 @@ def run_closed_loop(
     rx_samples_us = array("d")
     demod_samples_us = array("d")
     obs_sent_samples_us = array("d")
+    wasm_samples_us = array("d")
     sample_rate_f = float(sample_rate)
+    tx_burst_s = float(slot_samples) / sample_rate_f
+    tx_window_s = CLOSED_LOOP_TX_GUARD_FRACTION * period_s
     prev_slot_start_s: float | None = None
     slot_idx = 0
     overruns = 0
@@ -1042,6 +1161,8 @@ def run_closed_loop(
     last_valid_rx_s: float | None = None
     highest_rx_counter: int | None = None
     pending_decisions: dict[int, tuple[control.Decision, float]] = {}
+    if init_decision_entry is not None:
+        pending_decisions[init_decision_entry[0].for_slot] = init_decision_entry
     pending_csv_rows: list[tuple] = []
     power_scales = [float(MAX_IQ_AMPLITUDE) * (10.0 ** (p / 20.0)) for p in power_levels_db]
     tx_buf = np.zeros(slot_samples, dtype=np.complex64)
@@ -1076,8 +1197,9 @@ def run_closed_loop(
             row_call_us,
             row_frame_at_us,
             row_cfo_hz,
+            row_wasm_us,
         ) in pending_csv_rows:
-            writer([
+            row = [
                 row_s,
                 f"{row_start_us:.3f}",
                 action_names[row_act],
@@ -1099,10 +1221,14 @@ def run_closed_loop(
                 "" if row_call_us is None else f"{row_call_us:.3f}",
                 "" if row_frame_at_us is None else f"{row_frame_at_us:.3f}",
                 "" if row_cfo_hz is None else f"{row_cfo_hz:.1f}",
-            ])
+            ]
+            if is_wasm:
+                row.append("" if row_wasm_us is None else f"{row_wasm_us:.3f}")
+            writer(row)
         pending_csv_rows.clear()
 
     def _recv_datagram() -> tuple[bytes, object, float | None, bool]:
+        assert sock is not None
         if use_rx_timestamp:
             pkt, ancdata, msg_flags, addr = sock.recvmsg(
                 control.MAX_DATAGRAM_BYTES + 1,
@@ -1116,6 +1242,8 @@ def run_closed_loop(
 
     def _drain_socket(min_slot: int) -> None:
         nonlocal last_valid_rx_s, highest_rx_counter, bad_datagrams, late_decisions
+        if sock is None:
+            return
         for _ in range(MAX_DRAIN_PER_CALL):
             try:
                 pkt, addr, rx_wall_s, truncated = _recv_datagram()
@@ -1165,6 +1293,8 @@ def run_closed_loop(
                     late_decisions += 1
 
     def _heartbeat_stale(now: float) -> bool:
+        if is_wasm:
+            return False
         return last_valid_rx_s is None or (now - last_valid_rx_s) > heartbeat_s
 
     def _mute_now() -> None:
@@ -1242,53 +1372,41 @@ def run_closed_loop(
                 csv_stream = _AtomicCsvStream(
                     out_dir,
                     artifact_name,
-                    header=_closed_loop_csv_header(),
+                    header=_closed_loop_csv_header(wasm=is_wasm),
                 )
-
-                # Handshake: send HELLO every 100 ms up to 5 s until first valid controller datagram.
-                start_s = float(start_at_unix_ms) / 1000.0 if start_at_unix_ms is not None else None
-                first_slot_unix_us = int(start_at_unix_ms) * 1000 if start_at_unix_ms is not None else 0
 
                 def _pre_slot_min_slot() -> int:
                     if start_s is None:
                         return 0
                     return max(0, int((float(wall_clock()) - start_s) // period_s))
 
-                hello_pkt = control.encode_hello(
-                    key,
-                    run_nonce,
-                    control.Hello(
-                        slot_period_us=int(slot_period_us),
-                        channels=len(channels),
-                        power_levels=len(power_levels_db),
-                        max_payload=max_payload,
-                        first_slot_unix_us=first_slot_unix_us,
-                    ),
-                )
-                handshake_start_s = clock()
-                handshake_deadline_s = handshake_start_s + HELLO_TIMEOUT_S
-                next_hello_s = handshake_start_s
-                while last_valid_rx_s is None:
-                    _check_stop_and_deadline()
-                    now = clock()
-                    if now >= next_hello_s:
-                        _send_udp(hello_pkt)
-                        next_hello_s = now + HELLO_INTERVAL_S
-                    _drain_socket(_pre_slot_min_slot())
-                    if last_valid_rx_s is not None:
-                        break
-                    now = clock()
-                    if now >= handshake_deadline_s:
-                        end_reason = "controller_unreachable"
-                        break
-                    step = min(
-                        MAX_SLEEP_SLICE_S,
-                        max(0.0, next_hello_s - now),
-                        max(0.0, handshake_deadline_s - now),
-                        max(0.0, job_deadline_s - now),
-                    )
-                    if step > 0.0:
-                        sleep(step)
+                if not is_wasm:
+                    # Handshake: send HELLO every 100 ms up to 5 s until first valid controller datagram.
+                    hello_pkt = control.encode_hello(key, run_nonce, hello_msg)
+                    handshake_start_s = clock()
+                    handshake_deadline_s = handshake_start_s + HELLO_TIMEOUT_S
+                    next_hello_s = handshake_start_s
+                    while last_valid_rx_s is None:
+                        _check_stop_and_deadline()
+                        now = clock()
+                        if now >= next_hello_s:
+                            _send_udp(hello_pkt)
+                            next_hello_s = now + HELLO_INTERVAL_S
+                        _drain_socket(_pre_slot_min_slot())
+                        if last_valid_rx_s is not None:
+                            break
+                        now = clock()
+                        if now >= handshake_deadline_s:
+                            end_reason = "controller_unreachable"
+                            break
+                        step = min(
+                            MAX_SLEEP_SLICE_S,
+                            max(0.0, next_hello_s - now),
+                            max(0.0, handshake_deadline_s - now),
+                            max(0.0, job_deadline_s - now),
+                        )
+                        if step > 0.0:
+                            sleep(step)
 
                 # Optional wall-clock start alignment (radio stays quiet while waiting).
                 if end_reason is None and start_s is not None:
@@ -1306,14 +1424,14 @@ def run_closed_loop(
                         sleep=sleep,
                         job_deadline_s=job_deadline_s,
                         check_stop_and_deadline=_check_stop_and_deadline,
-                        on_poll=_poll_start_wait,
+                        on_poll=None if is_wasm else _poll_start_wait,
                     ):
                         end_reason = "controller_lost"
 
                 if end_reason is None:
                     _check_stop_and_deadline()
                     _drain_socket(_pre_slot_min_slot())
-                    if _heartbeat_stale(clock()):
+                    if not is_wasm and _heartbeat_stale(clock()):
                         _mute_now()
                         end_reason = "controller_lost"
                     else:
@@ -1338,7 +1456,7 @@ def run_closed_loop(
                             scheduled_s = t_run_start + s * period_s
                             drain_floor = max(s, _pre_slot_min_slot()) if s == 0 else s
                             actual_s, lost = _wait_for_target_monotone(
-                                scheduled_s, check_heartbeat=True, min_slot=drain_floor, flush_csv=True
+                                scheduled_s, check_heartbeat=not is_wasm, min_slot=drain_floor, flush_csv=True
                             )
                             if lost:
                                 end_reason = "controller_lost"
@@ -1371,6 +1489,7 @@ def run_closed_loop(
                                         skip_duty,
                                         0.0,
                                         1,
+                                        None,
                                         None,
                                         None,
                                         None,
@@ -1489,7 +1608,7 @@ def run_closed_loop(
                                 if tx_offset_s > 0.0:
                                     _, lost_before_tx = _wait_for_target_monotone(
                                         scheduled_s + tx_offset_s,
-                                        check_heartbeat=True,
+                                        check_heartbeat=not is_wasm,
                                         min_slot=s + 1,
                                     )
                                 tx_now = 0.0
@@ -1497,7 +1616,7 @@ def run_closed_loop(
                                     _drain_socket(s + 1)
                                     _check_stop_and_deadline()
                                     tx_now = clock()
-                                    if _heartbeat_stale(tx_now):
+                                    if not is_wasm and _heartbeat_stale(tx_now):
                                         _mute_now()
                                         lost_before_tx = True
                                 if lost_before_tx:
@@ -1505,6 +1624,14 @@ def run_closed_loop(
                                     chosen_reason = control.REASON_HEARTBEAT_STALE
                                     chosen_ch = None
                                     controller_lost_mid_slot = True
+                                elif (
+                                    (tx_now - scheduled_s) + tx_burst_s
+                                    > tx_window_s + 4.0 * math.ulp(max(1.0, abs(tx_now), abs(scheduled_s)))
+                                ):
+                                    late_skipped += 1
+                                    chosen_act = control.ACT_IDLE
+                                    chosen_reason = control.REASON_LATE_SKIP
+                                    chosen_ch = None
                                 elif not duty.can_tx(tx_now, window_s, effective_duty_cap):
                                     duty_blocked += 1
                                     chosen_act = control.ACT_IDLE
@@ -1569,7 +1696,7 @@ def run_closed_loop(
                                 if rx_frame is not None:
                                     rx_ok_flag = True
 
-                            # Send OBS immediately after the slot's radio op, before bookkeeping/CSV.
+                            # Deliver OBS immediately after the slot's radio op, before bookkeeping/CSV.
                             slot_start_unix_us = max(
                                 0, int(round((t_run_wall_s + (actual_s - t_run_start)) * 1_000_000.0))
                             )
@@ -1588,7 +1715,30 @@ def run_closed_loop(
                                 mcs=int(rx_frame.mcs) if rx_frame is not None else 0,
                                 payload=bytes(rx_frame.payload) if rx_frame is not None else b"",
                             )
-                            _send_udp(control.encode_obs(key, run_nonce, obs_msg))
+                            wasm_us: float | None = None
+                            wasm_slot_end_reason: str | None = None
+                            if is_wasm:
+                                assert wasm_runner is not None and wasm_rt is not None
+                                try:
+                                    dec_next, stop_req, wasm_us = wasm_runner.call_on_obs(obs_msg)
+                                    wasm_samples_us.append(wasm_us)
+                                    if stop_req:
+                                        wasm_slot_end_reason = "wasm_stopped"
+                                    elif dec_next is not None:
+                                        if s + 1 <= dec_next.for_slot <= s + MAX_DECISION_LEAD_SLOTS:
+                                            pending_decisions[dec_next.for_slot] = (dec_next, clock())
+                                        elif (
+                                            dec_next.for_slot <= s
+                                            and (s - dec_next.for_slot) <= MAX_DECISION_LEAD_SLOTS
+                                        ):
+                                            late_decisions += 1
+                                except wasm_rt.WasmExecutionError as exc:
+                                    _mute_now()
+                                    wasm_us = exc.elapsed_us
+                                    wasm_samples_us.append(wasm_us)
+                                    wasm_slot_end_reason = exc.end_reason
+                            else:
+                                _send_udp(control.encode_obs(key, run_nonce, obs_msg))
                             t_obs_sent = clock()
                             obs_sent_us = max(0.0, (t_obs_sent - actual_s) * 1_000_000.0)
                             obs_sent_samples_us.append(obs_sent_us)
@@ -1652,6 +1802,7 @@ def run_closed_loop(
                                 call_us,
                                 frame_at_us,
                                 cfo_hz,
+                                wasm_us,
                             ))
                             if len(pending_csv_rows) >= _CLOSED_LOOP_CSV_FLUSH_BATCH:
                                 _flush_csv_rows()
@@ -1665,12 +1816,15 @@ def run_closed_loop(
                             if controller_lost_mid_slot:
                                 end_reason = "controller_lost"
                                 break
+                            if wasm_slot_end_reason is not None:
+                                end_reason = wasm_slot_end_reason
+                                break
 
                         if end_reason is None:
                             if slot_idx > 0:
                                 _, lost_at_end = _wait_for_target_monotone(
                                     t_run_start + slot_idx * period_s,
-                                    check_heartbeat=True,
+                                    check_heartbeat=not is_wasm,
                                     min_slot=slot_idx,
                                     flush_csv=True,
                                 )
@@ -1708,7 +1862,10 @@ def run_closed_loop(
             if gc_restore:
                 gc.enable()
                 gc_restore = False
-            sock.close()
+            if sock is not None:
+                sock.close()
+            if wasm_runner is not None:
+                wasm_runner.close()
             if owned:
                 _close_radio(radio)
         if csv_stream is not None:
@@ -1730,7 +1887,7 @@ def run_closed_loop(
     demod_p50_us, demod_p99_us, _ = _percentiles_us(demod_samples_us)
     obs_sent_p50_us, obs_sent_p99_us, _ = _percentiles_us(obs_sent_samples_us)
 
-    return {
+    summary = {
         "event": "run",
         "ok": True,
         "profile": CLOSED_LOOP_PROFILE,
@@ -1763,6 +1920,11 @@ def run_closed_loop(
         "start_error_us": start_error_us,
         "artifacts": [artifact_name],
     }
+    if is_wasm:
+        wasm_p50_us, wasm_p99_us, _ = _percentiles_us(wasm_samples_us)
+        summary["wasm_us_p50"] = wasm_p50_us
+        summary["wasm_us_p99"] = wasm_p99_us
+    return summary
 
 
 def run_plan(

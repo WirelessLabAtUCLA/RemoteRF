@@ -21,7 +21,7 @@ from .registry import Manifest, Registry
 _MAX_CONFIG_FILE_BYTES = 384 * 1024
 
 _PLUTO_HEX_SERIAL = re.compile(r'[0-9A-Fa-f]{1,64}')
-_PLUTO_BASE_INIT_KEYS = frozenset({'serial', 'poe', 'ip', 'poe_port', 'poe_switch', 'poe_user'})
+_PLUTO_BASE_INIT_KEYS = frozenset({'serial', 'poe', 'ip', 'poe_port', 'poe_switch', 'poe_user', 'multi_tap'})
 _PLUTO_ALLOWED_INIT_KEYS = _PLUTO_BASE_INIT_KEYS | ALL_LOCKOUT_KEYS
 _PLUTO_STR_OPTIONS = ('poe_switch', 'poe_user')
 
@@ -142,6 +142,8 @@ def inventory_pluto(record):
             val = init[key]
             if type(val) is not str or not 1 <= len(val) <= 128 or val.strip() != val:
                 return None
+    if 'multi_tap' in init and type(init['multi_tap']) is not bool:
+        return None
     try:
         lockouts = parse_lockouts(init)
     except ValueError:

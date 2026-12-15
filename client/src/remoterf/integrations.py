@@ -13,7 +13,10 @@ generated once and reused when the RPC is retried after a lost reply.
 from __future__ import annotations
 
 import base64
+import gzip
 import json
+import os
+from pathlib import Path
 import time
 import uuid
 import weakref
@@ -26,6 +29,9 @@ POLL_S = 0.2
 # Longer than the server's largest per-integration action timeout (600 s).
 CALL_WAIT_S = 660.0
 _DONE = {"SUCCEEDED", "ERROR", "CANCELLED"}
+_WASM_MAGIC_HEADER = b"\x00asm\x01\x00\x00\x00"
+_MAX_WASM_RAW_BYTES = 256 * 1024
+_MAX_WASM_B64_BYTES = 112 * 1024
 
 
 class IntegrationError(RuntimeError):
@@ -261,3 +267,79 @@ class OaiUe(App):
 
     attach = App.start
     detach = App.stop
+
+
+def load_wasm_controller(path_or_bytes, *, compress=True):
+    """Load, validate, and encode a ``.wasm`` controller module for ``pluto_fastslot``.
+
+    Accepts raw WebAssembly binary bytes (or bytearray/memoryview) or a path to a
+    ``.wasm`` file, verifies the WebAssembly v1 magic header and size bounds, and
+    returns ``{"module_b64": ..., "encoding": "gzip" | "raw"}`` ready to pass as
+    ``wasm=...`` to ``PlutoFastslot(radio, "closed_loop", wasm=...)``.
+    """
+    if type(compress) is not bool:
+        raise ValueError("compress must be a bool")
+    if isinstance(path_or_bytes, (bytes, bytearray, memoryview)):
+        raw = bytes(path_or_bytes)
+    elif isinstance(path_or_bytes, (str, os.PathLike)):
+        path = Path(path_or_bytes)
+        with path.open("rb") as fh:
+            raw = fh.read(_MAX_WASM_RAW_BYTES + 1)
+    else:
+        raise TypeError("path_or_bytes must be a filesystem path or bytes-like object")
+
+    if not raw or len(raw) > _MAX_WASM_RAW_BYTES:
+        raise ValueError(
+            f"Wasm module size {len(raw)} must be between 1 and {_MAX_WASM_RAW_BYTES} bytes"
+        )
+    if len(raw) < len(_WASM_MAGIC_HEADER) or raw[: len(_WASM_MAGIC_HEADER)] != _WASM_MAGIC_HEADER:
+        raise ValueError("Wasm module must begin with WebAssembly v1 magic header (\\0asm\\x01\\x00\\x00\\x00)")
+
+    if compress:
+        payload_bytes = gzip.compress(raw, compresslevel=9, mtime=0)
+        encoding = "gzip"
+    else:
+        payload_bytes = raw
+        encoding = "raw"
+
+    module_b64 = base64.b64encode(payload_bytes).decode("ascii")
+    if len(module_b64) > _MAX_WASM_B64_BYTES:
+        hint = "" if compress else " (try compress=True)"
+        raise ValueError(
+            f"encoded Wasm base64 ({len(module_b64)} bytes) exceeds maximum of "
+            f"{_MAX_WASM_B64_BYTES} bytes{hint}"
+        )
+    return {"module_b64": module_b64, "encoding": encoding}
+
+
+class PlutoFastslot(App):
+    """Convenience wrapper for the bundled ``org.remoterf.pluto_fastslot`` sidecar."""
+
+    def __init__(self, radio, profile="slotted", **config):
+        if profile not in ("slotted", "closed_loop"):
+            raise ValueError("profile must be 'slotted' or 'closed_loop'")
+        super().__init__(radio, "org.remoterf.pluto_fastslot", profile, **config)
+
+    def health(self):
+        return self.call("health")
+
+    def run(self, **params):
+        result = self.call("run", **params)
+        if isinstance(result, dict) and result.get("ok") is False:
+            error = result.get("error")
+            msg = error if isinstance(error, str) and error else None
+            raise IntegrationError("run_failed", msg)
+        return result
+
+    def fetch_csv(self, result):
+        """Fetch and UTF-8-decode the run CSV from a ``run()`` summary dict or artifact name."""
+        if isinstance(result, str):
+            name = result
+        elif isinstance(result, dict):
+            artifacts = result.get("artifacts")
+            if not isinstance(artifacts, list) or not artifacts or not isinstance(artifacts[0], str):
+                raise ValueError("result must contain a non-empty 'artifacts' list")
+            name = artifacts[0]
+        else:
+            raise ValueError("result must be a run summary dict or artifact name string")
+        return self.fetch(name).decode("utf-8")

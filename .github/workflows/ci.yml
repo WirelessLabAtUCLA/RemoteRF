@@ -65,7 +65,7 @@ jobs:
           core="-e ../packages/remoterf-device-core -e ../packages/remoterf-federation-core"
           case "${{ matrix.package }}" in
             server)
-              pip install $core -e . pytest
+              pip install -e '../packages/remoterf-device-core[wasm]' -e ../packages/remoterf-federation-core -e . pytest
               pytest tests --ignore-glob='*hardware*' -q
               pytest ../packages/remoterf-device-core/tests -q
               # Harnesses read the installed probe's version and import the client (which pins

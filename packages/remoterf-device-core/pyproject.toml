@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "remoterf-device-core"
-version = "0.1.26"
+version = "0.1.27"
 description = "RemoteRF device protocol, IDL and built-in driver schemas shared by the lab Server and Host"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -21,6 +21,7 @@ direct = [
   "aioice>=0.10,<0.11",
   "aioquic>=1.2,<2.0",
 ]
+wasm = ["wasmtime>=51"]
 # One per built-in driver whose libraries are not in the base install.
 bluetooth = ["dbus-fast", "bleak", "bluetooth-numbers"]
 gps = ["pynmea2", "pyserial>=3.5,<4.0"]
